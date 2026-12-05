@@ -1,0 +1,419 @@
+mod anomaly;
+mod config;
+mod db;
+mod enphase;
+mod freebox;
+
+use anomaly::{AnomalyEngine, HabitStatus};
+use axum::{
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::sse::{Event, KeepAlive, Sse},
+    routing::{get, post},
+    Json, Router,
+};
+use chrono::{Timelike, Utc};
+use chrono_tz::Europe::Paris;
+use config::{AppSettings, SecretConfig};
+use db::{AnomalyRecord, Db, HeatmapResponse, HistoryResponse, SampleInput};
+use enphase::{EnphaseClient, EnphaseData};
+use freebox::{FreeboxClient, FreeboxData};
+use futures_util::stream::{self, Stream};
+use serde::{Deserialize, Serialize};
+use std::{
+    convert::Infallible,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::{broadcast, RwLock};
+use tokio_stream::{wrappers::BroadcastStream, StreamExt};
+use tower_http::{
+    compression::CompressionLayer,
+    services::{ServeDir, ServeFile},
+};
+use tracing::{error, info, warn};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TelemetrySnapshot {
+    pub ts: i64,
+    pub paris_time: String,
+    pub tariff_slot: String,
+    pub tariff_eur_kwh: f64,
+    pub hourly_cost_eur: f64,
+    pub enphase: EnphaseData,
+    pub freebox: FreeboxData,
+    pub habit: HabitStatus,
+    pub active_anomalies: Vec<AnomalyRecord>,
+    pub talon_kw: Option<f64>,
+    pub settings: AppSettings,
+    pub sources: SourcesStatus,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SourcesStatus {
+    pub enphase_configured: bool,
+    pub enphase_ip: String,
+    pub freebox_paired: bool,
+    pub freebox_host: String,
+}
+
+struct AppState {
+    db: Db,
+    config_path: PathBuf,
+    secrets: RwLock<SecretConfig>,
+    settings: RwLock<AppSettings>,
+    latest: RwLock<TelemetrySnapshot>,
+    tx: broadcast::Sender<String>,
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    range: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AnomaliesQuery {
+    all: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct DeviceUpdateReq {
+    custom_name: Option<String>,
+    trusted: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct EnphaseTokenReq {
+    token: String,
+    envoy_ip: Option<String>,
+}
+
+#[derive(Serialize)]
+struct OverviewPayload {
+    #[serde(flatten)]
+    snapshot: TelemetrySnapshot,
+    user_email: Option<String>,
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "maison_telemetry=info,tower_http=warn".into()),
+        )
+        .init();
+
+    let ddir = config::data_dir();
+    let config_path = ddir.join("config.json");
+    let db_path = ddir.join("telemetry.db");
+
+    let secrets = SecretConfig::load(&config_path);
+    let db = Db::open(&db_path).expect("failed to open sqlite telemetry.db");
+    let settings = db.load_settings();
+
+    let now = Utc::now();
+    let paris = now.with_timezone(&Paris);
+    let (price, slot) = settings.current_price_for_hour(paris.hour() as u8);
+
+    let initial = TelemetrySnapshot {
+        ts: now.timestamp(),
+        paris_time: paris.format("%H:%M:%S").to_string(),
+        tariff_slot: slot.to_string(),
+        tariff_eur_kwh: price,
+        hourly_cost_eur: 0.0,
+        enphase: EnphaseData::default(),
+        freebox: FreeboxData::default(),
+        habit: HabitStatus {
+            ready: false,
+            hours_collected: 0,
+            required_hours: settings.min_baseline_hours,
+            current_hour: paris.hour() as u8,
+            usual_w: None,
+            upper_bound_w: None,
+            smoothed_w: None,
+            delta_w: None,
+            state: "calibrating".into(),
+            summary: "Démarrage de la collecte…".into(),
+        },
+        active_anomalies: db.list_anomalies(false, 20),
+        talon_kw: db.query_talon_kw(),
+        settings: settings.clone(),
+        sources: SourcesStatus {
+            enphase_configured: !secrets.enphase_token.trim().is_empty(),
+            enphase_ip: secrets.envoy_ip.clone(),
+            freebox_paired: !secrets.freebox_app_token.trim().is_empty(),
+            freebox_host: secrets.freebox_host.clone(),
+        },
+    };
+
+    let (tx, _) = broadcast::channel::<String>(32);
+    let state = Arc::new(AppState {
+        db,
+        config_path,
+        secrets: RwLock::new(secrets),
+        settings: RwLock::new(settings),
+        latest: RwLock::new(initial),
+        tx,
+    });
+
+    // Spawn real-time collector loop
+    let bg_state = state.clone();
+    tokio::spawn(async move {
+        collector_loop(bg_state).await;
+    });
+
+    let dist_dir = std::env::var("MAISON_DIST_DIR").unwrap_or_else(|_| "dist".into());
+    let index_file = format!("{dist_dir}/index.html");
+
+    let app = Router::new()
+        .route("/api/overview", get(api_overview))
+        .route("/api/stream", get(api_stream))
+        .route("/api/history", get(api_history))
+        .route("/api/heatmap", get(api_heatmap))
+        .route("/api/anomalies", get(api_anomalies))
+        .route("/api/anomalies/{id}/ack", post(api_ack_anomaly))
+        .route("/api/anomalies/ack-all", post(api_ack_all))
+        .route("/api/settings", get(api_get_settings).put(api_put_settings))
+        .route("/api/devices/{mac}", post(api_update_device))
+        .route("/api/config/enphase", post(api_set_enphase_token))
+        .route("/api/health", get(|| async { Json(serde_json::json!({"ok": true})) }))
+        .fallback_service(ServeDir::new(&dist_dir).fallback(ServeFile::new(&index_file)))
+        .layer(CompressionLayer::new())
+        .with_state(state);
+
+    let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8789);
+    let mut addrs: Vec<SocketAddr> = vec![SocketAddr::from(([127, 0, 0, 1], port))];
+    if let Some(ts_ip) = detect_tailscale_ipv4() {
+        if let Ok(ip) = ts_ip.parse::<std::net::Ipv4Addr>() {
+            addrs.push(SocketAddr::from((ip, port)));
+        }
+    }
+
+    let mut handles = Vec::new();
+    for addr in addrs {
+        let app_clone = app.clone();
+        handles.push(tokio::spawn(async move {
+            match tokio::net::TcpListener::bind(addr).await {
+                Ok(listener) => {
+                    info!("Maison Telemetry listening on http://{addr}");
+                    if let Err(e) = axum::serve(listener, app_clone).await {
+                        error!("server error on {addr}: {e}");
+                    }
+                }
+                Err(e) => warn!("could not bind {addr}: {e}"),
+            }
+        }));
+    }
+
+    for h in handles {
+        let _ = h.await;
+    }
+}
+
+async fn collector_loop(state: Arc<AppState>) {
+    let mut enphase_client = EnphaseClient::new();
+    let mut freebox_client = FreeboxClient::new();
+    let mut anomaly_engine = AnomalyEngine::new();
+
+    let mut tick: u64 = 0;
+    let mut last_freebox = FreeboxData::default();
+    let mut last_db_write: i64 = 0;
+    let mut last_habit = state.latest.read().await.habit.clone();
+
+    loop {
+        let sec = state.secrets.read().await.clone();
+        let set = state.settings.read().await.clone();
+        let now = Utc::now();
+        let now_ts = now.timestamp();
+        let paris = now.with_timezone(&Paris);
+
+        let enphase = enphase_client.poll(&sec.envoy_ip, &sec.enphase_token).await;
+
+        let mut newly_untrusted = Vec::new();
+        if tick % 5 == 0 {
+            let mut fbx = freebox_client.poll(&sec.freebox_host, &sec.freebox_app_token).await;
+            if !fbx.hosts.is_empty() {
+                newly_untrusted = state.db.sync_lan_devices(&mut fbx.hosts, now_ts);
+            }
+            last_freebox = fbx;
+        }
+
+        // Persist to SQLite every 10s when we have valid consumption
+        if now_ts - last_db_write >= 10 {
+            if let Some(cons_w) = enphase.consumption_w {
+                let sample = SampleInput {
+                    ts: now_ts,
+                    cons_w,
+                    prod_w: enphase.production_w.unwrap_or(0.0),
+                    net_w: enphase.net_w.unwrap_or(cons_w),
+                    voltage_v: enphase.voltage_v,
+                    current_a: enphase.current_a,
+                    freq_hz: enphase.freq_hz,
+                    pf: enphase.power_factor,
+                    apparent_va: enphase.apparent_va,
+                    fbx_down: last_freebox.connection.as_ref().map(|c| c.rate_down_mbps),
+                    fbx_up: last_freebox.connection.as_ref().map(|c| c.rate_up_mbps),
+                    fbx_cpu: last_freebox.system.as_ref().and_then(|s| s.temp_cpu),
+                    fbx_box: last_freebox.system.as_ref().and_then(|s| s.temp_box),
+                    lan_active: last_freebox.hosts.iter().filter(|h| h.active).count() as i64,
+                };
+                if let Err(e) = state.db.record_sample(&sample) {
+                    warn!("sqlite insert error: {e}");
+                } else {
+                    last_db_write = now_ts;
+                }
+            }
+        }
+
+        // Evaluate smoothed habit & security anomalies every 15s (or immediately on new untrusted MAC)
+        if tick % 5 == 0 || !newly_untrusted.is_empty() {
+            last_habit = anomaly_engine.evaluate(
+                &state.db,
+                &set,
+                &enphase,
+                &last_freebox,
+                &newly_untrusted,
+                now_ts,
+            );
+        }
+
+        let (price, slot) = set.current_price_for_hour(paris.hour() as u8);
+        let net_kw = enphase.net_w.unwrap_or(0.0).max(0.0) / 1000.0;
+        let hourly_cost = (net_kw * price * 100.0).round() / 100.0;
+
+        let snap = TelemetrySnapshot {
+            ts: now_ts,
+            paris_time: paris.format("%H:%M:%S").to_string(),
+            tariff_slot: slot.to_string(),
+            tariff_eur_kwh: price,
+            hourly_cost_eur: hourly_cost,
+            enphase,
+            freebox: last_freebox.clone(),
+            habit: last_habit.clone(),
+            active_anomalies: state.db.list_anomalies(false, 20),
+            talon_kw: state.db.query_talon_kw().map(|v| (v * 100.0).round() / 100.0),
+            settings: set,
+            sources: SourcesStatus {
+                enphase_configured: !sec.enphase_token.trim().is_empty(),
+                enphase_ip: sec.envoy_ip.clone(),
+                freebox_paired: !sec.freebox_app_token.trim().is_empty(),
+                freebox_host: sec.freebox_host.clone(),
+            },
+        };
+
+        if let Ok(json_str) = serde_json::to_string(&snap) {
+            let _ = state.tx.send(json_str);
+        }
+        *state.latest.write().await = snap;
+
+        tick = tick.wrapping_add(1);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+async fn api_overview(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Json<OverviewPayload> {
+    let user_email = headers
+        .get("cf-access-authenticated-user-email")
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    let snapshot = st.latest.read().await.clone();
+    Json(OverviewPayload { snapshot, user_email })
+}
+
+async fn api_stream(
+    State(st): State<Arc<AppState>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let initial_json = serde_json::to_string(&*st.latest.read().await).unwrap_or_else(|_| "{}".into());
+    let first = stream::once(async move { Ok(Event::default().event("telemetry").data(initial_json)) });
+
+    let rx = st.tx.subscribe();
+    let updates = BroadcastStream::new(rx).filter_map(|msg| match msg {
+        Ok(data) => Some(Ok(Event::default().event("telemetry").data(data))),
+        Err(_) => None,
+    });
+
+    Sse::new(first.chain(updates)).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
+}
+
+async fn api_history(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<HistoryQuery>,
+) -> Json<HistoryResponse> {
+    let range = q.range.as_deref().unwrap_or("24h");
+    let set = st.settings.read().await.clone();
+    Json(st.db.query_history(range, &set))
+}
+
+async fn api_heatmap(State(st): State<Arc<AppState>>) -> Json<HeatmapResponse> {
+    Json(st.db.query_heatmap())
+}
+
+async fn api_anomalies(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<AnomaliesQuery>,
+) -> Json<Vec<AnomalyRecord>> {
+    Json(st.db.list_anomalies(q.all.unwrap_or(false), 50))
+}
+
+async fn api_ack_anomaly(State(st): State<Arc<AppState>>, Path(id): Path<i64>) -> StatusCode {
+    let _ = st.db.ack_anomaly(id);
+    StatusCode::NO_CONTENT
+}
+
+async fn api_ack_all(State(st): State<Arc<AppState>>) -> StatusCode {
+    let _ = st.db.ack_all_anomalies();
+    StatusCode::NO_CONTENT
+}
+
+async fn api_get_settings(State(st): State<Arc<AppState>>) -> Json<AppSettings> {
+    Json(st.settings.read().await.clone())
+}
+
+async fn api_put_settings(
+    State(st): State<Arc<AppState>>,
+    Json(new_settings): Json<AppSettings>,
+) -> Result<Json<AppSettings>, StatusCode> {
+    st.db.save_settings(&new_settings).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    *st.settings.write().await = new_settings.clone();
+    Ok(Json(new_settings))
+}
+
+async fn api_update_device(
+    State(st): State<Arc<AppState>>,
+    Path(mac): Path<String>,
+    Json(req): Json<DeviceUpdateReq>,
+) -> StatusCode {
+    match st.db.update_device(&mac, req.custom_name, req.trusted) {
+        Ok(_) => StatusCode::NO_CONTENT,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+async fn api_set_enphase_token(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<EnphaseTokenReq>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let mut sec = st.secrets.write().await;
+    if !req.token.trim().is_empty() {
+        sec.enphase_token = req.token.trim().to_string();
+    }
+    if let Some(ip) = req.envoy_ip {
+        if !ip.trim().is_empty() {
+            sec.envoy_ip = ip.trim().to_string();
+        }
+    }
+    sec.save(&st.config_path).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({"ok": true})))
+}
+
+fn detect_tailscale_ipv4() -> Option<String> {
+    let out = std::process::Command::new("tailscale").args(["ip", "-4"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    s.lines().map(str::trim).find(|l| l.starts_with("100.")).map(String::from)
+}

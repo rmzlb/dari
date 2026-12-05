@@ -1,0 +1,802 @@
+use crate::config::AppSettings;
+use crate::freebox::FreeboxHost;
+use chrono::{Datelike, Duration, TimeZone, Timelike, Utc};
+use chrono_tz::Europe::Paris;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Mutex;
+
+pub struct Db {
+    conn: Mutex<Connection>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryPoint {
+    pub ts: i64,
+    pub label: String,
+    pub cons_kw: f64,
+    pub cons_max_kw: f64,
+    pub prod_kw: f64,
+    pub net_kw: f64,
+    pub baseline_kw: Option<f64>,
+    pub baseline_hi_kw: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryResponse {
+    pub range: String,
+    pub unit: String,
+    pub kind: String,
+    pub points: Vec<HistoryPoint>,
+    pub total_cons_kwh: f64,
+    pub total_prod_kwh: f64,
+    pub total_cost_eur: f64,
+    pub solar_saved_eur: f64,
+    pub peak_val: f64,
+    pub peak_label: String,
+    pub talon_kw: Option<f64>,
+    pub peaks: Vec<PeakEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeakEntry {
+    pub ts: i64,
+    pub label: String,
+    pub title: String,
+    pub sub: String,
+    pub kw: f64,
+    pub is_top: bool,
+    pub is_anomaly: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeatmapCell {
+    pub cons_kw: Option<f64>,
+    pub prod_kw: Option<f64>,
+    pub is_future: bool,
+    pub is_now: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeatmapDay {
+    pub date: String,
+    pub label: String,
+    pub is_today: bool,
+    pub cons_kwh: f64,
+    pub prod_kwh: f64,
+    pub hours: Vec<HeatmapCell>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeatmapResponse {
+    pub days: Vec<HeatmapDay>,
+    pub peak_thr_kw: f64,
+    pub busiest_hour: Option<(u8, f64)>,
+    pub quietest_hour: Option<(u8, f64)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HourlyHabit {
+    pub hour: u8,
+    pub mean_w: f64,
+    pub std_w: f64,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnomalyRecord {
+    pub id: i64,
+    pub ts: i64,
+    pub kind: String,
+    pub severity: String,
+    pub title: String,
+    pub detail: String,
+    pub value: Option<f64>,
+    pub baseline: Option<f64>,
+    pub ack: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SampleInput {
+    pub ts: i64,
+    pub cons_w: f64,
+    pub prod_w: f64,
+    pub net_w: f64,
+    pub voltage_v: Option<f64>,
+    pub current_a: Option<f64>,
+    pub freq_hz: Option<f64>,
+    pub pf: Option<f64>,
+    pub apparent_va: Option<f64>,
+    pub fbx_down: Option<f64>,
+    pub fbx_up: Option<f64>,
+    pub fbx_cpu: Option<f64>,
+    pub fbx_box: Option<f64>,
+    pub lan_active: i64,
+}
+
+impl Db {
+    pub fn open(path: &Path) -> rusqlite::Result<Self> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
+
+            CREATE TABLE IF NOT EXISTS samples (
+                ts INTEGER PRIMARY KEY,
+                cons_w REAL NOT NULL,
+                prod_w REAL NOT NULL,
+                net_w REAL NOT NULL,
+                voltage_v REAL,
+                current_a REAL,
+                freq_hz REAL,
+                pf REAL,
+                apparent_va REAL,
+                fbx_down REAL,
+                fbx_up REAL,
+                fbx_cpu REAL,
+                fbx_box REAL,
+                lan_active INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS rollups_5m (
+                bucket_ts INTEGER PRIMARY KEY,
+                cons_sum REAL NOT NULL,
+                cons_max REAL NOT NULL,
+                prod_sum REAL NOT NULL,
+                net_sum REAL NOT NULL,
+                n INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS rollups_1h (
+                bucket_ts INTEGER PRIMARY KEY,
+                date_paris TEXT NOT NULL,
+                dow INTEGER NOT NULL,
+                hour_paris INTEGER NOT NULL,
+                cons_sum REAL NOT NULL,
+                cons_max REAL NOT NULL,
+                prod_sum REAL NOT NULL,
+                net_sum REAL NOT NULL,
+                n INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS lan_devices (
+                mac TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                custom_name TEXT,
+                ip TEXT NOT NULL,
+                vendor TEXT NOT NULL,
+                host_type TEXT NOT NULL,
+                trusted INTEGER NOT NULL DEFAULT 1,
+                first_seen INTEGER NOT NULL,
+                last_seen INTEGER NOT NULL,
+                active INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS anomalies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                title TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                value REAL,
+                baseline REAL,
+                ack INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS kv (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_rollups_1h_hour ON rollups_1h(hour_paris);
+            CREATE INDEX IF NOT EXISTS idx_rollups_1h_date ON rollups_1h(date_paris);
+            CREATE INDEX IF NOT EXISTS idx_anomalies_ts ON anomalies(ts DESC);
+            ",
+        )?;
+        Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    pub fn load_settings(&self) -> AppSettings {
+        let c = self.conn.lock().unwrap();
+        let val: Option<String> = c
+            .query_row("SELECT value FROM kv WHERE key = 'settings'", [], |r| r.get(0))
+            .optional()
+            .unwrap_or(None);
+        match val {
+            Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+            None => AppSettings::default(),
+        }
+    }
+
+    pub fn save_settings(&self, s: &AppSettings) -> rusqlite::Result<()> {
+        let raw = serde_json::to_string(s).unwrap_or_else(|_| "{}".into());
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO kv(key, value) VALUES ('settings', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![raw],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_sample(&self, s: &SampleInput) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO samples (ts, cons_w, prod_w, net_w, voltage_v, current_a, freq_hz, pf, apparent_va, fbx_down, fbx_up, fbx_cpu, fbx_box, lan_active)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            params![s.ts, s.cons_w, s.prod_w, s.net_w, s.voltage_v, s.current_a, s.freq_hz, s.pf, s.apparent_va, s.fbx_down, s.fbx_up, s.fbx_cpu, s.fbx_box, s.lan_active],
+        )?;
+
+        let b5 = (s.ts / 300) * 300;
+        c.execute(
+            "INSERT INTO rollups_5m (bucket_ts, cons_sum, cons_max, prod_sum, net_sum, n)
+             VALUES (?1, ?2, ?2, ?3, ?4, 1)
+             ON CONFLICT(bucket_ts) DO UPDATE SET
+               cons_sum = cons_sum + excluded.cons_sum,
+               cons_max = MAX(cons_max, excluded.cons_max),
+               prod_sum = prod_sum + excluded.prod_sum,
+               net_sum = net_sum + excluded.net_sum,
+               n = n + 1",
+            params![b5, s.cons_w, s.prod_w, s.net_w],
+        )?;
+
+        let dt = Utc.timestamp_opt(s.ts, 0).single().unwrap_or_else(Utc::now).with_timezone(&Paris);
+        let b1h = (s.ts / 3600) * 3600;
+        let date_paris = dt.format("%Y-%m-%d").to_string();
+        let dow = dt.weekday().num_days_from_sunday() as i64;
+        let hour_paris = dt.hour() as i64;
+
+        c.execute(
+            "INSERT INTO rollups_1h (bucket_ts, date_paris, dow, hour_paris, cons_sum, cons_max, prod_sum, net_sum, n)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, 1)
+             ON CONFLICT(bucket_ts) DO UPDATE SET
+               cons_sum = cons_sum + excluded.cons_sum,
+               cons_max = MAX(cons_max, excluded.cons_max),
+               prod_sum = prod_sum + excluded.prod_sum,
+               net_sum = net_sum + excluded.net_sum,
+               n = n + 1",
+            params![b1h, date_paris, dow, hour_paris, s.cons_w, s.prod_w, s.net_w],
+        )?;
+
+        // Periodic pruning (cheap, only every ~50th insert)
+        if s.ts % 600 < 12 {
+            let _ = c.execute("DELETE FROM samples WHERE ts < ?1", params![s.ts - 48 * 3600]);
+            let _ = c.execute("DELETE FROM rollups_5m WHERE bucket_ts < ?1", params![s.ts - 35 * 86400]);
+        }
+        Ok(())
+    }
+
+    /// Syncs LAN devices and returns any newly discovered UNTRUSTED devices (never fires on initial seed).
+    pub fn sync_lan_devices(&self, hosts: &mut [FreeboxHost], now_ts: i64) -> Vec<FreeboxHost> {
+        let c = self.conn.lock().unwrap();
+        let existing_count: i64 = c
+            .query_row("SELECT COUNT(*) FROM lan_devices", [], |r| r.get(0))
+            .unwrap_or(0);
+        let is_initial_seed = existing_count == 0;
+        let mut newly_untrusted = Vec::new();
+
+        for h in hosts.iter_mut() {
+            if h.mac.is_empty() {
+                continue;
+            }
+            let row: Option<(Option<String>, i64)> = c
+                .query_row(
+                    "SELECT custom_name, trusted FROM lan_devices WHERE mac = ?1",
+                    params![h.mac],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .unwrap_or(None);
+
+            match row {
+                Some((custom_name, trusted)) => {
+                    h.custom_name = custom_name.filter(|s| !s.trim().is_empty());
+                    h.trusted = trusted != 0;
+                    let _ = c.execute(
+                        "UPDATE lan_devices SET name = ?2, ip = ?3, vendor = ?4, host_type = ?5, last_seen = MAX(last_seen, ?6), active = ?7 WHERE mac = ?1",
+                        params![h.mac, h.name, h.ip, h.vendor, h.host_type, if h.last_seen > 0 { h.last_seen } else { now_ts }, h.active as i64],
+                    );
+                }
+                None => {
+                    let trusted_val: i64 = if is_initial_seed { 1 } else { 0 };
+                    h.trusted = trusted_val != 0;
+                    let _ = c.execute(
+                        "INSERT INTO lan_devices (mac, name, custom_name, ip, vendor, host_type, trusted, first_seen, last_seen, active)
+                         VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        params![h.mac, h.name, h.ip, h.vendor, h.host_type, trusted_val, now_ts, if h.last_seen > 0 { h.last_seen } else { now_ts }, h.active as i64],
+                    );
+                    if !is_initial_seed && h.active {
+                        newly_untrusted.push(h.clone());
+                    }
+                }
+            }
+        }
+        newly_untrusted
+    }
+
+    pub fn update_device(&self, mac: &str, custom_name: Option<String>, trusted: Option<bool>) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        let mac_u = mac.to_uppercase();
+        if let Some(cn) = custom_name {
+            let trimmed = cn.trim().to_string();
+            let val: Option<String> = if trimmed.is_empty() { None } else { Some(trimmed) };
+            c.execute("UPDATE lan_devices SET custom_name = ?2 WHERE mac = ?1", params![mac_u, val])?;
+        }
+        if let Some(tr) = trusted {
+            c.execute("UPDATE lan_devices SET trusted = ?2 WHERE mac = ?1", params![mac_u, tr as i64])?;
+            if tr {
+                // Auto-acknowledge new-device anomalies mentioning this MAC
+                let pattern = format!("%{mac_u}%");
+                let _ = c.execute("UPDATE anomalies SET ack = 1 WHERE kind = 'new_mac' AND detail LIKE ?1", params![pattern]);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn insert_anomaly(&self, ts: i64, kind: &str, severity: &str, title: &str, detail: &str, value: Option<f64>, baseline: Option<f64>) -> rusqlite::Result<i64> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO anomalies (ts, kind, severity, title, detail, value, baseline, ack) VALUES (?1,?2,?3,?4,?5,?6,?7,0)",
+            params![ts, kind, severity, title, detail, value, baseline],
+        )?;
+        Ok(c.last_insert_rowid())
+    }
+
+    pub fn list_anomalies(&self, include_ack: bool, limit: usize) -> Vec<AnomalyRecord> {
+        let c = self.conn.lock().unwrap();
+        let sql = if include_ack {
+            "SELECT id, ts, kind, severity, title, detail, value, baseline, ack FROM anomalies ORDER BY ts DESC LIMIT ?1"
+        } else {
+            "SELECT id, ts, kind, severity, title, detail, value, baseline, ack FROM anomalies WHERE ack = 0 ORDER BY ts DESC LIMIT ?1"
+        };
+        let mut stmt = match c.prepare(sql) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map(params![limit as i64], |r| {
+            Ok(AnomalyRecord {
+                id: r.get(0)?,
+                ts: r.get(1)?,
+                kind: r.get(2)?,
+                severity: r.get(3)?,
+                title: r.get(4)?,
+                detail: r.get(5)?,
+                value: r.get(6)?,
+                baseline: r.get(7)?,
+                ack: r.get::<_, i64>(8)? != 0,
+            })
+        })
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+    }
+
+    pub fn ack_anomaly(&self, id: i64) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute("UPDATE anomalies SET ack = 1 WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn ack_all_anomalies(&self) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute("UPDATE anomalies SET ack = 1 WHERE ack = 0", [])?;
+        Ok(())
+    }
+
+    /// Returns hourly baselines (0..23 in Europe/Paris) and total distinct hours collected.
+    pub fn query_hourly_habits(&self) -> (HashMap<u8, HourlyHabit>, u32) {
+        let c = self.conn.lock().unwrap();
+        let total_hours: u32 = c
+            .query_row("SELECT COUNT(*) FROM rollups_1h WHERE n >= 3", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0) as u32;
+
+        let mut by_hour: HashMap<u8, Vec<f64>> = HashMap::new();
+        if let Ok(mut stmt) = c.prepare(
+            "SELECT hour_paris, cons_sum / n FROM rollups_1h WHERE n >= 3 ORDER BY bucket_ts DESC LIMIT 2160",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)? as u8, r.get::<_, f64>(1)?))) {
+                for row in rows.flatten() {
+                    by_hour.entry(row.0).or_default().push(row.1);
+                }
+            }
+        }
+
+        let mut habits = HashMap::new();
+        for (h, vals) in by_hour {
+            if vals.is_empty() {
+                continue;
+            }
+            let n = vals.len() as f64;
+            let mean = vals.iter().sum::<f64>() / n;
+            let var = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
+            let std = var.sqrt().max(350.0); // floor 350W prevents false triggers on quiet hours
+            habits.insert(
+                h,
+                HourlyHabit {
+                    hour: h,
+                    mean_w: mean,
+                    std_w: std,
+                    count: vals.len() as u32,
+                },
+            );
+        }
+        (habits, total_hours)
+    }
+
+    /// 10-minute smoothed average consumption from recent raw samples.
+    pub fn recent_smoothed_cons_w(&self, now_ts: i64, window_secs: i64) -> Option<(f64, usize)> {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT AVG(cons_w), COUNT(*) FROM samples WHERE ts >= ?1",
+            params![now_ts - window_secs],
+            |r| Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, i64>(1)? as usize)),
+        )
+        .ok()
+        .and_then(|(avg, cnt)| avg.map(|v| (v, cnt)))
+    }
+
+    pub fn query_talon_kw(&self) -> Option<f64> {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT AVG(cons_sum / n) / 1000.0 FROM (SELECT cons_sum, n FROM rollups_1h WHERE hour_paris IN (3, 4) AND n >= 3 ORDER BY bucket_ts DESC LIMIT 20)",
+            [],
+            |r| r.get::<_, Option<f64>>(0),
+        )
+        .ok()
+        .flatten()
+    }
+
+    pub fn query_history(&self, range: &str, settings: &AppSettings) -> HistoryResponse {
+        let (habits, total_hours) = self.query_hourly_habits();
+        let habits_ready = total_hours >= settings.min_baseline_hours;
+        let (sigma_mult, min_delta_w, _, _) = settings.sensitivity_params();
+        let now = Utc::now().timestamp();
+        let c = self.conn.lock().unwrap();
+        let mut points: Vec<HistoryPoint> = Vec::new();
+
+        let (unit, kind, step_hours) = match range {
+            "1h" => ("kW", "line", 10.0 / 3600.0),
+            "7d" => ("kW", "line", 1.0),
+            "30d" => ("kWh", "bar", 1.0),
+            _ => ("kW", "line", 5.0 / 60.0),
+        };
+
+        let dow_fr = ["Dim", "Lun", "Mar", "Mer", "Jeu", "Ven", "Sam"];
+
+        match range {
+            "1h" => {
+                if let Ok(mut stmt) = c.prepare(
+                    "SELECT ts, cons_w, prod_w, net_w FROM samples WHERE ts >= ?1 ORDER BY ts ASC",
+                ) {
+                    if let Ok(rows) = stmt.query_map(params![now - 3600], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?))
+                    }) {
+                        for (ts, cw, pw, nw) in rows.flatten() {
+                            let dt = Utc.timestamp_opt(ts, 0).single().unwrap_or_else(Utc::now).with_timezone(&Paris);
+                            let h = dt.hour() as u8;
+                            let (bl, bl_hi) = if habits_ready {
+                                habits.get(&h).map(|hb| {
+                                    let hi = (hb.mean_w + sigma_mult * hb.std_w).max(hb.mean_w + min_delta_w);
+                                    (Some(hb.mean_w / 1000.0), Some(hi / 1000.0))
+                                }).unwrap_or((None, None))
+                            } else { (None, None) };
+                            points.push(HistoryPoint {
+                                ts,
+                                label: dt.format("%H:%M:%S").to_string(),
+                                cons_kw: (cw / 1000.0 * 1000.0).round() / 1000.0,
+                                cons_max_kw: (cw / 1000.0 * 1000.0).round() / 1000.0,
+                                prod_kw: (pw / 1000.0 * 1000.0).round() / 1000.0,
+                                net_kw: (nw / 1000.0 * 1000.0).round() / 1000.0,
+                                baseline_kw: bl,
+                                baseline_hi_kw: bl_hi,
+                            });
+                        }
+                    }
+                }
+            }
+            "7d" => {
+                if let Ok(mut stmt) = c.prepare(
+                    "SELECT bucket_ts, cons_sum / n, cons_max, prod_sum / n, net_sum / n, hour_paris
+                     FROM rollups_1h WHERE bucket_ts >= ?1 ORDER BY bucket_ts ASC",
+                ) {
+                    if let Ok(rows) = stmt.query_map(params![now - 7 * 86400], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?, r.get::<_, f64>(4)?, r.get::<_, i64>(5)? as u8))
+                    }) {
+                        for (ts, cw, cmax, pw, nw, h) in rows.flatten() {
+                            let dt = Utc.timestamp_opt(ts, 0).single().unwrap_or_else(Utc::now).with_timezone(&Paris);
+                            let dname = dow_fr[dt.weekday().num_days_from_sunday() as usize];
+                            let (bl, bl_hi) = if habits_ready {
+                                habits.get(&h).map(|hb| {
+                                    let hi = (hb.mean_w + sigma_mult * hb.std_w).max(hb.mean_w + min_delta_w);
+                                    (Some(hb.mean_w / 1000.0), Some(hi / 1000.0))
+                                }).unwrap_or((None, None))
+                            } else { (None, None) };
+                            points.push(HistoryPoint {
+                                ts,
+                                label: format!("{dname} {} · {:02}h", dt.day(), dt.hour()),
+                                cons_kw: (cw / 1000.0 * 100.0).round() / 100.0,
+                                cons_max_kw: (cmax / 1000.0 * 100.0).round() / 100.0,
+                                prod_kw: (pw / 1000.0 * 100.0).round() / 100.0,
+                                net_kw: (nw / 1000.0 * 100.0).round() / 100.0,
+                                baseline_kw: bl,
+                                baseline_hi_kw: bl_hi,
+                            });
+                        }
+                    }
+                }
+            }
+            "30d" => {
+                if let Ok(mut stmt) = c.prepare(
+                    "SELECT MIN(bucket_ts), date_paris, SUM(cons_sum / n) / 1000.0, MAX(cons_max) / 1000.0, SUM(prod_sum / n) / 1000.0, SUM(net_sum / n) / 1000.0
+                     FROM rollups_1h WHERE bucket_ts >= ?1 GROUP BY date_paris ORDER BY date_paris ASC",
+                ) {
+                    if let Ok(rows) = stmt.query_map(params![now - 30 * 86400], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?, r.get::<_, f64>(4)?, r.get::<_, f64>(5)?))
+                    }) {
+                        for (ts, _date_s, ckwh, cmax, pkwh, nkwh) in rows.flatten() {
+                            let dt = Utc.timestamp_opt(ts, 0).single().unwrap_or_else(Utc::now).with_timezone(&Paris);
+                            let dname = dow_fr[dt.weekday().num_days_from_sunday() as usize];
+                            points.push(HistoryPoint {
+                                ts,
+                                label: format!("{dname} {}", dt.day()),
+                                cons_kw: (ckwh * 10.0).round() / 10.0,
+                                cons_max_kw: (cmax * 100.0).round() / 100.0,
+                                prod_kw: (pkwh * 100.0).round() / 100.0,
+                                net_kw: (nkwh * 10.0).round() / 10.0,
+                                baseline_kw: None,
+                                baseline_hi_kw: None,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {
+                // 24h from rollups_5m (fallback to samples if < 3 rollups exist yet)
+                if let Ok(mut stmt) = c.prepare(
+                    "SELECT bucket_ts, cons_sum / n, cons_max, prod_sum / n, net_sum / n
+                     FROM rollups_5m WHERE bucket_ts >= ?1 ORDER BY bucket_ts ASC",
+                ) {
+                    if let Ok(rows) = stmt.query_map(params![now - 86400], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?, r.get::<_, f64>(4)?))
+                    }) {
+                        for (ts, cw, cmax, pw, nw) in rows.flatten() {
+                            let dt = Utc.timestamp_opt(ts, 0).single().unwrap_or_else(Utc::now).with_timezone(&Paris);
+                            let h = dt.hour() as u8;
+                            let dname = dow_fr[dt.weekday().num_days_from_sunday() as usize];
+                            let (bl, bl_hi) = if habits_ready {
+                                habits.get(&h).map(|hb| {
+                                    let hi = (hb.mean_w + sigma_mult * hb.std_w).max(hb.mean_w + min_delta_w);
+                                    (Some(hb.mean_w / 1000.0), Some(hi / 1000.0))
+                                }).unwrap_or((None, None))
+                            } else { (None, None) };
+                            points.push(HistoryPoint {
+                                ts,
+                                label: format!("{dname} {}", dt.format("%H:%M")),
+                                cons_kw: (cw / 1000.0 * 100.0).round() / 100.0,
+                                cons_max_kw: (cmax / 1000.0 * 100.0).round() / 100.0,
+                                prod_kw: (pw / 1000.0 * 100.0).round() / 100.0,
+                                net_kw: (nw / 1000.0 * 100.0).round() / 100.0,
+                                baseline_kw: bl,
+                                baseline_hi_kw: bl_hi,
+                            });
+                        }
+                    }
+                }
+                if points.len() < 4 {
+                    points.clear();
+                    if let Ok(mut stmt) = c.prepare(
+                        "SELECT ts, cons_w, prod_w, net_w FROM samples WHERE ts >= ?1 ORDER BY ts ASC",
+                    ) {
+                        if let Ok(rows) = stmt.query_map(params![now - 86400], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?))
+                        }) {
+                            for (ts, cw, pw, nw) in rows.flatten() {
+                                let dt = Utc.timestamp_opt(ts, 0).single().unwrap_or_else(Utc::now).with_timezone(&Paris);
+                                points.push(HistoryPoint {
+                                    ts,
+                                    label: dt.format("%H:%M:%S").to_string(),
+                                    cons_kw: (cw / 1000.0 * 100.0).round() / 100.0,
+                                    cons_max_kw: (cw / 1000.0 * 100.0).round() / 100.0,
+                                    prod_kw: (pw / 1000.0 * 100.0).round() / 100.0,
+                                    net_kw: (nw / 1000.0 * 100.0).round() / 100.0,
+                                    baseline_kw: None,
+                                    baseline_hi_kw: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Totals & cost
+        let mut total_cons_kwh = 0.0;
+        let mut total_prod_kwh = 0.0;
+        let mut total_cost_eur = 0.0;
+        let mut solar_saved_eur = 0.0;
+        let mut peak_val = 0.0;
+        let mut peak_label = String::new();
+
+        for (i, p) in points.iter().enumerate() {
+            let dt_h = if range == "30d" {
+                1.0
+            } else if i > 0 {
+                let d = (p.ts - points[i - 1].ts).clamp(1, 3600) as f64 / 3600.0;
+                d.min(step_hours * 1.5)
+            } else {
+                step_hours
+            };
+            let ckwh = if range == "30d" { p.cons_kw } else { p.cons_kw * dt_h };
+            let pkwh = if range == "30d" { p.prod_kw } else { p.prod_kw * dt_h };
+            let nkwh = if range == "30d" { p.net_kw.max(0.0) } else { p.net_kw.max(0.0) * dt_h };
+            let dt = Utc.timestamp_opt(p.ts, 0).single().unwrap_or_else(Utc::now).with_timezone(&Paris);
+            let (price, _) = settings.current_price_for_hour(dt.hour() as u8);
+            total_cons_kwh += ckwh;
+            total_prod_kwh += pkwh;
+            total_cost_eur += nkwh * price;
+            solar_saved_eur += pkwh.min(ckwh) * price;
+
+            if p.cons_kw > peak_val {
+                peak_val = p.cons_kw;
+                peak_label = p.label.clone();
+            }
+        }
+
+        // Top distinct peaks separated by >= 30 min (or >= 1 day on 30d)
+        let sep_secs = match range {
+            "1h" => 180,
+            "30d" => 86400,
+            "7d" => 3 * 3600,
+            _ => 1800,
+        };
+        let mut sorted_pts = points.clone();
+        sorted_pts.sort_by(|a, b| b.cons_kw.partial_cmp(&a.cons_kw).unwrap_or(std::cmp::Ordering::Equal));
+        let mut peaks: Vec<PeakEntry> = Vec::new();
+        for p in sorted_pts {
+            if peaks.len() >= 4 {
+                break;
+            }
+            if peaks.iter().any(|k| (k.ts - p.ts).abs() < sep_secs) {
+                continue;
+            }
+            let is_anom = p.baseline_hi_kw.map(|hi| p.cons_kw > hi).unwrap_or(false);
+            let sub = if let Some(bl) = p.baseline_kw {
+                let diff = p.cons_kw - bl;
+                if diff >= 0.2 {
+                    format!("+{:.2} kW vs habitude ({:.1} kW)", diff, bl)
+                } else {
+                    format!("dans l'habitude ({:.1} kW)", bl)
+                }
+            } else {
+                format!("max {:.2} {}", p.cons_max_kw, unit)
+            };
+            peaks.push(PeakEntry {
+                ts: p.ts,
+                label: p.label.clone(),
+                title: if is_anom { "Pic hors habitude".into() } else if peaks.is_empty() { "Pic maximal".into() } else { "Pic relevé".into() },
+                sub,
+                kw: p.cons_kw,
+                is_top: peaks.is_empty(),
+                is_anomaly: is_anom,
+            });
+        }
+
+        drop(c);
+        let talon_kw = self.query_talon_kw();
+
+        HistoryResponse {
+            range: range.to_string(),
+            unit: unit.to_string(),
+            kind: kind.to_string(),
+            points,
+            total_cons_kwh: (total_cons_kwh * 100.0).round() / 100.0,
+            total_prod_kwh: (total_prod_kwh * 100.0).round() / 100.0,
+            total_cost_eur: (total_cost_eur * 100.0).round() / 100.0,
+            solar_saved_eur: (solar_saved_eur * 100.0).round() / 100.0,
+            peak_val: (peak_val * 100.0).round() / 100.0,
+            peak_label,
+            talon_kw: talon_kw.map(|v| (v * 100.0).round() / 100.0),
+            peaks,
+        }
+    }
+
+    pub fn query_heatmap(&self) -> HeatmapResponse {
+        let now_paris = Utc::now().with_timezone(&Paris);
+        let today_date = now_paris.date_naive();
+        let now_hour = now_paris.hour() as u8;
+        let dow_fr = ["Dim", "Lun", "Mar", "Mer", "Jeu", "Ven", "Sam"];
+
+        let c = self.conn.lock().unwrap();
+        let mut grid: HashMap<(String, u8), (f64, f64)> = HashMap::new();
+        let cutoff = (Utc::now() - Duration::days(8)).timestamp();
+        if let Ok(mut stmt) = c.prepare(
+            "SELECT date_paris, hour_paris, cons_sum / n / 1000.0, prod_sum / n / 1000.0
+             FROM rollups_1h WHERE bucket_ts >= ?1",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![cutoff], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u8, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?))
+            }) {
+                for (ds, h, ckw, pkw) in rows.flatten() {
+                    grid.insert((ds, h), (ckw, pkw));
+                }
+            }
+        }
+
+        let mut days = Vec::with_capacity(7);
+        let mut all_vals: Vec<f64> = Vec::new();
+        let mut by_hour: Vec<Vec<f64>> = vec![Vec::new(); 24];
+
+        for offset in (0..7).rev() {
+            let d = today_date - Duration::days(offset);
+            let ds = d.format("%Y-%m-%d").to_string();
+            let is_today = offset == 0;
+            let label = format!("{} {}", dow_fr[d.weekday().num_days_from_sunday() as usize], d.day());
+            let mut hours = Vec::with_capacity(24);
+            let mut cons_kwh = 0.0;
+            let mut prod_kwh = 0.0;
+
+            for h in 0u8..24 {
+                let is_future = is_today && h > now_hour;
+                let is_now = is_today && h == now_hour;
+                if is_future {
+                    hours.push(HeatmapCell { cons_kw: None, prod_kw: None, is_future: true, is_now: false });
+                } else if let Some(&(ckw, pkw)) = grid.get(&(ds.clone(), h)) {
+                    all_vals.push(ckw);
+                    by_hour[h as usize].push(ckw);
+                    cons_kwh += ckw;
+                    prod_kwh += pkw;
+                    hours.push(HeatmapCell {
+                        cons_kw: Some((ckw * 100.0).round() / 100.0),
+                        prod_kw: Some((pkw * 100.0).round() / 100.0),
+                        is_future: false,
+                        is_now,
+                    });
+                } else {
+                    hours.push(HeatmapCell { cons_kw: None, prod_kw: None, is_future: false, is_now });
+                }
+            }
+
+            days.push(HeatmapDay {
+                date: ds,
+                label,
+                is_today,
+                cons_kwh: (cons_kwh * 10.0).round() / 10.0,
+                prod_kwh: (prod_kwh * 10.0).round() / 10.0,
+                hours,
+            });
+        }
+
+        all_vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let peak_thr_kw = if all_vals.len() >= 10 {
+            all_vals[(all_vals.len() as f64 * 0.94) as usize].max(3.6)
+        } else {
+            3.8
+        };
+
+        let mut busiest: Option<(u8, f64)> = None;
+        let mut quietest: Option<(u8, f64)> = None;
+        for (h, vals) in by_hour.iter().enumerate() {
+            if vals.is_empty() { continue; }
+            let avg = vals.iter().sum::<f64>() / vals.len() as f64;
+            if busiest.map(|b| avg > b.1).unwrap_or(true) {
+                busiest = Some((h as u8, (avg * 100.0).round() / 100.0));
+            }
+            if quietest.map(|q| avg < q.1).unwrap_or(true) {
+                quietest = Some((h as u8, (avg * 100.0).round() / 100.0));
+            }
+        }
+
+        HeatmapResponse {
+            days,
+            peak_thr_kw: (peak_thr_kw * 10.0).round() / 10.0,
+            busiest_hour: busiest,
+            quietest_hour: quietest,
+        }
+    }
+}

@@ -1,0 +1,12 @@
+/target
+/dist
+/web/node_modules
+/web/dist
+config.json
+*.db
+*.db-shm
+*.db-wal
+.venv
+.env
+server.py
+index.html

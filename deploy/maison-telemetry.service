@@ -1,0 +1,19 @@
+[Unit]
+Description=Maison Telemetry (Rust Axum + SQLite + SSE over WireGuard)
+After=network-online.target wg-quick@wg-freebox.service
+Wants=network-online.target wg-quick@wg-freebox.service
+
+[Service]
+Type=simple
+User=openclaw
+WorkingDirectory=/home/openclaw/workspace/projects/maison-telemetry
+Environment=PORT=8789
+Environment=MAISON_DIST_DIR=/home/openclaw/workspace/projects/maison-telemetry/dist
+Environment=MAISON_DATA_DIR=/home/openclaw/.config/maison-telemetry
+Environment=RUST_LOG=maison_telemetry=info,tower_http=warn
+ExecStart=/home/openclaw/workspace/projects/maison-telemetry/target/release/maison-telemetry
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
