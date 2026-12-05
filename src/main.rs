@@ -2,14 +2,16 @@ mod anomaly;
 mod config;
 mod db;
 mod enphase;
+mod cameras;
 mod freebox;
+mod linky;
 
 use anomaly::{AnomalyEngine, HabitStatus};
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
-    response::sse::{Event, KeepAlive, Sse},
-    routing::{get, post},
+    response::{sse::{Event, KeepAlive, Sse}, Response},
+    routing::{delete, get, post},
     Json, Router,
 };
 use chrono::{Timelike, Utc};
@@ -59,6 +61,9 @@ pub struct SourcesStatus {
     pub enphase_ip: String,
     pub freebox_paired: bool,
     pub freebox_host: String,
+    pub go2rtc_online: bool,
+    pub cameras_count: usize,
+    pub linky_last_import: Option<linky::LinkyImportSummary>,
 }
 
 struct AppState {
@@ -68,6 +73,7 @@ struct AppState {
     settings: RwLock<AppSettings>,
     latest: RwLock<TelemetrySnapshot>,
     tx: broadcast::Sender<String>,
+    http: reqwest::Client,
 }
 
 #[derive(Deserialize)]
@@ -150,10 +156,19 @@ async fn main() {
             enphase_ip: secrets.envoy_ip.clone(),
             freebox_paired: !secrets.freebox_app_token.trim().is_empty(),
             freebox_host: secrets.freebox_host.clone(),
+            go2rtc_online: false,
+            cameras_count: db.list_cameras().len(),
+            linky_last_import: db
+                .get_kv("linky_last_import")
+                .and_then(|v| serde_json::from_str(&v).ok()),
         },
     };
 
     let (tx, _) = broadcast::channel::<String>(32);
+    let http = reqwest::Client::builder()
+        .pool_idle_timeout(Duration::from_secs(30))
+        .build()
+        .expect("failed to build reqwest client");
     let state = Arc::new(AppState {
         db,
         config_path,
@@ -161,7 +176,17 @@ async fn main() {
         settings: RwLock::new(settings),
         latest: RwLock::new(initial),
         tx,
+        http,
     });
+
+    // Sync saved local cameras into go2rtc on startup
+    {
+        let sync_state = state.clone();
+        tokio::spawn(async move {
+            let cams = sync_state.db.list_cameras();
+            cameras::sync_all_cameras(&sync_state.http, &cams).await;
+        });
+    }
 
     // Spawn real-time collector loop
     let bg_state = state.clone();
@@ -184,6 +209,13 @@ async fn main() {
         .route("/api/settings", get(api_get_settings).put(api_put_settings))
         .route("/api/devices/{mac}", post(api_update_device))
         .route("/api/config/enphase", post(api_set_enphase_token))
+        .route("/api/import/myelectricaldata", post(api_import_linky))
+        .route("/api/cameras", get(api_list_cameras).post(api_create_camera))
+        .route("/api/cameras/scan", post(api_scan_lan_cameras))
+        .route("/api/cameras/{id}", delete(api_delete_camera))
+        .route("/api/cameras/{id}/snapshot", get(api_camera_snapshot))
+        .route("/api/cameras/{id}/mp4", get(api_camera_mp4))
+        .route("/api/cameras/{id}/mjpeg", get(api_camera_mjpeg))
         .route("/api/health", get(|| async { Json(serde_json::json!({"ok": true})) }))
         .fallback_service(ServeDir::new(&dist_dir).fallback(ServeFile::new(&index_file)))
         .layer(CompressionLayer::new())
@@ -304,11 +336,24 @@ async fn collector_loop(state: Arc<AppState>) {
             lan_events: state.db.list_lan_events(30),
             talon_kw: state.db.query_talon_kw().map(|v| (v * 100.0).round() / 100.0),
             settings: set,
-            sources: SourcesStatus {
-                enphase_configured: !sec.enphase_token.trim().is_empty(),
-                enphase_ip: sec.envoy_ip.clone(),
-                freebox_paired: !sec.freebox_app_token.trim().is_empty(),
-                freebox_host: sec.freebox_host.clone(),
+            sources: {
+                let (g2_ok, _) = if tick % 10 == 0 {
+                    cameras::go2rtc_info(&state.http).await
+                } else {
+                    (state.latest.read().await.sources.go2rtc_online, None)
+                };
+                SourcesStatus {
+                    enphase_configured: !sec.enphase_token.trim().is_empty(),
+                    enphase_ip: sec.envoy_ip.clone(),
+                    freebox_paired: !sec.freebox_app_token.trim().is_empty(),
+                    freebox_host: sec.freebox_host.clone(),
+                    go2rtc_online: g2_ok,
+                    cameras_count: state.db.list_cameras().len(),
+                    linky_last_import: state
+                        .db
+                        .get_kv("linky_last_import")
+                        .and_then(|v| serde_json::from_str(&v).ok()),
+                }
             },
         };
 
@@ -432,4 +477,109 @@ fn detect_tailscale_ipv4() -> Option<String> {
     }
     let s = String::from_utf8_lossy(&out.stdout);
     s.lines().map(str::trim).find(|l| l.starts_with("100.")).map(String::from)
+}
+
+
+async fn api_import_linky(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<linky::LinkyImportReq>,
+) -> Result<Json<linky::LinkyImportSummary>, (StatusCode, Json<serde_json::Value>)> {
+    match linky::import_myelectricaldata(&st.db, req).await {
+        Ok(summary) => Ok(Json(summary)),
+        Err(msg) => Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))),
+    }
+}
+
+async fn api_list_cameras(State(st): State<Arc<AppState>>) -> Json<cameras::CamerasOverview> {
+    let (go2rtc_online, go2rtc_version) = cameras::go2rtc_info(&st.http).await;
+    let cams = st.db.list_cameras();
+    let public = cams.iter().map(cameras::to_public).collect();
+    Json(cameras::CamerasOverview {
+        go2rtc_online,
+        go2rtc_version,
+        cameras: public,
+    })
+}
+
+async fn api_create_camera(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<cameras::CameraCreateReq>,
+) -> Result<Json<cameras::CameraPublic>, (StatusCode, Json<serde_json::Value>)> {
+    let name = req.name.trim().to_string();
+    let source_url = req.source_url.trim().to_string();
+    if name.is_empty() || source_url.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Nom et URL du flux requis." })),
+        ));
+    }
+    let id = req
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| cameras::make_cam_id(&name));
+    let cam = db::CameraRecord {
+        id: id.clone(),
+        name,
+        location: req.location.unwrap_or_else(|| "Extérieur".into()).trim().to_string(),
+        kind: req.kind.unwrap_or_else(|| "rtsp".into()).trim().to_lowercase(),
+        source_url,
+        enabled: req.enabled.unwrap_or(true),
+        created_at: Utc::now().timestamp(),
+    };
+    st.db.upsert_camera(&cam).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("SQLite: {e}") })),
+        )
+    })?;
+    if let Err(e) = cameras::sync_camera_to_go2rtc(&st.http, &cam).await {
+        warn!("go2rtc sync warning for {}: {e}", cam.id);
+    }
+    Ok(Json(cameras::to_public(&cam)))
+}
+
+async fn api_delete_camera(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> StatusCode {
+    let _ = cameras::delete_camera_from_go2rtc(&st.http, &id).await;
+    match st.db.delete_camera(&id) {
+        Ok(_) => StatusCode::NO_CONTENT,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+async fn api_scan_lan_cameras(State(st): State<Arc<AppState>>) -> Json<cameras::LanScanResponse> {
+    let hosts = st.latest.read().await.freebox.hosts.clone();
+    Json(cameras::scan_lan_devices(&hosts).await)
+}
+
+async fn api_camera_snapshot(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Response, StatusCode> {
+    if st.db.get_camera(&id).is_none() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    cameras::proxy_snapshot(&st.http, &id).await
+}
+
+async fn api_camera_mp4(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Response, StatusCode> {
+    if st.db.get_camera(&id).is_none() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    cameras::proxy_stream(&st.http, &id, "mp4").await
+}
+
+async fn api_camera_mjpeg(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Response, StatusCode> {
+    if st.db.get_camera(&id).is_none() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    cameras::proxy_stream(&st.http, &id, "mjpeg").await
 }

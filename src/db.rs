@@ -8,6 +8,31 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CameraRecord {
+    pub id: String,
+    pub name: String,
+    pub location: String,
+    pub kind: String,
+    pub source_url: String,
+    pub enabled: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportedHourlyBucket {
+    pub bucket_ts: i64,
+    pub date_paris: String,
+    pub dow: i64,
+    pub hour_paris: i64,
+    pub cons_sum: f64,
+    pub cons_max: f64,
+    pub prod_sum: f64,
+    pub net_sum: f64,
+    pub n: i64,
+}
+
 pub struct Db {
     conn: Mutex<Connection>,
 }
@@ -230,6 +255,15 @@ impl Db {
             );
             CREATE INDEX IF NOT EXISTS idx_anomalies_ts ON anomalies(ts DESC);
             CREATE INDEX IF NOT EXISTS idx_lan_events_ts ON lan_events(ts DESC);
+            CREATE TABLE IF NOT EXISTS cameras (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                location TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                source_url TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL
+            );
             ",
         )?;
         Ok(Self { conn: Mutex::new(conn) })
@@ -910,5 +944,136 @@ impl Db {
             busiest_hour: busiest,
             quietest_hour: quietest,
         }
+    }
+
+    pub fn get_kv(&self, key: &str) -> Option<String> {
+        let c = self.conn.lock().unwrap();
+        c.query_row("SELECT value FROM kv WHERE key = ?1", params![key], |r| r.get(0))
+            .optional()
+            .unwrap_or(None)
+    }
+
+    pub fn set_kv(&self, key: &str, value: &str) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO kv(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn count_rollup_hours(&self) -> i64 {
+        let c = self.conn.lock().unwrap();
+        c.query_row("SELECT COUNT(*) FROM rollups_1h", [], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
+    pub fn import_hourly_rollups(&self, rows: &[ImportedHourlyBucket]) -> rusqlite::Result<usize> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let mut inserted = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO rollups_1h (bucket_ts, date_paris, dow, hour_paris, cons_sum, cons_max, prod_sum, net_sum, n)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
+            for r in rows {
+                let changed = stmt.execute(params![
+                    r.bucket_ts,
+                    r.date_paris,
+                    r.dow,
+                    r.hour_paris,
+                    r.cons_sum,
+                    r.cons_max,
+                    r.prod_sum,
+                    r.net_sum,
+                    r.n,
+                ])?;
+                inserted += changed;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn list_cameras(&self) -> Vec<CameraRecord> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = match c.prepare(
+            "SELECT id, name, location, kind, source_url, enabled, created_at FROM cameras ORDER BY created_at ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(CameraRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    location: r.get(2)?,
+                    kind: r.get(3)?,
+                    source_url: r.get(4)?,
+                    enabled: r.get::<_, i64>(5)? != 0,
+                    created_at: r.get(6)?,
+                })
+            })
+            .ok();
+        let mut out = Vec::new();
+        if let Some(iter) = rows {
+            for item in iter.flatten() {
+                out.push(item);
+            }
+        }
+        out
+    }
+
+    pub fn get_camera(&self, id: &str) -> Option<CameraRecord> {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT id, name, location, kind, source_url, enabled, created_at FROM cameras WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(CameraRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    location: r.get(2)?,
+                    kind: r.get(3)?,
+                    source_url: r.get(4)?,
+                    enabled: r.get::<_, i64>(5)? != 0,
+                    created_at: r.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .unwrap_or(None)
+    }
+
+    pub fn upsert_camera(&self, cam: &CameraRecord) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO cameras (id, name, location, kind, source_url, enabled, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               location = excluded.location,
+               kind = excluded.kind,
+               source_url = excluded.source_url,
+               enabled = excluded.enabled",
+            params![
+                cam.id,
+                cam.name,
+                cam.location,
+                cam.kind,
+                cam.source_url,
+                if cam.enabled { 1i64 } else { 0i64 },
+                cam.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_camera(&self, id: &str) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute("DELETE FROM cameras WHERE id = ?1", params![id])?;
+        Ok(())
     }
 }

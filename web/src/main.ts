@@ -66,7 +66,15 @@ interface TelemetrySnapshot {
   active_anomalies: AnomalyRecord[]; recent_anomalies: AnomalyRecord[];
   lan_events: LanEvent[]; talon_kw: number | null;
   settings: AppSettings;
-  sources: { enphase_configured: boolean; enphase_ip: string; freebox_paired: boolean; freebox_host: string };
+  sources: {
+    enphase_configured: boolean; enphase_ip: string; freebox_paired: boolean; freebox_host: string;
+    go2rtc_online?: boolean; cameras_count?: number;
+    linky_last_import?: {
+      prm_masked: string; imported_at: number; days_requested: number;
+      hours_inserted: number; hours_total_in_db: number; points_cons: number; points_prod: number;
+      date_from: string; date_to: string; note: string;
+    } | null;
+  };
   user_email?: string | null;
 }
 interface HistoryPoint { ts: number; label: string; cons_kw: number; cons_max_kw: number; prod_kw: number; net_kw: number; baseline_kw: number | null; baseline_hi_kw: number | null; }
@@ -79,6 +87,24 @@ interface HistoryResponse {
 interface HeatmapResponse {
   days: { date: string; label: string; is_today: boolean; cons_kwh: number; prod_kwh: number; hours: { cons_kw: number | null; prod_kw: number | null; is_future: boolean; is_now: boolean }[] }[];
   peak_thr_kw: number; busiest_hour: [number, number] | null; quietest_hour: [number, number] | null;
+}
+
+
+interface CameraPublic {
+  id: string; name: string; location: string; kind: string; source_masked: string;
+  enabled: boolean; created_at: number; stream_mp4: string; stream_mjpeg: string;
+  snapshot_url: string; local_direct: boolean;
+}
+interface CamerasOverview {
+  go2rtc_online: boolean; go2rtc_version: string | null; cameras: CameraPublic[];
+}
+interface LanScanFinding {
+  ip: string; name: string; vendor: string; mac: string; open_ports: number[];
+  detected_role: string; direct_stream_possible: boolean; suggested_kind: string;
+  suggested_url: string; note: string;
+}
+interface LanScanResponse {
+  scanned_hosts: number; subnet: string; deco_nat_warning: boolean; findings: LanScanFinding[];
 }
 
 /* ── Icons ───────────────────────────────────────────────────────── */
@@ -152,6 +178,10 @@ const S = {
   hist: null as HistoryResponse | null,
   heat: null as HeatmapResponse | null,
   netHist: [] as NetPoint[],
+  cameras: null as CamerasOverview | null,
+  camScan: null as LanScanResponse | null,
+  camScanning: false,
+  camMode: {} as Record<string, "mp4" | "mjpeg" | "snap">,
 };
 
 const TF_LBL: Record<string, string> = {
@@ -613,57 +643,219 @@ function renderNetwork(snap: TelemetrySnapshot): string {
   </div>`;
 }
 
-/* ── PAGE 3 · CAMÉRAS & SONNETTE (Same 4 / 8+4 layout!) ──────────── */
-function renderCameras(): string {
+/* ── PAGE 3 · CAMÉRAS & SONNETTE (4 / 8+4 / 12 layout) ──────────── */
+function renderCameras(snap: TelemetrySnapshot): string {
+  const ov = S.cameras;
+  const cams = ov?.cameras ?? [];
+  const g2 = ov?.go2rtc_online ?? snap.sources.go2rtc_online ?? false;
+  const g2Ver = ov?.go2rtc_version ? `v${ov.go2rtc_version}` : "127.0.0.1:1984";
+  const decoNat = snap.freebox.security?.double_nat_detected ?? true;
+  const scan = S.camScan;
+  const directCount = cams.filter((c) => c.local_direct).length;
+
+  const camGridHtml = cams.length
+    ? `<div class="cam-grid">${cams.map((c) => {
+        const mode = S.camMode[c.id] || "mp4";
+        const ts = Date.now();
+        const media = mode === "mp4"
+          ? `<video class="cam-video" autoplay muted playsinline controls poster="${esc(c.snapshot_url)}?t=${ts}" src="${esc(c.stream_mp4)}"></video>`
+          : mode === "mjpeg"
+          ? `<img class="cam-video" src="${esc(c.stream_mjpeg)}" alt="${esc(c.name)}" />`
+          : `<img class="cam-video" src="${esc(c.snapshot_url)}?t=${ts}" alt="${esc(c.name)}" />`;
+        return `<div class="cam-card">
+          <div class="cam-head">
+            <div>
+              <strong>${esc(c.name)}</strong>
+              <span class="cam-loc">${esc(c.location)} · ${esc(c.kind.toUpperCase())}</span>
+            </div>
+            <span class="pill ${c.local_direct ? "ok" : "warn"}">${c.local_direct ? "Direct local" : "Cloud"}</span>
+          </div>
+          <div class="cam-stage">${media}</div>
+          <div class="cam-foot">
+            <span class="mono cam-src" title="${esc(c.source_masked)}">${esc(c.source_masked)}</span>
+            <div class="cam-acts">
+              <button class="btn sm ${mode === "mp4" ? "pri" : ""}" data-cam-mode="${esc(c.id)}:mp4">MP4</button>
+              <button class="btn sm ${mode === "mjpeg" ? "pri" : ""}" data-cam-mode="${esc(c.id)}:mjpeg">MJPEG</button>
+              <button class="btn sm ${mode === "snap" ? "pri" : ""}" data-cam-mode="${esc(c.id)}:snap">Photo</button>
+              <button class="btn sm" data-cam-del="${esc(c.id)}">Suppr.</button>
+            </div>
+          </div>
+        </div>`;
+      }).join("")}</div>`
+    : `<div class="slot-grid" style="margin-top:8px">
+        <div class="slot-card" style="--c:var(--ok)">
+          <h3>${ic("cam", 15)}<span>Flux direct 100 % local (zéro cloud)</span></h3>
+          <p><strong>TP-Link Tapo, Reolink, UniFi, Hikvision, Dahua, RTSP/ONVIF :</strong> flux tiré en direct sur le LAN via WireGuard + <code>go2rtc</code>, servi ici en HTTPS privé.</p>
+          <div class="slot-foot"><span>go2rtc ${esc(g2Ver)}</span><span class="pill ${g2 ? "ok" : "warn"}">${g2 ? "Prêt" : "Hors ligne"}</span></div>
+        </div>
+        <div class="slot-card" style="--c:var(--grd)">
+          <h3>${ic("bell", 15)}<span>Blink &amp; Google Nest (API cloud requise)</span></h3>
+          <p>Blink (batterie) et Nest ne publient <strong>pas de flux RTSP local</strong>. Ils passent par leur API officielle/communautaire (<code>blinkpy</code> 2FA / Google SDM 5 $).</p>
+          <div class="slot-foot"><span>Snapshots &amp; alertes</span><span class="pill warn">Cloud requis</span></div>
+        </div>
+      </div>`;
+
+  const scanHtml = scan
+    ? `<div class="sp s-12">
+        <div class="cap2">${ic("search", 14)}<span>Résultat du scan local (${esc(scan.subnet)} · ${scan.scanned_hosts} hôtes actifs)</span><span class="r">${scan.findings.length} détecté(s)</span></div>
+        ${scan.deco_nat_warning ? `<div class="scan-note warn"><strong>TP-Link Deco M4R détecté en mode Routeur NAT :</strong> les caméras et objets connectés sur le Wi-Fi Deco (<code>192.168.x.x</code>) sont masqués. Passez le Deco en mode <strong>Point d’accès (AP)</strong> dans l’app TP-Link Deco puis relancez le scan.</div>` : ""}
+        ${scan.findings.length
+          ? `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Appareil</th><th>IP LAN</th><th>Ports ouverts</th><th>Type &amp; Flux direct</th><th>Diagnostic</th><th></th></tr></thead><tbody>
+              ${scan.findings.map((f) => `<tr>
+                <td><strong>${esc(f.name)}</strong><div class="sub">${esc(f.vendor || f.mac)}</div></td>
+                <td class="mono">${esc(f.ip)}</td>
+                <td class="mono">${f.open_ports.length ? f.open_ports.join(", ") : "—"}</td>
+                <td><span class="pill ${f.direct_stream_possible ? "ok" : "warn"}">${esc(f.detected_role)}</span></td>
+                <td>${esc(f.note)}</td>
+                <td>${f.suggested_url ? `<button class="btn sm pri" data-fill-cam="${esc(f.name)}|${esc(f.suggested_kind)}|${esc(f.suggested_url)}">Pré-remplir</button>` : ""}</td>
+              </tr>`).join("")}
+            </tbody></table></div>`
+          : `<div class="lbl" style="margin-top:8px">Aucune caméra IP avec port RTSP/ONVIF (554, 2020, 8000) trouvée sur les ${scan.scanned_hosts} appareils visibles sur 192.168.1.x.</div>`}
+      </div>`
+    : (decoNat
+        ? `<div class="sp s-12">
+            <div class="cap2">${ic("wifi", 14)}<span>Découverte automatique des caméras sur le réseau</span><span class="r">192.168.1.0/24</span></div>
+            <div class="scan-note warn"><strong>Action recommandée :</strong> vos caméras / sonnette sont probablement sur le Wi-Fi <code>deco_M4R</code> (NAT <code>192.168.x.x</code>). Dans l’app <strong>TP-Link Deco</strong> → <em>Plus → Avancé → Mode de fonctionnement → Point d’accès</em>, puis cliquez sur <strong>Scanner le LAN</strong> ci-dessus.</div>
+          </div>`
+        : "");
+
   return `<div class="sv">
-    <div class="tile" style="--c:var(--grd);--t:10%">
-      <div class="cap2">${ic("bell", 14)}<span>Sonnette</span><span class="state"><i></i>Prêt</span></div>
-      <div class="big">Blink</div>
-      <div class="tline">Connexion Cloud Blink (2FA)</div>
-      <div class="tfoot"><div class="mlbl"><span>Appels &amp; snapshots</span><span>0 lié</span></div></div>
+    <div class="tile" style="--c:var(--ok);--t:10%">
+      <div class="cap2">${ic("server", 14)}<span>Relais local go2rtc</span><span class="state ${g2 ? "" : "warn"}"><i></i>${g2 ? "Actif" : "Arrêté"}</span></div>
+      <div class="big">${g2 ? "Local" : "Off"}</div>
+      <div class="tline">RTSP · Tapo · ONVIF · MJPEG · MP4</div>
+      <div class="tfoot"><div class="mlbl"><span>Sur haros via WireGuard</span><span class="mono">${esc(g2Ver)}</span></div></div>
     </div>
-    <div class="tile" style="--c:var(--ok);--t:8%">
-      <div class="cap2">${ic("cam", 14)}<span>Caméras</span><span class="state"><i></i>Prêt</span></div>
-      <div class="big">0<u>/ 4</u></div>
-      <div class="tline">Blink · RTSP · WebRTC local</div>
-      <div class="tfoot"><div class="mlbl"><span>Flux chiffré</span><span>0 port ouvert</span></div></div>
+    <div class="tile" style="--c:var(--grd);--t:10%">
+      <div class="cap2">${ic("cam", 14)}<span>Caméras configurées</span><span class="state"><i></i>${cams.length > 0 ? "En ligne" : "Prêt"}</span></div>
+      <div class="big">${cams.length}<u>flux</u></div>
+      <div class="tline">${directCount} direct(s) LAN · ${cams.length - directCount} autre(s)</div>
+      <div class="tfoot"><div class="mlbl"><span>Zéro port exposé</span><span>Proxy Rust</span></div></div>
     </div>
     <div class="tile" style="--c:var(--sol);--t:8%">
-      <div class="cap2">${ic("activity", 14)}<span>Détections 24 h</span><span class="state"><i></i>Calme</span></div>
-      <div class="big">0</div>
-      <div class="tline">Mouvements &amp; sonneries</div>
-      <div class="tfoot"><div class="mlbl"><span>Historique SQLite</span><span>prêt</span></div></div>
+      <div class="cap2">${ic("search", 14)}<span>Découverte LAN</span><span class="state ${decoNat ? "warn" : ""}"><i></i>${decoNat ? "NAT Deco" : "Visible"}</span></div>
+      <div class="big">${snap.freebox.hosts.filter((h) => h.active).length}<u>actifs</u></div>
+      <div class="tline">${decoNat ? "Deco .154 masque 192.168.x.x" : "Tous les hôtes sur 192.168.1.x"}</div>
+      <div class="tfoot"><div class="mlbl"><span>Ports 554 · 2020 · 8000</span><span>Auto-scan</span></div></div>
     </div>
     <div class="tile" style="--c:var(--sand);--t:8%">
       <div class="cap2">${ic("shield", 14)}<span>Accès privé</span><span class="state"><i></i>Actif</span></div>
       <div class="big">OTP</div>
       <div class="tline">Cloudflare Access · 6 emails</div>
-      <div class="tfoot"><div class="mlbl"><span>Via haros + WireGuard</span><span>100 % privé</span></div></div>
+      <div class="tfoot"><div class="mlbl"><span>Chiffré bout-en-bout</span><span>100 % privé</span></div></div>
     </div>
 
-    <div class="sp s-8 band2">
-      <div class="cap2">${ic("cam", 14)}<span>Flux &amp; Derniers aperçus</span><span class="r">En attente de connexion</span></div>
-      <div class="slot-grid">
-        <div class="slot-card" style="--c:var(--grd)">
-          <h3>${ic("bell", 15)}<span>Sonnette Entrée (Blink)</span></h3>
-          <p>Dernier snapshot à la demande, alerte sonnerie et niveau de batterie.</p>
-          <div class="slot-foot"><span>API Blink Cloud</span><span class="pill warn">À connecter</span></div>
+    <div class="sp s-8">
+      <div class="cap2">
+        ${ic("cam", 14)}<span>Flux caméras locaux &amp; directs</span>
+        <span class="r" style="display:flex;gap:8px;align-items:center">
+          <button class="btn sm pri" id="scan-lan-btn" ${S.camScanning ? "disabled" : ""}>${S.camScanning ? "Scan en cours…" : "Scanner le LAN"}</button>
+        </span>
+      </div>
+      ${camGridHtml}
+    </div>
+
+    <div class="sp s-4">
+      <div class="cap2">${ic("sliders", 14)}<span>Ajouter un flux local</span></div>
+      <div class="cam-form">
+        <div class="fgrid" style="margin-top:8px">
+          <div class="fld"><label>Nom</label><input id="cam-name" type="text" placeholder="Entrée / Jardin" /></div>
+          <div class="fld"><label>Zone</label><input id="cam-loc" type="text" value="Extérieur" /></div>
         </div>
-        <div class="slot-card" style="--c:var(--ok)">
-          <h3>${ic("cam", 15)}<span>Caméras locales (RTSP / go2rtc)</span></h3>
-          <p>Flux direct WebRTC/HLS pour Tapo, Reolink ou UniFi sans cloud tiers.</p>
-          <div class="slot-foot"><span>Relais WireGuard</span><span class="pill">Prêt</span></div>
+        <div class="fld" style="margin-top:8px">
+          <label>Protocole</label>
+          <select id="cam-kind">
+            <option value="rtsp">RTSP direct (Tapo / Reolink / UniFi / IP)</option>
+            <option value="tapo">TP-Link Tapo natif (tapo://)</option>
+            <option value="onvif">ONVIF local (onvif://)</option>
+            <option value="mjpeg">HTTP / MJPEG / Snapshot</option>
+          </select>
+        </div>
+        <div class="fld" style="margin-top:8px">
+          <label>URL source locale (LAN 192.168.1.x)</label>
+          <input id="cam-url" type="text" placeholder="rtsp://user:pass@192.168.1.42:554/stream1" />
+        </div>
+        <div style="margin-top:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <button class="btn pri" id="add-cam-btn">Connecter le flux</button>
+          <span class="dr-msg" id="cam-msg"></span>
+        </div>
+        <div class="lbl" style="margin-top:10px;font-size:11px;line-height:1.45">
+          <strong>Exemples locaux :</strong><br/>
+          Tapo : <code>rtsp://compte:mdp@192.168.1.X:554/stream1</code><br/>
+          Reolink : <code>rtsp://admin:mdp@192.168.1.X:554/h264Preview_01_main</code>
         </div>
       </div>
     </div>
 
-    <div class="sp s-4 band2">
-      <div class="cap2">${ic("clock", 14)}<span>Alertes &amp; Historique Caméras</span></div>
-      <div class="rows scroll-y" style="margin-top:8px">
-        <div class="lbl">Dès qu’une caméra ou sonnette est connectée, l’historique horodaté (sonneries, mouvements, alertes batterie/hors-ligne) s’affichera ici.</div>
-      </div>
-    </div>
+    ${scanHtml}
   </div>`;
+}
+
+async function fetchCameras() {
+  const res = await fetch("/api/cameras").then((r) => r.json()).catch(() => null);
+  if (res) S.cameras = res;
+}
+
+function bindCamerasEvents() {
+  document.getElementById("scan-lan-btn")?.addEventListener("click", async () => {
+    S.camScanning = true;
+    render(true);
+    const res = await fetch("/api/cameras/scan", { method: "POST" }).then((r) => r.json()).catch(() => null);
+    S.camScanning = false;
+    if (res) S.camScan = res;
+    render(true);
+  });
+
+  document.getElementById("add-cam-btn")?.addEventListener("click", async () => {
+    const name = (document.getElementById("cam-name") as HTMLInputElement).value.trim();
+    const location = (document.getElementById("cam-loc") as HTMLInputElement).value.trim() || "Extérieur";
+    const kind = (document.getElementById("cam-kind") as HTMLSelectElement).value;
+    const source_url = (document.getElementById("cam-url") as HTMLInputElement).value.trim();
+    const msg = document.getElementById("cam-msg")!;
+    if (!name || !source_url) { msg.textContent = "Nom et URL requis"; return; }
+    msg.textContent = "Connexion…";
+    const r = await fetch("/api/cameras", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, location, kind, source_url }),
+    });
+    if (r.ok) {
+      await fetchCameras();
+      render(true);
+    } else {
+      const err = await r.json().catch(() => ({ error: "Erreur" }));
+      msg.textContent = err.error || "Erreur";
+    }
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-cam-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const [id, mode] = btn.dataset.camMode!.split(":");
+      S.camMode[id] = mode as "mp4" | "mjpeg" | "snap";
+      render(true);
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-cam-del]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.dataset.camDel!;
+      await fetch(`/api/cameras/${encodeURIComponent(id)}`, { method: "DELETE" });
+      await fetchCameras();
+      render(true);
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-fill-cam]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const [name, kind, url] = btn.dataset.fillCam!.split("|");
+      const nEl = document.getElementById("cam-name") as HTMLInputElement | null;
+      const kEl = document.getElementById("cam-kind") as HTMLSelectElement | null;
+      const uEl = document.getElementById("cam-url") as HTMLInputElement | null;
+      if (nEl) nEl.value = name;
+      if (kEl && ["rtsp", "tapo", "onvif", "mjpeg"].includes(kind)) kEl.value = kind;
+      if (uEl) { uEl.value = url; uEl.focus(); }
+    });
+  });
 }
 
 /* ── PAGE 4 · DOMOTIQUE & CLIMAT (Same 4 / 8+4 layout!) ──────────── */
@@ -757,7 +949,32 @@ function renderSettingsPage(snap: TelemetrySnapshot): string {
         <span class="dr-msg" id="save-msg"></span>
       </div>
 
-      <div class="cap2" style="margin-top:18px">${ic("sun", 14)}<span>03 · Sources locales (WireGuard)</span></div>
+      <div class="cap2" style="margin-top:18px">${ic("zap", 14)}<span>03 · Historique Linky (MyElectricalData / Enedis)</span></div>
+      <div class="lbl" style="margin-top:6px;font-size:11px;line-height:1.45">
+        Importez jusqu’à 1 an de courbe de charge Linky (pas 30 min) pour remplir immédiatement la heatmap 7j×24h et calibrer la baseline d’habitudes sans attendre 24 h.
+        ${snap.sources.linky_last_import
+          ? `<div style="margin-top:4px;color:var(--ok)">Dernier import : <strong>${snap.sources.linky_last_import.hours_inserted} h</strong> ajoutées (${esc(snap.sources.linky_last_import.date_from)} → ${esc(snap.sources.linky_last_import.date_to)} · PRM ${esc(snap.sources.linky_last_import.prm_masked)})</div>`
+          : ""}
+      </div>
+      <div class="fgrid" style="margin-top:8px">
+        <div class="fld"><label>PRM / PDL Linky (14 chiffres)</label><input id="linky-prm" type="text" placeholder="ex: 14235678901234" /></div>
+        <div class="fld"><label>Période à importer</label>
+          <select id="linky-days">
+            <option value="30" selected>30 derniers jours</option>
+            <option value="90">90 derniers jours (3 mois)</option>
+            <option value="180">180 derniers jours (6 mois)</option>
+            <option value="365">365 jours (1 an)</option>
+          </select>
+        </div>
+      </div>
+      <div class="fld" style="margin-top:8px"><label>Token MyElectricalData</label><input id="linky-tok" type="password" placeholder="Coller le token généré sur myelectricaldata.fr…" /></div>
+      <div style="margin-top:10px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <button class="btn pri" id="import-linky-btn">Importer l’historique Linky</button>
+        <a href="https://myelectricaldata.fr/" target="_blank" rel="noopener" style="color:var(--tx3);font-size:11px;text-decoration:underline">Obtenir mon token sur myelectricaldata.fr ↗</a>
+        <span class="dr-msg" id="linky-msg"></span>
+      </div>
+
+      <div class="cap2" style="margin-top:18px">${ic("sun", 14)}<span>04 · Sources locales (WireGuard)</span></div>
       <div class="fgrid">
         <div class="fld"><label>IP Enphase Envoy</label><input id="enp-ip" type="text" value="${esc(snap.sources.enphase_ip)}" /></div>
         <div class="fld"><label>Freebox Pop</label><input type="text" value="${snap.freebox.info.reachable ? "Connectée (WireGuard)" : "Hors ligne"}" disabled /></div>
@@ -771,7 +988,7 @@ function renderSettingsPage(snap: TelemetrySnapshot): string {
     </div>
 
     <div class="sp s-6">
-      <div class="cap2">${ic("wifi", 14)}<span>04 · Appareils LAN (${hosts.length}) — renommer &amp; confiance</span></div>
+      <div class="cap2">${ic("wifi", 14)}<span>05 · Appareils LAN (${hosts.length}) — renommer &amp; confiance</span></div>
       <div style="max-height:600px;overflow-y:auto;margin-top:8px;padding-right:4px">
         ${hosts.map((h) => `
           <div class="dev-edit" data-mac="${esc(h.mac)}">
@@ -803,13 +1020,42 @@ function bindSettingsEvents() {
       alert_new_mac: (document.getElementById("set-mac") as HTMLInputElement).checked,
     };
     const r = await fetch("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-    if (r.ok) { document.getElementById("save-msg")!.textContent = "Enregistré"; await refreshAllHistory(); }
+    if (r.ok) { document.getElementById("save-msg")!.textContent = "Enregistré"; await refreshAllHistory(); fetchCameras(); }
   });
   document.getElementById("ack-all-btn")?.addEventListener("click", async () => {
     await fetch("/api/anomalies/ack-all", { method: "POST" });
     if (S.snap) S.snap.active_anomalies = [];
     renderAlertBar();
     document.getElementById("save-msg")!.textContent = "Alertes acquittées";
+  });
+  document.getElementById("import-linky-btn")?.addEventListener("click", async () => {
+    const prm = (document.getElementById("linky-prm") as HTMLInputElement).value.trim();
+    const token = (document.getElementById("linky-tok") as HTMLInputElement).value.trim();
+    const days = parseInt((document.getElementById("linky-days") as HTMLSelectElement).value, 10) || 30;
+    const msg = document.getElementById("linky-msg")!;
+    const btn = document.getElementById("import-linky-btn") as HTMLButtonElement;
+    if (!prm || !token) { msg.textContent = "PRM et Token requis"; return; }
+    btn.disabled = true;
+    msg.textContent = `Import Enedis (${days} j) en cours…`;
+    try {
+      const r = await fetch("/api/import/myelectricaldata", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prm, token, days }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (r.ok) {
+        (document.getElementById("linky-tok") as HTMLInputElement).value = "";
+        msg.textContent = `${data.hours_inserted} h importées (${data.hours_total_in_db} h en base) !`;
+        await refreshAllHistory();
+      } else {
+        msg.textContent = data.error || "Erreur import Linky";
+      }
+    } catch {
+      msg.textContent = "Erreur réseau";
+    } finally {
+      btn.disabled = false;
+    }
   });
   document.getElementById("save-enphase")?.addEventListener("click", async () => {
     const token = (document.getElementById("enp-tok") as HTMLInputElement).value.trim();
@@ -940,7 +1186,7 @@ function render(forcePage = true) {
   renderAlertBar();
 
   const activeTag = document.activeElement?.tagName || "";
-  if (!forcePage && (S.section === "settings" || activeTag === "INPUT" || activeTag === "SELECT")) return;
+  if (!forcePage && (S.section === "settings" || S.section === "cameras" || activeTag === "INPUT" || activeTag === "SELECT")) return;
 
   const page = document.getElementById("page")!;
   if (S.section === "energy") {
@@ -958,14 +1204,14 @@ function render(forcePage = true) {
     });
   } else {
     if (chart) { chart.dispose(); chart = null; chartDomKey = ""; }
-    if (S.section === "cameras") page.innerHTML = renderCameras();
+    if (S.section === "cameras") { page.innerHTML = renderCameras(S.snap); bindCamerasEvents(); }
     else if (S.section === "domotique") page.innerHTML = renderDomotique();
     else { page.innerHTML = renderSettingsPage(S.snap); bindSettingsEvents(); }
   }
   history.replaceState(null, "", "#" + S.section);
 }
 
-function go(section: Section) { S.section = section; render(true); }
+function go(section: Section) { S.section = section; if (section === "cameras") { fetchCameras().then(() => render(true)); } render(true); }
 
 async function refreshAllHistory() {
   const [rh, rm, rn] = await Promise.all([
