@@ -109,6 +109,16 @@ pub struct LanEvent {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkHistoryPoint {
+    pub ts: i64,
+    pub label: String,
+    pub down_mbps: f64,
+    pub up_mbps: f64,
+    pub cpu_c: Option<f64>,
+    pub lan_active: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct SampleInput {
     pub ts: i64,
@@ -772,6 +782,40 @@ impl Db {
             talon_kw: talon_kw.map(|v| (v * 100.0).round() / 100.0),
             peaks,
         }
+    }
+
+    pub fn query_network_history(&self, range: &str) -> Vec<NetworkHistoryPoint> {
+        let now = Utc::now().timestamp();
+        let span = if range == "1h" { 3600 } else { 86400 };
+        let bucket = if range == "1h" { 30 } else { 300 };
+        let c = self.conn.lock().unwrap();
+        let mut pts = Vec::new();
+        let sql = "SELECT (ts / ?1) * ?1 AS b, AVG(COALESCE(fbx_down, 0)), AVG(COALESCE(fbx_up, 0)), AVG(fbx_cpu), MAX(COALESCE(lan_active, 0))
+                   FROM samples WHERE ts >= ?2 GROUP BY b ORDER BY b ASC";
+        if let Ok(mut stmt) = c.prepare(sql) {
+            if let Ok(rows) = stmt.query_map(params![bucket, now - span], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, f64>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, Option<f64>>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            }) {
+                for (ts, down, up, cpu, act) in rows.flatten() {
+                    let dt = Utc.timestamp_opt(ts, 0).single().unwrap_or_else(Utc::now).with_timezone(&Paris);
+                    pts.push(NetworkHistoryPoint {
+                        ts,
+                        label: dt.format("%H:%M").to_string(),
+                        down_mbps: (down * 100.0).round() / 100.0,
+                        up_mbps: (up * 100.0).round() / 100.0,
+                        cpu_c: cpu.map(|v| (v * 10.0).round() / 10.0),
+                        lan_active: act,
+                    });
+                }
+            }
+        }
+        pts
     }
 
     pub fn query_heatmap(&self) -> HeatmapResponse {

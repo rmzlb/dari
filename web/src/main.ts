@@ -31,7 +31,6 @@ interface SecurityAudit {
   double_nat_detected: boolean;
   checks: { label: string; status: "ok" | "warn" | "alert"; detail: string }[];
 }
-interface ConnectionLog { date: number; state: string; link: string; bw_down_mbps: number; bw_up_mbps: number; }
 interface FreeboxData {
   info: { reachable: boolean; box_model_name: string | null; api_version: string | null };
   paired: boolean; stale: boolean;
@@ -46,7 +45,6 @@ interface FreeboxData {
   } | null;
   system: { firmware: string | null; uptime: string | null; temp_cpu: number | null; temp_box: number | null; fan_rpm: number | null } | null;
   security: SecurityAudit;
-  connection_logs: ConnectionLog[];
   error: string | null;
 }
 interface HabitStatus {
@@ -56,6 +54,7 @@ interface HabitStatus {
 }
 interface AnomalyRecord { id: number; ts: number; kind: string; severity: string; title: string; detail: string; value: number | null; baseline: number | null; ack: boolean; }
 interface LanEvent { id: number; ts: number; mac: string; name: string; ip: string; event: string; detail: string; }
+interface NetPoint { ts: number; label: string; down_mbps: number; up_mbps: number; cpu_c: number | null; lan_active: number; }
 interface AppSettings {
   tariff_mode: string; price_hp_eur: number; price_hc_eur: number; hc_start_hour: number; hc_end_hour: number;
   alert_sensitivity: string; alert_new_mac: boolean; alert_freebox_cpu_c: number; alert_upload_mbps: number;
@@ -64,7 +63,8 @@ interface AppSettings {
 interface TelemetrySnapshot {
   ts: number; paris_time: string; tariff_slot: string; tariff_eur_kwh: number; hourly_cost_eur: number;
   enphase: EnphaseData; freebox: FreeboxData; habit: HabitStatus;
-  active_anomalies: AnomalyRecord[]; lan_events: LanEvent[]; talon_kw: number | null;
+  active_anomalies: AnomalyRecord[]; recent_anomalies: AnomalyRecord[];
+  lan_events: LanEvent[]; talon_kw: number | null;
   settings: AppSettings;
   sources: { enphase_configured: boolean; enphase_ip: string; freebox_paired: boolean; freebox_host: string };
   user_email?: string | null;
@@ -81,7 +81,7 @@ interface HeatmapResponse {
   peak_thr_kw: number; busiest_hour: [number, number] | null; quietest_hour: [number, number] | null;
 }
 
-/* ── Icons (1.5px stroke, zero emojis) ───────────────────────────── */
+/* ── Icons ───────────────────────────────────────────────────────── */
 const ICONS: Record<string, string> = {
   home: '<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>',
@@ -96,9 +96,6 @@ const ICONS: Record<string, string> = {
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   wifi: '<path d="M5 12.55a11 11 0 0 1 14 0M1.42 9a16 16 0 0 1 21.16 0M8.53 16.11a6 6 0 0 1 6.95 0M12 20h.01"/>',
   shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
-  arrow: '<path d="M5 12h14M13 6l6 6-6 6"/>',
-  arrowL: '<path d="M19 12H5M11 6l-6 6 6 6"/>',
-  x: '<path d="M18 6 6 18M6 6l12 12"/>',
   pylon: '<path d="M12 2v20M3 6h18M5 6l7 6 7-6M4 22l8-16 8 16"/>',
   activity: '<path d="M22 12h-4l-3 8L9 4l-3 8H2"/>',
   zap: '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>',
@@ -120,15 +117,16 @@ const ago = (ts: number, now: number) => {
   const s = Math.max(0, now - ts);
   return s < 120 ? "à l’inst." : s < 3600 ? Math.round(s / 60) + " min" : s < 86400 ? Math.round(s / 3600) + " h" : Math.round(s / 86400) + " j";
 };
-const fmtBytes = (b: number | null | undefined) => {
-  if (b == null) return "—";
-  if (b >= 1e9) return nf(b / 1e9, 1) + " Go";
-  if (b >= 1e6) return nf(b / 1e6, 0) + " Mo";
-  if (b >= 1e3) return nf(b / 1e3, 0) + " ko";
-  return b + " o";
+const shortUptime = (raw: string | null | undefined): string => {
+  if (!raw) return "—";
+  const j = raw.match(/(\d+)\s*jour/i)?.[1];
+  const h = raw.match(/(\d+)\s*heure/i)?.[1];
+  const m = raw.match(/(\d+)\s*min/i)?.[1];
+  if (j) return `${j} j ${h || "0"} h`;
+  if (h) return `${h} h ${m || "0"} m`;
+  return m ? `${m} min` : raw.slice(0, 12);
 };
-const fmtTime = (ts: number) => new Date(ts * 1000).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-const fmtDate = (ts: number) => new Date(ts * 1000).toLocaleString("fr-FR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+const fmtTime = (ts: number) => new Date(ts * 1000).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
 const hh = (h: number) => String(h % 24).padStart(2, "0");
 const hostLabel = (h: FreeboxHost) => h.custom_name || h.name;
 const cssv = (n: string) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
@@ -145,6 +143,7 @@ const S = {
   section: "energy" as Section,
   energyMode: "simple" as "simple" | "cons",
   tf: "24h" as "1h" | "24h" | "7d" | "30d",
+  netTf: "24h" as "1h" | "24h",
   lanFilter: "active" as "active" | "all" | "wifi" | "eth" | "priv" | "untrusted",
   lanSearch: "",
   sseState: "connecting" as "connecting" | "live" | "reconnecting",
@@ -152,6 +151,7 @@ const S = {
   snap: null as TelemetrySnapshot | null,
   hist: null as HistoryResponse | null,
   heat: null as HeatmapResponse | null,
+  netHist: [] as NetPoint[],
 };
 
 const TF_LBL: Record<string, string> = {
@@ -176,60 +176,39 @@ function renderSidebar() {
 
   const tiles: { id: Section; kbd: string; icon: string; title: string; color: string; val: string; sub: string }[] = [
     {
-      id: "energy",
-      kbd: "1",
-      icon: "zap",
-      title: "Énergie",
+      id: "energy", kbd: "1", icon: "zap", title: "Énergie",
       color: snap?.habit.state === "unusual" ? "var(--pk)" : "var(--sol)",
       val: cons != null ? `${nf(Math.round(cons))} W` : "—",
       sub: prod != null && prod >= 20 ? `sol. ${nf(Math.round(prod))} W` : `${nf(snap?.enphase.prod_today_kwh, 2)} kWh`,
     },
     {
-      id: "network",
-      kbd: "2",
-      icon: "shield",
-      title: "Réseau & Sécu",
+      id: "network", kbd: "2", icon: "shield", title: "Réseau & Sécu",
       color: intrus > 0 ? "var(--pk)" : "var(--ok)",
       val: hosts.length ? `${active} / ${hosts.length}` : "—",
       sub: intrus > 0 ? `${intrus} intrus` : `score ${secScore}`,
     },
     {
-      id: "cameras",
-      kbd: "3",
-      icon: "cam",
-      title: "Caméras",
-      color: "var(--grd)",
-      val: "Blink · Sonnette",
-      sub: "prêt",
+      id: "cameras", kbd: "3", icon: "cam", title: "Caméras",
+      color: "var(--grd)", val: "Blink · Sonnette", sub: "prêt",
     },
     {
-      id: "domotique",
-      kbd: "4",
-      icon: "thermo",
-      title: "Domotique",
-      color: "var(--sand)",
-      val: "Nest · Clims",
-      sub: "prêt",
+      id: "domotique", kbd: "4", icon: "thermo", title: "Domotique",
+      color: "var(--sand)", val: "Nest · Clims", sub: "prêt",
     },
   ];
 
-  const nav = document.getElementById("sb-nav")!;
-  nav.innerHTML = tiles.map((t) => `
+  document.getElementById("sb-nav")!.innerHTML = tiles.map((t) => `
     <button class="nav-tile" data-nav="${t.id}" style="--tc:${t.color}" ${S.section === t.id ? 'aria-current="page"' : ""}>
       <div class="nt-top">
-        <span class="nt-title">${ic(t.icon, 16)}<span>${t.title}</span></span>
+        <span class="nt-title">${ic(t.icon, 15)}<span>${t.title}</span></span>
         <span class="nt-kbd">${t.kbd}</span>
       </div>
-      <div class="nt-val">
-        <span>${t.val}</span>
-        <small>${t.sub}</small>
-      </div>
+      <div class="nt-val"><span>${t.val}</span><small>${t.sub}</small></div>
     </button>
   `).join("");
 
   document.getElementById("sb-settings")!.setAttribute("aria-pressed", String(S.section === "settings"));
-  const meta = document.getElementById("sb-meta")!;
-  meta.textContent = S.userEmail ? S.userEmail : "WireGuard · Enphase + Freebox";
+  document.getElementById("sb-meta")!.textContent = S.userEmail || "WireGuard · Enphase + Freebox";
 
   const st = document.getElementById("st-pill")!;
   const txt = document.getElementById("st-txt")!;
@@ -242,54 +221,41 @@ function renderSidebar() {
   }
 }
 
-/* ── Contextual Topbar ───────────────────────────────────────────── */
+/* ── Topbar ──────────────────────────────────────────────────────── */
 function renderTopbar() {
   const tb = document.getElementById("topbar")!;
   if (S.section === "energy") {
     tb.innerHTML = `
-      <div class="tb-title">${ic("zap", 15)}<span>Énergie &amp; Habitudes</span><small>Enphase Envoy · 9 micro-onduleurs</small></div>
+      <div class="tb-title">${ic("zap", 15)}<span>Énergie &amp; Habitudes</span><small>Enphase · 9 micro-onduleurs</small></div>
       <div class="tb-r">
-        <div class="seg" role="group" aria-label="Mode énergie">
-          <button data-emode="simple" aria-pressed="${S.energyMode === "simple"}">Simple</button>
-          <button data-emode="cons" aria-pressed="${S.energyMode === "cons"}">Consolidé</button>
-        </div>
-        <div class="seg" role="group" aria-label="Période">
-          ${(["1h", "24h", "7d", "30d"] as const).map((k) => `<button data-tf="${k}" aria-pressed="${S.tf === k}">${k.toUpperCase().replace("D", "J")}</button>`).join("")}
-        </div>
+        <div class="seg"><button data-emode="simple" aria-pressed="${S.energyMode === "simple"}">Simple</button><button data-emode="cons" aria-pressed="${S.energyMode === "cons"}">Consolidé</button></div>
+        <div class="seg">${(["1h", "24h", "7d", "30d"] as const).map((k) => `<button data-tf="${k}" aria-pressed="${S.tf === k}">${k.toUpperCase().replace("D", "J")}</button>`).join("")}</div>
       </div>`;
   } else if (S.section === "network") {
     const hosts = S.snap?.freebox.hosts ?? [];
     const active = hosts.filter((h) => h.active).length;
     const wifi = hosts.filter((h) => h.link_type.startsWith("Wi-Fi")).length;
     const eth = hosts.filter((h) => h.link_type.startsWith("Ethernet")).length;
-    const priv = hosts.filter((h) => h.is_private_mac).length;
     const susp = hosts.filter((h) => !h.trusted).length;
     tb.innerHTML = `
-      <div class="tb-title">${ic("shield", 15)}<span>Réseau &amp; Détection d’intrus</span><small>Freebox Pop · Wi-Fi + Switch + Pare-feu</small></div>
+      <div class="tb-title">${ic("shield", 15)}<span>Réseau &amp; Sécurité</span><small>Freebox Pop · Wi-Fi + Switch</small></div>
       <div class="tb-r">
-        <div class="seg sm" role="group">
-          ${([
-            ["active", `Actifs ${active}`],
-            ["all", `Tous ${hosts.length}`],
-            ["wifi", `Wi-Fi ${wifi}`],
-            ["eth", `Ethernet ${eth}`],
-            ["priv", `MAC priv. ${priv}`],
-            ...(susp > 0 ? [["untrusted", `Suspects ${susp}`]] : []),
-          ] as [typeof S.lanFilter, string][])
-            .map(([k, lbl]) => `<button data-lf="${k}" aria-pressed="${S.lanFilter === k}">${lbl}</button>`)
-            .join("")}
+        <div class="seg sm"><button data-ntf="1h" aria-pressed="${S.netTf === "1h"}">1H</button><button data-ntf="24h" aria-pressed="${S.netTf === "24h"}">24H</button></div>
+        <div class="seg sm">
+          ${([["active", `Actifs ${active}`], ["all", `Tous ${hosts.length}`], ["wifi", `Wi-Fi ${wifi}`], ["eth", `Eth ${eth}`], ...(susp > 0 ? [["untrusted", `Suspects ${susp}`]] : [])] as [typeof S.lanFilter, string][])
+            .map(([k, lbl]) => `<button data-lf="${k}" aria-pressed="${S.lanFilter === k}">${lbl}</button>`).join("")}
         </div>
       </div>`;
   } else if (S.section === "cameras") {
-    tb.innerHTML = `<div class="tb-title">${ic("cam", 15)}<span>Caméras &amp; Sonnette</span><small>Module prêt pour Blink &amp; flux locaux</small></div>`;
+    tb.innerHTML = `<div class="tb-title">${ic("cam", 15)}<span>Caméras &amp; Sonnette</span><small>Blink &amp; flux privés</small></div>`;
   } else if (S.section === "domotique") {
-    tb.innerHTML = `<div class="tb-title">${ic("thermo", 15)}<span>Domotique &amp; Climat</span><small>Prêt pour Google Nest, Clims Wi-Fi, Capteurs &amp; Prises</small></div>`;
+    tb.innerHTML = `<div class="tb-title">${ic("thermo", 15)}<span>Domotique &amp; Climat</span><small>Nest, Clims, Capteurs &amp; Prises</small></div>`;
   } else {
-    tb.innerHTML = `<div class="tb-title">${ic("sliders", 15)}<span>Paramètres</span><small>Tarifs HP/HC, alertes lissées, appareils LAN &amp; sources</small></div>`;
+    tb.innerHTML = `<div class="tb-title">${ic("sliders", 15)}<span>Paramètres</span><small>Tarifs, alertes lissées, appareils &amp; sources</small></div>`;
   }
 }
 
-/* ── Alerts Strip ────────────────────────────────────────────────── */
+/* ── Alert Strip ─────────────────────────────────────────────────── */
 function renderAlertBar() {
   const el = document.getElementById("alert-bar")!;
   const list = S.snap?.active_anomalies ?? [];
@@ -301,18 +267,13 @@ function renderAlertBar() {
   }).join("");
 }
 
-/* ── Braun Orthogonal Animated Flow SVG ──────────────────────────── */
+/* ── Compact Ortho Flow SVG ──────────────────────────────────────── */
 function flowSVG(w: number, h: number, snap: TelemetrySnapshot): string {
   const en = snap.enphase;
-  const prod = Math.max(0, en.production_w ?? 0);
-  const cons = Math.max(0, en.consumption_w ?? 0);
-  const net = en.net_w ?? cons - prod;
-  const imp = Math.max(0, net);
-  const exp = Math.max(0, -net);
-  const cov = cons > 0 ? Math.min(100, (prod / cons) * 100) : 0;
+  const prod = Math.max(0, en.production_w ?? 0), cons = Math.max(0, en.consumption_w ?? 0), net = en.net_w ?? cons - prod;
+  const imp = Math.max(0, net), exp = Math.max(0, -net), cov = cons > 0 ? Math.min(100, (prod / cons) * 100) : 0;
 
-  const P: string[] = [];
-  const T: string[] = [];
+  const P: string[] = [], T: string[] = [];
   const sw = (W: number) => Math.max(1.2, Math.min(3.2, 1.2 + (2 * W) / 4500));
   const drawPath = (d: string, W: number, col: string) => {
     if (W < 20) { P.push(`<path class="fl" d="${d}" stroke="var(--tx4)" stroke-width="1" stroke-dasharray="2 4"/>`); return; }
@@ -330,7 +291,9 @@ function flowSVG(w: number, h: number, snap: TelemetrySnapshot): string {
   const txt = (x: number, y: number, a: string, s: string, cls = "fl-l") =>
     `<text x="${x}" y="${y}" text-anchor="${a}" class="${cls}">${s}</text>`;
 
-  const xL = w * 0.22, xR = w * 0.78, xm = w * 0.5, yTop = 44, bw = Math.min(156, w * 0.44), bh = 46, yMid = h * 0.52, yBot = h - 38;
+  const xL = w * 0.22, xR = w * 0.78, xm = w * 0.5;
+  const yTop = 40, bw = Math.min(148, w * 0.48), bh = 42, yMid = h * 0.50, yBot = h - 34;
+
   drawPath(`M${xL},${yTop} V${yMid} H${xm - bw / 2}`, prod, "var(--sol)");
   if (exp >= 20) drawPath(`M${xm + bw / 2},${yMid} H${xR} V${yTop}`, exp, "var(--ok)");
   else drawPath(`M${xR},${yTop} V${yMid} H${xm + bw / 2}`, imp, "var(--grd)");
@@ -348,16 +311,16 @@ function flowSVG(w: number, h: number, snap: TelemetrySnapshot): string {
   P.push(`<rect x="${xm - bw / 2}" y="${yMid - bh / 2}" width="${bw}" height="${bh}" rx="3" fill="var(--pn2)" stroke="var(--ln2)"/>`);
 
   T.push(
-    txt(xL, 12, "middle", "SOLAIRE"), val(xL, 32, "middle", nf(Math.round(prod)), "W"),
-    txt(xR, 12, "middle", exp >= 20 ? "EXPORT EDF" : "RÉSEAU EDF"), val(xR, 32, "middle", nf(Math.round(exp >= 20 ? exp : imp)), "W"),
-    txt(xm, yMid - bh / 2 - 8, "middle", `MAISON · AUTOCONSO ${nf(cov, 1)} %`), val(xm, yMid + 8, "middle", nf(Math.round(cons)), "W", "fl-v fl-big"),
-    txt(xL, yBot + 15, "middle", "CHARGE ACTIVE"), val(xL, yBot + 32, "middle", nf(Math.round(activeW)), "W"),
-    txt(xR, yBot + 15, "middle", snap.talon_kw ? "TALON NUIT" : "TALON EST."), val(xR, yBot + 32, "middle", nf(Math.round(Math.min(cons, talonW))), "W"),
+    txt(xL, 12, "middle", "SOLAIRE"), val(xL, 30, "middle", nf(Math.round(prod)), "W"),
+    txt(xR, 12, "middle", exp >= 20 ? "EXPORT" : "RÉSEAU"), val(xR, 30, "middle", nf(Math.round(exp >= 20 ? exp : imp)), "W"),
+    txt(xm, yMid - bh / 2 - 7, "middle", `MAISON · ${nf(cov, 0)}% SOL.`), val(xm, yMid + 7, "middle", nf(Math.round(cons)), "W", "fl-v fl-big"),
+    txt(xL, yBot + 14, "middle", "ACTIF"), val(xL, yBot + 30, "middle", nf(Math.round(activeW)), "W"),
+    txt(xR, yBot + 14, "middle", "TALON"), val(xR, yBot + 30, "middle", nf(Math.round(Math.min(cons, talonW))), "W"),
   );
   return `<svg viewBox="0 0 ${w} ${h}" role="img" aria-label="Flux temps réel">${P.join("")}${T.join("")}</svg>`;
 }
 
-/* ── Heatmap Helper ──────────────────────────────────────────────── */
+/* ── Heatmap ─────────────────────────────────────────────────────── */
 function hmLevel(v: number, thr: number): number {
   const steps = [0.6, 1.0, 1.6, 2.4, Math.min(3.2, thr * 0.85), thr];
   let l = 0; while (l < 6 && v >= steps[l]) l++; return l;
@@ -382,98 +345,95 @@ function heatmapHTML(heat: HeatmapResponse | null): string {
   return s + "</div>";
 }
 
-/* ── PAGE 1 · ÉNERGIE (Simple + Consolidé) ───────────────────────── */
+/* ── PAGE 1 · ÉNERGIE (4 KPI / 8+4 Courbe+Flux / 12 Heatmap) ─────── */
 function renderEnergySimple(snap: TelemetrySnapshot, hist: HistoryResponse | null, heat: HeatmapResponse | null): string {
   const en = snap.enphase;
-  const prod = en.production_w ?? 0;
-  const cons = en.consumption_w ?? 0;
-  const net = en.net_w ?? cons - prod;
-  const cov = cons > 0 ? Math.min(100, (prod / cons) * 100) : 0;
-  const gridPct = 100 - cov;
+  const prod = en.production_w ?? 0, cons = en.consumption_w ?? 0, net = en.net_w ?? cons - prod;
+  const cov = cons > 0 ? Math.min(100, (prod / cons) * 100) : 0, gridPct = 100 - cov;
   const solOn = prod >= 20, imp = net >= 20, exp = net <= -20;
   const habit = snap.habit;
   const lvl = habit.state === "unusual" ? ["Hors habitude", "var(--pk)", "14%"]
     : cons >= 3200 ? ["Élevée", "var(--pk)", "11%"]
     : cons >= 1000 ? ["Modérée", "var(--tx2)", "5%"] : ["Sobre", "var(--ok)", "10%"];
   const invs = en.inverters || [];
-  const invNow = invs.reduce((s, v) => s + v.watts, 0);
-  const invMax = invs.reduce((s, v) => s + v.max_watts, 0);
+  const invNow = invs.reduce((s, v) => s + v.watts, 0), invMax = invs.reduce((s, v) => s + v.max_watts, 0);
   const pctW = (v: number, m: number) => `${Math.max(0, Math.min(100, (v / Math.max(1, m)) * 100)).toFixed(1)}%`;
   const meterMax = Math.max(6, Math.ceil((hist?.peak_val || 5) * 1.15));
   const usualKw = habit.usual_w != null ? habit.usual_w / 1000 : null;
-  const busyTxt = heat?.busiest_hour ? `<span>plus chargé <b>${hh(heat.busiest_hour[0])}–${hh(heat.busiest_hour[0] + 1)} h</b> · ${nf(heat.busiest_hour[1], 1)} kW</span>` : "";
-  const quietTxt = heat?.quietest_hour ? `<span>plus calme <b>${hh(heat.quietest_hour[0])}–${hh(heat.quietest_hour[0] + 1)} h</b> · ${nf(heat.quietest_hour[1], 1)} kW</span>` : "";
+  const energyAlerts = (snap.recent_anomalies || []).filter((a) => ["power_habit", "grid_voltage", "enphase_offline"].includes(a.kind));
 
   return `<div class="sv">
     <div class="tile" style="--c:var(--sol);--t:${solOn ? "12%" : "5%"};--o:${solOn ? 1 : 0.55}">
-      <div class="cap2">${ic("sun", 15)}<span>Solaire</span><span class="state"><i></i>${solOn ? "Produit" : "Nuit"}</span></div>
+      <div class="cap2">${ic("sun", 14)}<span>Solaire</span><span class="state"><i></i>${solOn ? "Produit" : "Nuit"}</span></div>
       <div class="big">${big(prod)}<u>W</u></div>
       <div class="tline">Auj. <b>${nf(en.prod_today_kwh, 2)} kWh</b> · 7 j <b>${nf(en.prod_7d_kwh, 2)} kWh</b></div>
       <div class="tfoot">
         <div class="inv9">${invs.map((v) => `<i><b class="g" style="height:${pctW(v.max_watts, 230)}"></b>${v.watts > 0 ? `<b style="height:${pctW(v.watts, 230)}"></b>` : ""}</i>`).join("")}</div>
-        <div class="mlbl"><span>${invs.length} micro-onduleurs</span><span>${solOn ? nf(invNow) + " W" : "pic " + nf(invMax) + " W"}</span></div>
+        <div class="mlbl"><span>${invs.length} panneaux</span><span>${solOn ? nf(invNow) + " W" : "pic " + nf(invMax) + " W"}</span></div>
       </div>
-      <span class="to${solOn ? "" : " idle"}">${ic("arrow", 12)}</span>
     </div>
 
     <div class="tile" style="--c:${lvl[1]};--t:${lvl[2]}">
-      <div class="cap2">${ic("home", 15)}<span>Maison</span><span class="state"><i></i>${lvl[0]}</span></div>
+      <div class="cap2">${ic("home", 14)}<span>Maison</span><span class="state"><i></i>${lvl[0]}</span></div>
       <div class="big">${big(cons)}<u>W</u></div>
       <div class="tline">${esc(habit.summary)}</div>
       <div class="tfoot">
         <div class="meter"><i style="width:${pctW(cons / 1000, meterMax)}"></i>${usualKw != null ? `<s style="left:${pctW(usualKw, meterMax)}"></s>` : ""}</div>
-        <div class="mlbl">
-          <span>${usualKw != null ? `habituel ${hh(habit.current_hour)}h : ${nf(usualKw, 1)} kW` : `profil ${habit.hours_collected}/${habit.required_hours} h`}</span>
-          <span>${nf(snap.hourly_cost_eur, 2)} €/h · ${snap.tariff_slot}</span>
-        </div>
+        <div class="mlbl"><span>${usualKw != null ? `hab. ${hh(habit.current_hour)}h : ${nf(usualKw, 1)} kW` : `profil ${habit.hours_collected}/${habit.required_hours} h`}</span><span>${nf(snap.hourly_cost_eur, 2)} €/h</span></div>
       </div>
     </div>
 
     <div class="tile" style="--c:${exp ? "var(--ok)" : "var(--grd)"};--t:${imp || exp ? "12%" : "5%"}">
-      <div class="cap2">${ic("pylon", 15)}<span>Réseau</span><span class="state"><i></i>${exp ? "Export" : imp ? "Import" : "Équilibre"}</span></div>
+      <div class="cap2">${ic("pylon", 14)}<span>Réseau EDF</span><span class="state"><i></i>${exp ? "Export" : imp ? "Import" : "Équilibre"}</span></div>
       <div class="big">${big(Math.abs(net))}<u>W</u></div>
       <div class="tline"><b>${nf(en.voltage_v, 1)} V</b> · <b>${nf(en.freq_hz, 2)} Hz</b> · PF <b>${nf(en.power_factor, 2)}</b></div>
       <div class="tfoot">
         <div class="split"><i style="flex:${Math.max(0.5, cov).toFixed(1)};background:var(--sol)"></i><i style="flex:${Math.max(0.5, gridPct).toFixed(1)};background:var(--grd)"></i></div>
         <div class="mlbl"><span>solaire ${nf(cov, 1)} %</span><span>réseau ${nf(gridPct, 1)} %</span></div>
       </div>
-      <span class="to left${imp || exp ? "" : " idle"}">${ic(exp ? "arrow" : "arrowL", 12)}</span>
     </div>
 
     <div class="tile" style="--c:${snap.active_anomalies.length ? "var(--pk)" : "var(--ok)"};--t:10%">
-      <div class="cap2">${ic("activity", 15)}<span>Coût &amp; Habitudes</span><span class="state"><i></i>${snap.active_anomalies.length ? snap.active_anomalies.length + " alerte" : "Normal"}</span></div>
+      <div class="cap2">${ic("activity", 14)}<span>Coût &amp; Alertes</span><span class="state"><i></i>${snap.active_anomalies.length ? snap.active_anomalies.length + " alerte" : "Normal"}</span></div>
       <div class="big">${hist ? nf(hist.total_cost_eur, 2) : "—"}<u>€</u></div>
-      <div class="tline">Sur ${TF_LBL[S.tf]} · solaire éco. <b>${hist ? nf(hist.solar_saved_eur, 2) + " €" : "—"}</b></div>
+      <div class="tline">Éco. solaire <b>${hist ? nf(hist.solar_saved_eur, 2) + " €" : "—"}</b> · ${snap.tariff_slot}</div>
       <div class="tfoot">
         <div class="meter"><i style="width:${Math.min(100, Math.round((habit.hours_collected / Math.max(1, habit.required_hours)) * 100))}%"></i></div>
-        <div class="mlbl"><span>${habit.ready ? "Baseline lissée active" : `Apprentissage ${habit.hours_collected}/${habit.required_hours} h`}</span><span>${snap.tariff_slot} · ${nf(snap.tariff_eur_kwh, 4)} €</span></div>
+        <div class="mlbl"><span>${habit.ready ? "Habitudes actives" : `Apprentissage ${habit.hours_collected}/${habit.required_hours} h`}</span><span>${nf(snap.tariff_eur_kwh, 4)} €</span></div>
       </div>
     </div>
 
-    <div class="sp s-chart">
+    <div class="sp s-8 band2">
       <div class="cap2">${ic("activity", 14)}<span>${hist?.unit === "kWh" ? "Énergie" : "Puissance"} · ${TF_LBL[S.tf]}</span>
         <span class="r">
-          <span class="key" style="--c:var(--cons)"><i></i>Conso<b>${hist ? nf(hist.total_cons_kwh, S.tf === "1h" ? 2 : 1) + " kWh" : "—"}</b></span>
-          <span class="key" style="--c:var(--sol)"><i></i>Solaire<b>${hist ? nf(hist.total_prod_kwh, 2) + " kWh" : "—"}</b></span>
+          <span class="key" style="--c:var(--cons)"><i></i>Conso <b>${hist ? nf(hist.total_cons_kwh, S.tf === "1h" ? 2 : 1) + " kWh" : "—"}</b></span>
+          <span class="key" style="--c:var(--sol)"><i></i>Solaire <b>${hist ? nf(hist.total_prod_kwh, 2) + " kWh" : "—"}</b></span>
           ${habit.ready && S.tf !== "30d" ? `<span class="key" style="--c:var(--tx3)"><i class="dash"></i>Habitude</span>` : ""}
         </span>
       </div>
       <div class="chart" id="ch"></div>
     </div>
 
-    <div class="sp s-flow">
-      <div class="cap2">${ic("zap", 14)}<span>Flux en temps réel</span><span class="r"><span>${snap.tariff_slot} <b>${nf(snap.hourly_cost_eur, 2)} €/h</b></span></span></div>
-      <div class="flow-box" data-flow="simple" style="margin-top:6px"></div>
-      <div class="flow-kpis">
-        <div class="fk"><span>Autoconso</span><b>${nf(cov, 1)} %</b></div>
-        <div class="fk"><span>Cumul prod.</span><b>${nf(en.prod_lifetime_kwh, 0)} kWh</b></div>
-        <div class="fk"><span>Cumul conso</span><b>${nf(en.cons_lifetime_kwh, 0)} kWh</b></div>
-        <div class="fk"><span>Sensibilité</span><b>${esc(snap.settings.alert_sensitivity)}</b></div>
+    <div class="sp s-4 band2">
+      <div class="cap2">${ic("zap", 14)}<span>Flux &amp; Alertes</span><span class="r"><b>${snap.tariff_slot}</b> · ${nf(snap.hourly_cost_eur, 2)} €/h</span></div>
+      <div class="flow-box" data-flow="simple" style="margin-top:4px"></div>
+      <div class="subsec" style="margin-top:6px;padding-top:8px">
+        <div class="subhd"><span>Historique alertes lissées</span><span>${energyAlerts.length ? energyAlerts.length + " réc." : "0 anomalie"}</span></div>
+        <div class="rows">
+          ${energyAlerts.slice(0, 2).map((a) => `<div class="row" style="grid-template-columns:46px minmax(0,1fr)"><span class="t">${fmtTime(a.ts)}</span><span class="nm">${esc(a.title)}</span></div>`).join("")
+            || `<div class="lbl" style="padding:2px 0">Aucune dérive hors habitude · mode ${esc(snap.settings.alert_sensitivity)}</div>`}
+        </div>
       </div>
     </div>
 
-    <div class="sp s-heat">
-      <div class="cap2">${ic("layout", 14)}<span>Habitudes · 7 jours × 24 h</span><span class="r">${busyTxt}${quietTxt}${heatLegend(heat?.peak_thr_kw ?? 3.8)}</span></div>
+    <div class="sp s-12">
+      <div class="cap2">${ic("layout", 14)}<span>Habitudes · 7 jours × 24 h</span>
+        <span class="r">
+          ${heat?.busiest_hour ? `<span>pic <b>${hh(heat.busiest_hour[0])}h</b> · ${nf(heat.busiest_hour[1], 1)} kW</span>` : ""}
+          ${heat?.quietest_hour ? `<span>calme <b>${hh(heat.quietest_hour[0])}h</b> · ${nf(heat.quietest_hour[1], 1)} kW</span>` : ""}
+          ${heatLegend(heat?.peak_thr_kw ?? 3.8)}
+        </span>
+      </div>
       ${heatmapHTML(heat)}
     </div>
   </div>`;
@@ -495,8 +455,7 @@ function renderEnergyCons(snap: TelemetrySnapshot, hist: HistoryResponse | null,
       <span class="v">${nf(p.kw, hist?.unit === "kWh" ? 1 : 2)}<u>${hist?.unit || "kW"}</u></span>
       <span class="sb">${esc(p.sub)}</span>
     </div>`).join("") || `<div class="row"><span class="t">—</span><span class="nm" style="color:var(--tx3)">Collecte en cours…</span><span class="v"></span></div>`;
-  const invs = en.inverters || [];
-  const N = 16;
+  const invs = en.inverters || [], N = 16;
   const invSeg = '<div class="seg9">' + invs.map((v) => {
     const on = Math.round((v.watts / 230) * N), mx = Math.max(0, Math.round((v.max_watts / 230) * N) - 1);
     return `<div><span class="w">${v.watts}</span><div class="col">${Array.from({ length: N }, (_, i) => `<i class="${i < on ? "on" : ""}${i === mx ? " mx" : ""}"></i>`).join("")}</div><span class="sn">${esc(v.sn)}</span></div>`;
@@ -507,24 +466,24 @@ function renderEnergyCons(snap: TelemetrySnapshot, hist: HistoryResponse | null,
     <div class="cell c-cons">${cap("01", "Consommation", esc(snap.paris_time))}<div class="rd">${big(cons)}<u>W</u></div><div class="rs">réseau <b>${nf(Math.round(net))} W</b> · solaire <b>${nf(cov, 1)} %</b> · <b>${nf(snap.hourly_cost_eur, 2)} €/h</b></div></div>
     <div class="cell c-sol">${cap("02", "Solaire")}<div class="rd md">${big(prod)}<u>W</u></div><div class="rs">auj. <b>${nf(en.prod_today_kwh, 2)}</b> · 7 j <b>${nf(en.prod_7d_kwh, 2)}</b> kWh</div></div>
     <div class="cell c-elec">${cap("03", "Télémétrie électrique", `conso vie <b>${nf(en.cons_lifetime_kwh, 0)} kWh</b>`)}<div class="el">${elec.map(([k, x, u]) => `<div><span class="k">${k}</span><span class="x">${x}<u>${u}</u></span></div>`).join("")}</div></div>
-    <div class="cell c-flow">${cap("04", "Flux temps réel", `${esc(snap.tariff_slot)} · ${nf(snap.tariff_eur_kwh, 4)} €`)}<div class="flow-box" data-flow="cons" style="margin-top:8px"></div></div>
+    <div class="cell c-flow">${cap("04", "Flux", `${esc(snap.tariff_slot)}`)}<div class="flow-box" data-flow="cons" style="margin-top:6px"></div></div>
     <div class="cell c-curve">${cap("05", "Puissance · " + TF_LBL[S.tf], hist && hist.peak_val > 0 ? `pic <b>${nf(hist.peak_val, 2)} ${hist.unit}</b>` : "")}<div class="chart" id="ch" style="margin-top:8px"></div></div>
-    <div class="cell c-peaks peaks">${cap("06", "Pics & habitudes", snap.habit.ready ? "actif" : `${snap.habit.hours_collected}/${snap.habit.required_hours}h`)}<div class="rows" style="margin-top:6px">${peaksRows}</div></div>
+    <div class="cell c-peaks peaks">${cap("06", "Pics & habitudes", snap.habit.ready ? "actif" : `${snap.habit.hours_collected}/${snap.habit.required_hours}h`)}<div class="rows scroll-y" style="margin-top:6px">${peaksRows}</div></div>
     <div class="cell c-heat">${cap("07", "Matrice 7 j × 24 h", heatLegend(heat?.peak_thr_kw ?? 3.8))}${heatmapHTML(heat)}</div>
     <div class="cell c-inv">${cap("08", "9 Micro-onduleurs", invTot > 0 ? `<b>${nf(invTot)} W</b>` : `max <b>${nf(invMax)} W</b>`)}${invSeg}</div>
   </div>`;
 }
 
-/* ── PAGE 2 · RÉSEAU & SÉCURITÉ / DÉTECTION D'INTRUS ─────────────── */
+/* ── PAGE 2 · RÉSEAU & SÉCURITÉ (Exact same 4 / 8+4 / 12 layout!) ── */
 function renderNetwork(snap: TelemetrySnapshot): string {
-  const fbx = snap.freebox;
-  const sec = fbx.security;
-  const hosts = fbx.hosts || [];
+  const fbx = snap.freebox, sec = fbx.security, hosts = fbx.hosts || [];
   const active = hosts.filter((h) => h.active).length;
   const stations = fbx.wifi_stations || [];
+  const ethActive = hosts.filter((h) => h.active && h.link_type.startsWith("Ethernet")).length;
   const avgRssi = stations.length ? Math.round(stations.reduce((a, b) => a + b.signal_dbm, 0) / stations.length) : null;
   const bwDown = fbx.connection?.bw_down_mbps ? `${Math.round(fbx.connection.bw_down_mbps / 1000)}G` : "—";
   const bwUp = fbx.connection?.bw_up_mbps ? `${Math.round(fbx.connection.bw_up_mbps)}M` : "—";
+  const secColor = sec.untrusted_active > 0 ? "var(--pk)" : sec.score >= 90 ? "var(--ok)" : "var(--sol)";
 
   const q = S.lanSearch.trim().toLowerCase();
   const filtered = hosts.filter((h) => {
@@ -533,131 +492,116 @@ function renderNetwork(snap: TelemetrySnapshot): string {
     if (S.lanFilter === "eth" && !h.link_type.startsWith("Ethernet")) return false;
     if (S.lanFilter === "priv" && !h.is_private_mac) return false;
     if (S.lanFilter === "untrusted" && h.trusted) return false;
-    if (q && !(hostLabel(h) + " " + h.name + " " + h.ip + " " + h.mac + " " + h.vendor + " " + h.link_type + " " + h.note).toLowerCase().includes(q)) return false;
+    if (q && !(hostLabel(h) + " " + h.name + " " + h.ip + " " + h.mac + " " + h.vendor + " " + h.link_type).toLowerCase().includes(q)) return false;
     return true;
   });
 
-  const secColor = sec.untrusted_active > 0 ? "var(--pk)" : sec.score >= 90 ? "var(--ok)" : "var(--sol)";
-
   const checksHtml = (sec.checks || []).map((c) => `
-    <div class="chk-row">
-      <i class="chk-dot ${c.status}"></i>
-      <div><b>${esc(c.label)}</b><span>${esc(c.detail)}</span></div>
-    </div>`).join("");
-
-  const wifiHtml = stations.map((s) => {
-    const sigCls = s.signal_dbm <= -78 ? "alert" : s.signal_dbm <= -70 ? "warn" : "ok";
-    return `<div class="row" style="grid-template-columns:minmax(0,1.2fr) 74px 66px auto">
-      <span class="nm">${esc(s.hostname)}<small>${esc(s.mac)}</small></span>
-      <span class="t">${esc(s.band.replace("Wi-Fi ", ""))}</span>
-      <span><span class="pill ${sigCls}">${s.signal_dbm} dBm</span></span>
-      <span class="v m">↓${fmtBytes(s.tx_bytes)} · ↑${fmtBytes(s.rx_bytes)}</span>
-    </div>`;
-  }).join("") || `<div class="lbl" style="padding:10px 0">Aucune station Wi-Fi directe sur la Freebox</div>`;
+    <div class="chk-row"><i class="chk-dot ${c.status}"></i><div><b>${esc(c.label)}</b><span>${esc(c.detail)}</span></div></div>`).join("");
 
   const swHtml = (fbx.switch_ports || []).map((p) => `
     <div class="sw-port ${p.link === "up" ? "up" : ""}">
-      <b><span>${esc(p.name)}</span><span class="pill ${p.link === "up" ? "ok" : ""}">${p.link.toUpperCase()}</span></b>
-      <div class="sp-spd">${esc(p.mode || (p.speed ? p.speed + " Mb/s" : "libre"))}</div>
-      <div class="sp-dev">${p.devices.length ? esc(p.devices.join(", ")) : "Aucun appareil"}</div>
+      <div><b>${esc(p.name)}</b><span>${p.devices.length ? esc(p.devices.join(", ")) : "Libre"}</span></div>
+      <span class="pill ${p.link === "up" ? "ok" : ""}">${p.speed ? p.speed + "M" : p.link.toUpperCase()}</span>
     </div>`).join("");
 
-  const evHtml = (snap.lan_events || []).slice(0, 10).map((e) => {
-    const lbl = e.event === "joined" ? "Arrivée" : e.event === "left" ? "Départ" : "Nouveau";
-    const cls = e.event === "new_device" ? "alert" : e.event === "joined" ? "ok" : "";
-    return `<div class="row" style="grid-template-columns:62px 64px minmax(0,1fr) auto">
-      <span class="t">${fmtTime(e.ts)}</span>
-      <span><span class="pill ${cls}">${lbl}</span></span>
-      <span class="nm">${esc(e.name)}<small>${esc(e.detail)}</small></span>
-      <span class="t">${esc(e.ip)}</span>
-    </div>`;
-  }).join("") || `<div class="lbl" style="padding:12px 0">Journal de présence actif — les arrivées, départs et nouveaux appareils s’afficheront ici en temps réel.</div>`;
+  // Combined clean timeline: LAN joins/leaves + security alerts
+  const secAlerts = (snap.recent_anomalies || []).filter((a) => ["new_mac", "freebox_cpu", "freebox_upload", "freebox_offline"].includes(a.kind));
+  const timelineRows = [
+    ...secAlerts.map((a) => ({ ts: a.ts, badge: "Alerte", cls: "alert", title: a.title, meta: a.ack ? "acquittée" : "active" })),
+    ...(snap.lan_events || []).map((e) => ({
+      ts: e.ts,
+      badge: e.event === "joined" ? "Arrivée" : e.event === "left" ? "Départ" : "Nouveau",
+      cls: e.event === "new_device" ? "alert" : e.event === "joined" ? "ok" : "",
+      title: e.name,
+      meta: e.detail,
+    })),
+  ].sort((a, b) => b.ts - a.ts).slice(0, 8);
 
-  const logsHtml = (fbx.connection_logs || []).slice(0, 4).map((l) => `
-    <div class="row" style="grid-template-columns:96px 52px minmax(0,1fr)">
-      <span class="t">${fmtDate(l.date)}</span>
-      <span class="pill ${l.state === "up" ? "ok" : "alert"}">${esc(l.state.toUpperCase())}</span>
-      <span class="m" style="color:var(--tx2)">${esc(l.link.toUpperCase())} · ${Math.round(l.bw_down_mbps / 1000)}G / ${Math.round(l.bw_up_mbps)}M</span>
-    </div>`).join("");
+  const timelineHtml = timelineRows.map((r) => `
+    <div class="row" style="grid-template-columns:44px 58px minmax(0,1fr)">
+      <span class="t">${fmtTime(r.ts)}</span>
+      <span><span class="pill ${r.cls}">${r.badge}</span></span>
+      <span class="nm">${esc(r.title)}<small>${esc(r.meta)}</small></span>
+    </div>`).join("") || `<div class="lbl" style="padding:6px 0">Aucun événement récent — les arrivées, départs et alertes s’afficheront ici.</div>`;
 
   return `<div class="sv">
     <div class="tile" style="--c:${secColor};--t:12%">
-      <div class="cap2">${ic("shield", 15)}<span>Sécurité &amp; Intrus</span><span class="state"><i></i>${sec.untrusted_active > 0 ? sec.untrusted_active + " suspect" : "Protégé"}</span></div>
+      <div class="cap2">${ic("shield", 14)}<span>Sécurité</span><span class="state"><i></i>${sec.untrusted_active > 0 ? sec.untrusted_active + " intrus" : "Protégé"}</span></div>
       <div class="big">${sec.score}<u>/ 100</u></div>
-      <div class="tline"><b>${sec.untrusted_active}</b> intrus actif · DMZ <b>${sec.dmz_enabled ? "ON" : "OFF"}</b> · <b>${sec.port_forwards_count}</b> port</div>
+      <div class="tline"><b>${sec.untrusted_active}</b> intrus · DMZ <b>${sec.dmz_enabled ? "ON" : "OFF"}</b> · <b>${sec.port_forwards_count}</b> port</div>
       <div class="tfoot">
         <div class="meter"><i style="width:${sec.score}%"></i></div>
-        <div class="mlbl"><span>${active} actifs / ${hosts.length} connus</span><span>${sec.double_nat_detected ? "NAT Deco .154" : "LAN direct"}</span></div>
+        <div class="mlbl"><span>${sec.double_nat_detected ? "NAT Deco .154" : "LAN direct"}</span><span>${hosts.length} connus</span></div>
       </div>
     </div>
 
     <div class="tile" style="--c:var(--grd);--t:10%">
-      <div class="cap2">${ic("activity", 15)}<span>Fibre Freebox</span><span class="state"><i></i>${fbx.connection?.state === "up" ? "UP" : "OFF"}</span></div>
+      <div class="cap2">${ic("activity", 14)}<span>Fibre</span><span class="state"><i></i>${fbx.connection?.state === "up" ? "UP" : "OFF"}</span></div>
       <div class="big">${nf(fbx.connection?.rate_down_mbps, 1)}<u>Mb/s ↓</u></div>
-      <div class="tline">Upload <b>${nf(fbx.connection?.rate_up_mbps, 2)} Mb/s</b> · synchro <b>${bwDown}/${bwUp}</b></div>
+      <div class="tline">Upload <b>${nf(fbx.connection?.rate_up_mbps, 2)} Mb/s</b> · <b>${bwDown}/${bwUp}</b></div>
       <div class="tfoot">
-        <div class="mlbl"><span>Volume ↓ ${nf(fbx.connection?.bytes_down_gb, 1)} Go</span><span>↑ ${nf(fbx.connection?.bytes_up_gb, 1)} Go</span></div>
+        <div class="mlbl"><span>↓ ${nf(fbx.connection?.bytes_down_gb, 0)} Go</span><span>↑ ${nf(fbx.connection?.bytes_up_gb, 0)} Go</span></div>
       </div>
     </div>
 
     <div class="tile" style="--c:var(--ok);--t:10%">
-      <div class="cap2">${ic("wifi", 15)}<span>Stations Wi-Fi</span><span class="state"><i></i>2.4 + 5 GHz</span></div>
-      <div class="big">${stations.length}<u>actives</u></div>
-      <div class="tline">Signal moyen <b>${avgRssi != null ? avgRssi + " dBm" : "—"}</b> · <b>${sec.weak_signal_unknown}</b> faible inconnu</div>
+      <div class="cap2">${ic("wifi", 14)}<span>Appareils</span><span class="state"><i></i>${active} en ligne</span></div>
+      <div class="big">${active}<u>/ ${hosts.length}</u></div>
+      <div class="tline"><b>${stations.length}</b> Wi-Fi (${avgRssi != null ? avgRssi + " dBm" : "—"}) · <b>${ethActive}</b> Ethernet</div>
       <div class="tfoot">
-        <div class="mlbl"><span>+ clients derrière Deco M4R</span><span>192.168.x.x</span></div>
+        <div class="split"><i style="flex:${Math.max(1, active)};background:var(--ok)"></i><i style="flex:${Math.max(1, hosts.length - active)};background:var(--ln2)"></i></div>
+        <div class="mlbl"><span>2.4 + 5 GHz</span><span>${sec.weak_signal_unknown} signal suspect</span></div>
       </div>
     </div>
 
     <div class="tile" style="--c:${(fbx.system?.temp_cpu ?? 0) >= snap.settings.alert_freebox_cpu_c ? "var(--pk)" : "var(--sand)"};--t:8%">
-      <div class="cap2">${ic("server", 15)}<span>Freebox Pop</span><span class="state"><i></i>fw ${esc(fbx.system?.firmware || "—")}</span></div>
+      <div class="cap2">${ic("server", 14)}<span>Freebox Pop</span><span class="state"><i></i>fw ${esc(fbx.system?.firmware || "—")}</span></div>
       <div class="big">${nf(fbx.system?.temp_cpu)}<u>°C CPU</u></div>
-      <div class="tline">Boîtier <b>${nf(fbx.system?.temp_box)} °C</b> · ventilo <b>${nf(fbx.system?.fan_rpm)} rpm</b></div>
+      <div class="tline">Boîtier <b>${nf(fbx.system?.temp_box)} °C</b> · <b>${nf(fbx.system?.fan_rpm)} rpm</b></div>
       <div class="tfoot">
-        <div class="mlbl"><span>Uptime ${esc(fbx.system?.uptime || "—")}</span><span>${esc(fbx.connection?.ipv4 || "")}</span></div>
+        <div class="mlbl"><span>Uptime ${shortUptime(fbx.system?.uptime)}</span><span>${esc(fbx.connection?.ipv4 || "")}</span></div>
       </div>
     </div>
 
-    <div class="sp s-4">
-      <div class="cap2">${ic("shield", 14)}<span>Audit Sécurité &amp; Intrus</span></div>
-      <div style="margin-top:8px">${checksHtml}</div>
-      ${logsHtml ? `<div class="cap2" style="margin-top:14px">${ic("clock", 13)}<span>Logs Fibre FTTH</span></div><div class="rows" style="margin-top:6px">${logsHtml}</div>` : ""}
+    <div class="sp s-8 band2">
+      <div class="cap2">${ic("activity", 14)}<span>Activité Réseau &amp; Présence · ${S.netTf === "1h" ? "1 heure" : "24 h"}</span>
+        <span class="r">
+          <span class="key" style="--c:var(--grd)"><i></i>Débit ↓ Mb/s</span>
+          <span class="key" style="--c:var(--ok)"><i></i>Appareils actifs</span>
+        </span>
+      </div>
+      <div class="chart" id="ch-net"></div>
+      <div class="sw-strip">${swHtml}</div>
     </div>
 
-    <div class="sp s-4">
-      <div class="cap2">${ic("wifi", 14)}<span>Stations Wi-Fi (Signal RSSI &amp; Trafic)</span></div>
-      <div class="rows" style="margin-top:8px">${wifiHtml}</div>
-      <div class="cap2" style="margin-top:14px">${ic("server", 13)}<span>Switch Ethernet physique</span></div>
-      <div class="sw-grid">${swHtml}</div>
-    </div>
-
-    <div class="sp s-4">
-      <div class="cap2">${ic("clock", 14)}<span>Journal de présence (SQLite)</span></div>
-      <div class="rows" style="margin-top:8px">${evHtml}</div>
+    <div class="sp s-4 band2">
+      <div class="cap2">${ic("shield", 14)}<span>Alertes &amp; Historique Réseau</span></div>
+      <div style="margin-top:6px">${checksHtml}</div>
+      <div class="subsec" style="flex:1;min-height:0">
+        <div class="subhd"><span>Journal présence &amp; alertes</span><span>SQLite</span></div>
+        <div class="rows scroll-y">${timelineHtml}</div>
+      </div>
     </div>
 
     <div class="sp s-12">
-      <div class="cap2">${ic("layout", 14)}<span>Inventaire Réseau (${filtered.length} / ${hosts.length} appareils)</span>
-        <span class="r"><input class="search-inp" id="net-search" value="${esc(S.lanSearch)}" placeholder="Rechercher nom, IP, MAC, fabricant…" /></span>
+      <div class="cap2">${ic("layout", 14)}<span>Appareils du réseau (${filtered.length} / ${hosts.length})</span>
+        <span class="r"><input class="search-inp" id="net-search" value="${esc(S.lanSearch)}" placeholder="Rechercher un appareil ou IP…" /></span>
       </div>
       <div style="overflow-x:auto">
         <table class="dt">
           <thead>
-            <tr>
-              <th>Statut</th><th>Appareil</th><th>IP LAN</th><th>Connexion &amp; Signal</th><th>Trafic Wi-Fi</th><th>MAC &amp; Fabricant</th><th>Activité</th><th>Confiance</th>
-            </tr>
+            <tr><th>Statut</th><th>Appareil</th><th>Connexion</th><th>IP</th><th>Activité</th><th>Confiance</th></tr>
           </thead>
           <tbody>
             ${filtered.map((h) => {
-              const linkTxt = h.link_type ? `${esc(h.link_type)}${h.signal_dbm != null ? ` · ${h.signal_dbm} dBm` : ""}` : "—";
-              const trafTxt = h.tx_bytes != null || h.rx_bytes != null ? `↓${fmtBytes(h.tx_bytes)} · ↑${fmtBytes(h.rx_bytes)}` : "—";
-              return `<tr>
+              const sig = h.signal_dbm != null ? ` · ${h.signal_dbm} dBm` : "";
+              const conn = h.link_type ? `${esc(h.link_type)}${sig}` : esc(h.vendor || (h.is_private_mac ? "MAC privée" : "—"));
+              return `<tr title="MAC ${esc(h.mac)} · ${esc(h.vendor || "Inconnu")}">
                 <td><span class="pill ${!h.trusted ? "alert" : h.active ? "ok" : ""}">${!h.trusted ? "Suspect" : h.active ? "Actif" : "Veille"}</span></td>
                 <td style="color:var(--tx);font-weight:600">${esc(hostLabel(h))}${h.note ? ` <span class="pill warn">${esc(h.note)}</span>` : ""}</td>
+                <td class="m">${conn}</td>
                 <td class="m">${esc(h.ip || "—")}</td>
-                <td class="m">${linkTxt}</td>
-                <td class="m">${trafTxt}</td>
-                <td><span class="m">${esc(h.mac)}</span><div style="font-size:10.5px;color:var(--tx3)">${esc(h.vendor || (h.is_private_mac ? "MAC privée" : "Inconnu"))}</div></td>
                 <td class="m">${h.active ? "en ligne" : ago(h.last_seen, snap.ts)}</td>
                 <td><button class="abtn ${h.trusted ? "" : "ok"}" data-toggle-trust="${esc(h.mac)}" data-cur="${h.trusted ? "1" : "0"}">${h.trusted ? "Fiable" : "Approuver"}</button></td>
               </tr>`;
@@ -669,113 +613,156 @@ function renderNetwork(snap: TelemetrySnapshot): string {
   </div>`;
 }
 
-/* ── PAGE 3 · CAMÉRAS & SONNETTE (Ready) ─────────────────────────── */
+/* ── PAGE 3 · CAMÉRAS & SONNETTE (Same 4 / 8+4 layout!) ──────────── */
 function renderCameras(): string {
-  return `<div class="g">
-    <div class="mod-tile" style="--c:var(--grd)">
-      <h3>${ic("bell", 18)}<span>Sonnette &amp; Caméras Blink</span></h3>
-      <p>Emplacement prêt pour connecter ton compte <b>Amazon Blink</b> (snapshots à la demande, dernier clip de mouvement, état batterie &amp; signal Wi-Fi des caméras, protégé derrière Cloudflare Access).</p>
-      <div class="mod-foot"><span>Connecteur : API Blink Cloud (2FA)</span><span class="pill warn">À connecter</span></div>
+  return `<div class="sv">
+    <div class="tile" style="--c:var(--grd);--t:10%">
+      <div class="cap2">${ic("bell", 14)}<span>Sonnette</span><span class="state"><i></i>Prêt</span></div>
+      <div class="big">Blink</div>
+      <div class="tline">Connexion Cloud Blink (2FA)</div>
+      <div class="tfoot"><div class="mlbl"><span>Appels &amp; snapshots</span><span>0 lié</span></div></div>
     </div>
-    <div class="mod-tile" style="--c:var(--ok)">
-      <h3>${ic("cam", 18)}<span>Flux vidéo directs (RTSP / MJPEG / HLS)</span></h3>
-      <p>Support prévu pour caméras locales sur le réseau Freebox ou TP-Link Deco (Tapo, Reolink, UniFi, ESP32-CAM) via relais local ou <b>go2rtc</b> en WebRTC ultra-faible latence.</p>
-      <div class="mod-foot"><span>Protocole : WebRTC / HLS</span><span class="pill">Prêt</span></div>
+    <div class="tile" style="--c:var(--ok);--t:8%">
+      <div class="cap2">${ic("cam", 14)}<span>Caméras</span><span class="state"><i></i>Prêt</span></div>
+      <div class="big">0<u>/ 4</u></div>
+      <div class="tline">Blink · RTSP · WebRTC local</div>
+      <div class="tfoot"><div class="mlbl"><span>Flux chiffré</span><span>0 port ouvert</span></div></div>
     </div>
-    <div class="sp s-12">
-      <div class="cap2">${ic("shield", 14)}<span>Sécurité des flux vidéo</span></div>
-      <p class="dr-note" style="font-size:12px;color:var(--tx2)">Tous les flux et snapshots passeront exclusivement par le tunnel privé <b>haros ↔ WireGuard Freebox</b> et seront accessibles uniquement aux 6 emails autorisés sur <b>home.example.com</b> (aucun port caméra ouvert sur Internet).</p>
+    <div class="tile" style="--c:var(--sol);--t:8%">
+      <div class="cap2">${ic("activity", 14)}<span>Détections 24 h</span><span class="state"><i></i>Calme</span></div>
+      <div class="big">0</div>
+      <div class="tline">Mouvements &amp; sonneries</div>
+      <div class="tfoot"><div class="mlbl"><span>Historique SQLite</span><span>prêt</span></div></div>
+    </div>
+    <div class="tile" style="--c:var(--sand);--t:8%">
+      <div class="cap2">${ic("shield", 14)}<span>Accès privé</span><span class="state"><i></i>Actif</span></div>
+      <div class="big">OTP</div>
+      <div class="tline">Cloudflare Access · 6 emails</div>
+      <div class="tfoot"><div class="mlbl"><span>Via haros + WireGuard</span><span>100 % privé</span></div></div>
+    </div>
+
+    <div class="sp s-8 band2">
+      <div class="cap2">${ic("cam", 14)}<span>Flux &amp; Derniers aperçus</span><span class="r">En attente de connexion</span></div>
+      <div class="slot-grid">
+        <div class="slot-card" style="--c:var(--grd)">
+          <h3>${ic("bell", 15)}<span>Sonnette Entrée (Blink)</span></h3>
+          <p>Dernier snapshot à la demande, alerte sonnerie et niveau de batterie.</p>
+          <div class="slot-foot"><span>API Blink Cloud</span><span class="pill warn">À connecter</span></div>
+        </div>
+        <div class="slot-card" style="--c:var(--ok)">
+          <h3>${ic("cam", 15)}<span>Caméras locales (RTSP / go2rtc)</span></h3>
+          <p>Flux direct WebRTC/HLS pour Tapo, Reolink ou UniFi sans cloud tiers.</p>
+          <div class="slot-foot"><span>Relais WireGuard</span><span class="pill">Prêt</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="sp s-4 band2">
+      <div class="cap2">${ic("clock", 14)}<span>Alertes &amp; Historique Caméras</span></div>
+      <div class="rows scroll-y" style="margin-top:8px">
+        <div class="lbl">Dès qu’une caméra ou sonnette est connectée, l’historique horodaté (sonneries, mouvements, alertes batterie/hors-ligne) s’affichera ici.</div>
+      </div>
     </div>
   </div>`;
 }
 
-/* ── PAGE 4 · DOMOTIQUE & CLIMAT (Ready) ─────────────────────────── */
+/* ── PAGE 4 · DOMOTIQUE & CLIMAT (Same 4 / 8+4 layout!) ──────────── */
 function renderDomotique(): string {
-  return `<div class="g">
-    <div class="mod-tile" style="--c:var(--sand)">
-      <h3>${ic("thermo", 18)}<span>Google Nest Thermostat</span></h3>
-      <p>Température ambiante, humidité, consigne de chauffe, mode Éco et corrélation directe avec les pics électriques Enphase sur la courbe 24h/7j.</p>
-      <div class="mod-foot"><span>API : Google Smart Device Management (SDM)</span><span class="pill warn">À connecter</span></div>
+  return `<div class="sv">
+    <div class="tile" style="--c:var(--sand);--t:10%">
+      <div class="cap2">${ic("thermo", 14)}<span>Google Nest</span><span class="state"><i></i>Prêt</span></div>
+      <div class="big">--.-<u>°C</u></div>
+      <div class="tline">Thermostat · humidité · consigne</div>
+      <div class="tfoot"><div class="mlbl"><span>Google SDM API</span><span>À lier</span></div></div>
     </div>
-    <div class="mod-tile" style="--c:var(--grd)">
-      <h3>${ic("snow", 18)}<span>Climatisations Wi-Fi</span></h3>
-      <p>Suivi état ON/OFF, mode Chaud/Froid, consigne par pièce et estimation de la part de consommation des clims dans la charge globale de la maison.</p>
-      <div class="mod-foot"><span>Marques : Daikin Onecta · MELCloud · Cozytouch · Tuya</span><span class="pill warn">À identifier</span></div>
+    <div class="tile" style="--c:var(--grd);--t:10%">
+      <div class="cap2">${ic("snow", 14)}<span>Clims Wi-Fi</span><span class="state"><i></i>Prêt</span></div>
+      <div class="big">0<u>liée</u></div>
+      <div class="tline">Daikin · Mitsubishi · Atlantic · Tuya</div>
+      <div class="tfoot"><div class="mlbl"><span>État &amp; mode chaud/froid</span><span>Cloud API</span></div></div>
     </div>
-    <div class="mod-tile" style="--c:var(--sol)">
-      <h3>${ic("plug", 18)}<span>Prises connectées &amp; sous-comptage</span></h3>
-      <p>Ajoute des prises <b>Shelly Plug S</b> ou <b>TP-Link Tapo P110</b> (~12 €) ou une pince <b>Shelly EM</b> au tableau pour isoler au watt près ballon d'eau chaude, PAC, four et lave-linge.</p>
-      <div class="mod-foot"><span>Protocole : Local HTTP / MQTT / Home Assistant</span><span class="pill">Optionnel</span></div>
+    <div class="tile" style="--c:var(--sol);--t:8%">
+      <div class="cap2">${ic("plug", 14)}<span>Prises conso</span><span class="state"><i></i>Option</span></div>
+      <div class="big">0<u>prise</u></div>
+      <div class="tline">Shelly Plug S · Tapo P110 · Shelly EM</div>
+      <div class="tfoot"><div class="mlbl"><span>Ballon · PAC · Four</span><span>Sous-comptage</span></div></div>
     </div>
-    <div class="mod-tile" style="--c:var(--ok)">
-      <h3>${ic("gauge", 18)}<span>Capteurs Température &amp; Humidité</span></h3>
-      <p>Relevés pièce par pièce + température extérieure pour expliquer automatiquement les variations de consommation hivernales dans l'historique lissé.</p>
-      <div class="mod-foot"><span>Netatmo · SwitchBot · Aqara / Zigbee</span><span class="pill">Prêt</span></div>
+    <div class="tile" style="--c:var(--ok);--t:8%">
+      <div class="cap2">${ic("gauge", 14)}<span>Capteurs</span><span class="state"><i></i>Prêt</span></div>
+      <div class="big">0<u>actif</u></div>
+      <div class="tline">Température &amp; humidité par pièce</div>
+      <div class="tfoot"><div class="mlbl"><span>Netatmo · Aqara · BLE</span><span>À lier</span></div></div>
     </div>
-    <div class="sp s-12">
-      <div class="cap2">${ic("wifi", 14)}<span>Note architecture réseau (TP-Link Deco 192.168.1.2)</span></div>
-      <p class="dr-note" style="font-size:12px;color:var(--tx2)">Ton routeur mesh <b>deco_M4R</b> gère un sous-réseau séparé <b>192.168.x.x</b> : les objets qui passent par leur API Cloud (Google Nest, Daikin, Mitsubishi, Blink, Netatmo) peuvent être branchés dès maintenant depuis <b>haros</b> sans toucher au Deco. Pour des objets 100 % locaux sur le Deco, il suffira de passer le Deco en mode Point d'Accès (AP) pour unifier tout sur 192.168.1.x.</p>
+
+    <div class="sp s-8 band2">
+      <div class="cap2">${ic("home", 14)}<span>Équipements &amp; Connecteurs</span></div>
+      <div class="slot-grid">
+        <div class="slot-card" style="--c:var(--sand)">
+          <h3>${ic("thermo", 15)}<span>Google Nest</span></h3>
+          <p>Lecture température, humidité et cycles de chauffe corrélés avec la courbe Enphase.</p>
+          <div class="slot-foot"><span>Cloud Google SDM</span><span class="pill warn">À connecter</span></div>
+        </div>
+        <div class="slot-card" style="--c:var(--grd)">
+          <h3>${ic("snow", 15)}<span>Climatisations Wi-Fi</span></h3>
+          <p>Suivi par pièce (salon / chambres) et alerte si oubliée allumée maison vide.</p>
+          <div class="slot-foot"><span>API marque / HA</span><span class="pill warn">À identifier</span></div>
+        </div>
+        <div class="slot-card" style="--c:var(--sol)">
+          <h3>${ic("plug", 15)}<span>Sous-comptage prises</span></h3>
+          <p>Isole au watt près les gros postes pour affiner le profil d’habitudes.</p>
+          <div class="slot-foot"><span>Shelly / Tapo P110</span><span class="pill">Optionnel</span></div>
+        </div>
+        <div class="slot-card" style="--c:var(--ok)">
+          <h3>${ic("wifi", 15)}<span>Sous-réseau Deco 192.168.x.x</span></h3>
+          <p>Les APIs Cloud (Nest, Clims, Blink) marchent déjà sans toucher au Deco ; pour du 100 % local, passer le Deco en mode AP.</p>
+          <div class="slot-foot"><span>deco_M4R · .154</span><span class="pill ok">Identifié</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="sp s-4 band2">
+      <div class="cap2">${ic("clock", 14)}<span>Alertes &amp; Historique Climat</span></div>
+      <div class="rows scroll-y" style="margin-top:8px">
+        <div class="lbl">Ici s’afficheront les alertes climat (température basse/hors-gel, clim oubliée, corrélation avec pics Enphase) dès qu’un capteur ou thermostat sera relié.</div>
+      </div>
     </div>
   </div>`;
 }
 
 /* ── PAGE 5 · PARAMÈTRES ─────────────────────────────────────────── */
 function renderSettingsPage(snap: TelemetrySnapshot): string {
-  const st = snap.settings;
-  const hosts = snap.freebox.hosts || [];
+  const st = snap.settings, hosts = snap.freebox.hosts || [];
   return `<div class="g">
     <div class="sp s-6">
       <div class="cap2">${ic("zap", 14)}<span>01 · Tarif électricité &amp; coûts</span></div>
       <div class="fgrid">
-        <div class="fld">
-          <label>Option tarifaire</label>
-          <select id="set-tmode">
-            <option value="hphc" ${st.tariff_mode === "hphc" ? "selected" : ""}>Heures Pleines / Creuses</option>
-            <option value="base" ${st.tariff_mode === "base" ? "selected" : ""}>Tarif Base</option>
-          </select>
-        </div>
+        <div class="fld"><label>Option tarifaire</label><select id="set-tmode"><option value="hphc" ${st.tariff_mode === "hphc" ? "selected" : ""}>Heures Pleines / Creuses</option><option value="base" ${st.tariff_mode === "base" ? "selected" : ""}>Tarif Base</option></select></div>
         <div class="fld"><label>Prix HP / Base (€/kWh)</label><input id="set-php" type="number" step="0.0001" value="${st.price_hp_eur}" /></div>
         <div class="fld"><label>Prix Heures Creuses (€/kWh)</label><input id="set-phc" type="number" step="0.0001" value="${st.price_hc_eur}" /></div>
-        <div class="fld">
-          <label>Plage Heures Creuses (début → fin h)</label>
-          <div style="display:flex;gap:6px">
-            <input id="set-hcs" type="number" min="0" max="23" value="${st.hc_start_hour}" style="width:50%" />
-            <input id="set-hce" type="number" min="0" max="23" value="${st.hc_end_hour}" style="width:50%" />
-          </div>
-        </div>
+        <div class="fld"><label>Plage HC (début → fin h)</label><div style="display:flex;gap:6px"><input id="set-hcs" type="number" min="0" max="23" value="${st.hc_start_hour}" style="width:50%" /><input id="set-hce" type="number" min="0" max="23" value="${st.hc_end_hour}" style="width:50%" /></div></div>
       </div>
 
       <div class="cap2" style="margin-top:18px">${ic("shield", 14)}<span>02 · Alertes lissées (habitudes &amp; sécurité)</span></div>
       <div class="fgrid">
-        <div class="fld">
-          <label>Sensibilité habitudes</label>
-          <select id="set-sens">
-            <option value="calm" ${st.alert_sensitivity === "calm" ? "selected" : ""}>Calme (+2 kW · 3σ · 20 min)</option>
-            <option value="balanced" ${st.alert_sensitivity === "balanced" ? "selected" : ""}>Équilibré (+1,2 kW · 2.5σ · 15 min)</option>
-            <option value="sensitive" ${st.alert_sensitivity === "sensitive" ? "selected" : ""}>Sensible (+0,8 kW · 2σ · 10 min)</option>
-          </select>
-        </div>
-        <div class="fld"><label>Heures d'apprentissage profil</label><input id="set-minh" type="number" min="6" max="168" value="${st.min_baseline_hours}" /></div>
+        <div class="fld"><label>Sensibilité habitudes</label><select id="set-sens"><option value="calm" ${st.alert_sensitivity === "calm" ? "selected" : ""}>Calme (+2 kW · 3σ · 20 min)</option><option value="balanced" ${st.alert_sensitivity === "balanced" ? "selected" : ""}>Équilibré (+1,2 kW · 2.5σ · 15 min)</option><option value="sensitive" ${st.alert_sensitivity === "sensitive" ? "selected" : ""}>Sensible (+0,8 kW · 2σ · 10 min)</option></select></div>
+        <div class="fld"><label>Heures d'apprentissage</label><input id="set-minh" type="number" min="6" max="168" value="${st.min_baseline_hours}" /></div>
         <div class="fld"><label>Alerte CPU Freebox (°C)</label><input id="set-cpu" type="number" min="55" max="95" value="${st.alert_freebox_cpu_c}" /></div>
         <div class="fld"><label>Alerte upload soutenu (Mb/s)</label><input id="set-up" type="number" min="5" max="900" value="${st.alert_upload_mbps}" /></div>
       </div>
       <label class="chk"><input id="set-mac" type="checkbox" ${st.alert_new_mac ? "checked" : ""} /> Alerter si un nouvel appareil inconnu rejoint le réseau</label>
-      <p class="dr-note">Profil actuel : <b>${snap.habit.hours_collected} h / ${st.min_baseline_hours} h</b> collectées dans SQLite. Aucune fausse alerte énergie pendant l'apprentissage.</p>
+      <p class="dr-note">Profil actuel : <b>${snap.habit.hours_collected} h / ${st.min_baseline_hours} h</b> dans SQLite. Zéro fausse alerte énergie pendant l'apprentissage.</p>
       <div style="margin-top:12px;display:flex;align-items:center;gap:8px">
-        <button class="btn pri" id="save-settings">Enregistrer les paramètres</button>
-        <button class="btn" id="ack-all-btn">Acquitter toutes les alertes</button>
+        <button class="btn pri" id="save-settings">Enregistrer</button>
+        <button class="btn" id="ack-all-btn">Tout acquitter</button>
         <span class="dr-msg" id="save-msg"></span>
       </div>
 
-      <div class="cap2" style="margin-top:18px">${ic("sun", 14)}<span>03 · Sources matérielles (100 % local via WireGuard)</span></div>
+      <div class="cap2" style="margin-top:18px">${ic("sun", 14)}<span>03 · Sources locales (WireGuard)</span></div>
       <div class="fgrid">
         <div class="fld"><label>IP Enphase Envoy</label><input id="enp-ip" type="text" value="${esc(snap.sources.enphase_ip)}" /></div>
-        <div class="fld"><label>Freebox Pop (192.168.1.254)</label><input type="text" value="${snap.freebox.info.reachable ? "Connectée (WireGuard)" : "Hors ligne"}" disabled /></div>
+        <div class="fld"><label>Freebox Pop</label><input type="text" value="${snap.freebox.info.reachable ? "Connectée (WireGuard)" : "Hors ligne"}" disabled /></div>
       </div>
-      <div class="fld" style="margin-top:8px">
-        <label>Renouveler Token JWT Enphase (laisser vide pour garder l'actuel)</label>
-        <input id="enp-tok" type="password" placeholder="Coller le token depuis entrez.enphaseenergy.com…" />
-      </div>
+      <div class="fld" style="margin-top:8px"><label>Renouveler Token JWT Enphase</label><input id="enp-tok" type="password" placeholder="Laisser vide pour conserver l'actuel…" /></div>
       <div style="margin-top:10px;display:flex;align-items:center;gap:10px">
         <button class="btn" id="save-enphase">Mettre à jour Enphase</button>
         <a href="https://entrez.enphaseenergy.com/" target="_blank" rel="noopener" style="color:var(--tx3);font-size:11px;text-decoration:underline">entrez.enphaseenergy.com ↗</a>
@@ -785,8 +772,7 @@ function renderSettingsPage(snap: TelemetrySnapshot): string {
 
     <div class="sp s-6">
       <div class="cap2">${ic("wifi", 14)}<span>04 · Appareils LAN (${hosts.length}) — renommer &amp; confiance</span></div>
-      <p class="dr-note" style="margin-top:4px;margin-bottom:8px">Les noms personnalisés et le statut Fiable sont enregistrés dans SQLite et répercutés partout.</p>
-      <div style="max-height:620px;overflow-y:auto;padding-right:4px">
+      <div style="max-height:600px;overflow-y:auto;margin-top:8px;padding-right:4px">
         ${hosts.map((h) => `
           <div class="dev-edit" data-mac="${esc(h.mac)}">
             <div>
@@ -795,8 +781,7 @@ function renderSettingsPage(snap: TelemetrySnapshot): string {
             </div>
             <label class="chk" style="margin:0"><input type="checkbox" ${h.trusted ? "checked" : ""} /> Fiable</label>
             <button class="btn sm" data-save-dev="${esc(h.mac)}">OK</button>
-          </div>
-        `).join("")}
+          </div>`).join("")}
       </div>
     </div>
   </div>`;
@@ -818,10 +803,7 @@ function bindSettingsEvents() {
       alert_new_mac: (document.getElementById("set-mac") as HTMLInputElement).checked,
     };
     const r = await fetch("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-    if (r.ok) {
-      document.getElementById("save-msg")!.textContent = "Enregistré";
-      await refreshHistoryAndHeat();
-    }
+    if (r.ok) { document.getElementById("save-msg")!.textContent = "Enregistré"; await refreshAllHistory(); }
   });
   document.getElementById("ack-all-btn")?.addEventListener("click", async () => {
     await fetch("/api/anomalies/ack-all", { method: "POST" });
@@ -833,10 +815,7 @@ function bindSettingsEvents() {
     const token = (document.getElementById("enp-tok") as HTMLInputElement).value.trim();
     const envoy_ip = (document.getElementById("enp-ip") as HTMLInputElement).value.trim();
     const r = await fetch("/api/config/enphase", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token, envoy_ip }) });
-    if (r.ok) {
-      (document.getElementById("enp-tok") as HTMLInputElement).value = "";
-      document.getElementById("enp-msg")!.textContent = "Mis à jour";
-    }
+    if (r.ok) { (document.getElementById("enp-tok") as HTMLInputElement).value = ""; document.getElementById("enp-msg")!.textContent = "Mis à jour"; }
   });
   document.querySelectorAll<HTMLButtonElement>("[data-save-dev]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -850,8 +829,8 @@ function bindSettingsEvents() {
   });
 }
 
-/* ── ECharts ─────────────────────────────────────────────────────── */
-function mountOrUpdateChart() {
+/* ── ECharts (Energy + Network) ──────────────────────────────────── */
+function mountEnergyChart() {
   const el = document.getElementById("ch");
   if (!el) return;
   const hist = S.hist;
@@ -860,14 +839,11 @@ function mountOrUpdateChart() {
     el.innerHTML = '<div class="off">Collecte SQLite en cours…</div>';
     return;
   }
-  const key = `${S.energyMode}:${S.tf}`;
+  const key = `energy:${S.energyMode}:${S.tf}`;
   if (chart && (chartDomKey !== key || chart.getDom() !== el)) { chart.dispose(); chart = null; }
   if (!chart) { el.innerHTML = ""; chart = echarts.init(el, undefined, { renderer: "canvas" }); chartDomKey = key; }
 
-  const c = {
-    cons: cssv("--cons"), sol: cssv("--sol"), pk: cssv("--pk"), ln: cssv("--ln"),
-    tx: cssv("--tx"), tx3: cssv("--tx3"), pn: cssv("--pn"), pn2: cssv("--pn2"), f: cssv("--f"), fm: cssv("--fm"),
-  };
+  const c = { cons: cssv("--cons"), sol: cssv("--sol"), pk: cssv("--pk"), ln: cssv("--ln"), tx: cssv("--tx"), tx3: cssv("--tx3"), pn: cssv("--pn"), pn2: cssv("--pn2"), f: cssv("--f"), fm: cssv("--fm") };
   const bar = hist.kind === "bar", simple = S.energyMode === "simple", dec = hist.unit === "kWh" ? 1 : 2;
   const pts = hist.points, x = pts.map((p) => p.label), consData = pts.map((p) => p.cons_kw), solData = pts.map((p) => p.prod_kw), baseData = pts.map((p) => p.baseline_kw);
   const hasBase = !bar && baseData.some((v) => v != null);
@@ -894,9 +870,7 @@ function mountOrUpdateChart() {
       areaStyle: bar ? undefined : { color: hexA(c.sol, simple ? 0.16 : 0.1) }, barMaxWidth: simple ? 14 : 10,
     },
   ];
-  if (hasBase) {
-    seriesList.push({ name: "Habitude", type: "line", data: baseData, showSymbol: false, lineStyle: { width: 1.2, type: "dashed", color: c.tx3 }, itemStyle: { color: c.tx3 } });
-  }
+  if (hasBase) seriesList.push({ name: "Habitude", type: "line", data: baseData, showSymbol: false, lineStyle: { width: 1.2, type: "dashed", color: c.tx3 }, itemStyle: { color: c.tx3 } });
 
   chart.setOption({
     animation: false,
@@ -909,12 +883,44 @@ function mountOrUpdateChart() {
         const arr = ps as { axisValue: string; value: number | null; seriesName: string; color: string }[];
         if (!arr?.length) return "";
         return `<div style="color:${c.tx3};margin-bottom:3px">${esc(arr[0].axisValue)}</div>`
-          + arr.map((p) => `<div style="display:flex;align-items:center;gap:8px"><i style="display:inline-block;width:10px;height:2px;background:${p.color}"></i><b style="font-variant-numeric:tabular-nums">${p.value == null ? "—" : nf(p.value, dec) + " " + hist.unit}</b><span style="color:${c.tx3}">${esc(p.seriesName)}</span></div>`).join("");
+          + arr.map((p) => `<div style="display:flex;align-items:center;gap:8px"><i style="display:inline-block;width:10px;height:2px;background:${p.color}"></i><b>${p.value == null ? "—" : nf(p.value, dec) + " " + hist.unit}</b><span style="color:${c.tx3}">${esc(p.seriesName)}</span></div>`).join("");
       },
     },
     xAxis: { type: "category", data: x, boundaryGap: bar, axisLine: { lineStyle: { color: c.ln } }, axisTick: { show: false }, axisLabel: { color: c.tx3, fontSize: 10, fontFamily: c.fm, interval: (i: number) => i % every === 0, hideOverlap: true } },
     yAxis: { type: "value", splitNumber: 4, max: bar ? undefined : (v: { max: number }) => Math.max(1, Math.ceil(v.max * 1.15)), axisLine: { show: false }, splitLine: { lineStyle: { color: c.ln } }, name: simple ? hist.unit : "", nameTextStyle: { color: c.tx3, fontSize: 10, fontFamily: c.fm, align: "right" }, axisLabel: { color: c.tx3, fontSize: 10, fontFamily: c.fm, formatter: (v: number) => nf(v, v % 1 ? 1 : 0) } },
     series: seriesList,
+  }, true);
+}
+
+function mountNetChart() {
+  const el = document.getElementById("ch-net");
+  if (!el) return;
+  const pts = S.netHist;
+  if (!pts.length) {
+    if (chart) { chart.dispose(); chart = null; chartDomKey = ""; }
+    el.innerHTML = '<div class="off">Collecte SQLite réseau en cours…</div>';
+    return;
+  }
+  const key = `net:${S.netTf}`;
+  if (chart && (chartDomKey !== key || chart.getDom() !== el)) { chart.dispose(); chart = null; }
+  if (!chart) { el.innerHTML = ""; chart = echarts.init(el, undefined, { renderer: "canvas" }); chartDomKey = key; }
+
+  const c = { grd: cssv("--grd"), ok: cssv("--ok"), ln: cssv("--ln"), tx: cssv("--tx"), tx3: cssv("--tx3"), pn2: cssv("--pn2"), f: cssv("--f"), fm: cssv("--fm") };
+  const every = Math.max(1, Math.floor(pts.length / 6));
+
+  chart.setOption({
+    animation: false,
+    grid: { top: 18, right: 34, bottom: 20, left: 38 },
+    tooltip: { trigger: "axis", backgroundColor: c.pn2, borderColor: c.ln, borderWidth: 1, textStyle: { color: c.tx, fontSize: 11, fontFamily: c.f } },
+    xAxis: { type: "category", data: pts.map((p) => p.label), axisLine: { lineStyle: { color: c.ln } }, axisTick: { show: false }, axisLabel: { color: c.tx3, fontSize: 10, fontFamily: c.fm, interval: (i: number) => i % every === 0, hideOverlap: true } },
+    yAxis: [
+      { type: "value", splitNumber: 3, axisLine: { show: false }, splitLine: { lineStyle: { color: c.ln } }, axisLabel: { color: c.tx3, fontSize: 10, fontFamily: c.fm, formatter: (v: number) => nf(v, 1) } },
+      { type: "value", min: 0, minInterval: 1, splitLine: { show: false }, axisLabel: { color: c.ok, fontSize: 10, fontFamily: c.fm } },
+    ],
+    series: [
+      { name: "Débit ↓ (Mb/s)", type: "line", smooth: 0.2, showSymbol: false, data: pts.map((p) => p.down_mbps), lineStyle: { width: 1.75, color: c.grd }, itemStyle: { color: c.grd }, areaStyle: { color: hexA(c.grd, 0.12) } },
+      { name: "Appareils actifs", type: "line", yAxisIndex: 1, step: "end", showSymbol: false, data: pts.map((p) => p.lan_active), lineStyle: { width: 1.5, color: c.ok }, itemStyle: { color: c.ok } },
+    ],
   }, true);
 }
 
@@ -933,52 +939,43 @@ function render(forcePage = true) {
   if (!S.snap) return;
   renderAlertBar();
 
-  // Do not clobber user typing in inputs on live 3s SSE ticks
   const activeTag = document.activeElement?.tagName || "";
-  if (!forcePage && (S.section === "settings" || activeTag === "INPUT" || activeTag === "SELECT")) {
-    return;
-  }
+  if (!forcePage && (S.section === "settings" || activeTag === "INPUT" || activeTag === "SELECT")) return;
 
   const page = document.getElementById("page")!;
   if (S.section === "energy") {
     page.innerHTML = S.energyMode === "simple" ? renderEnergySimple(S.snap, S.hist, S.heat) : renderEnergyCons(S.snap, S.hist, S.heat);
     mountFlows();
-    mountOrUpdateChart();
+    mountEnergyChart();
+  } else if (S.section === "network") {
+    page.innerHTML = renderNetwork(S.snap);
+    mountNetChart();
+    document.getElementById("net-search")?.addEventListener("input", (e) => {
+      S.lanSearch = (e.target as HTMLInputElement).value;
+      render(true);
+      const inp = document.getElementById("net-search") as HTMLInputElement | null;
+      if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+    });
   } else {
     if (chart) { chart.dispose(); chart = null; chartDomKey = ""; }
-    if (S.section === "network") {
-      page.innerHTML = renderNetwork(S.snap);
-      document.getElementById("net-search")?.addEventListener("input", (e) => {
-        S.lanSearch = (e.target as HTMLInputElement).value;
-        render(true);
-        const inp = document.getElementById("net-search") as HTMLInputElement | null;
-        if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
-      });
-    } else if (S.section === "cameras") {
-      page.innerHTML = renderCameras();
-    } else if (S.section === "domotique") {
-      page.innerHTML = renderDomotique();
-    } else {
-      page.innerHTML = renderSettingsPage(S.snap);
-      bindSettingsEvents();
-    }
+    if (S.section === "cameras") page.innerHTML = renderCameras();
+    else if (S.section === "domotique") page.innerHTML = renderDomotique();
+    else { page.innerHTML = renderSettingsPage(S.snap); bindSettingsEvents(); }
   }
   history.replaceState(null, "", "#" + S.section);
 }
 
-function go(section: Section) {
-  S.section = section;
-  render(true);
-}
+function go(section: Section) { S.section = section; render(true); }
 
-/* ── Data Loading & Real-time SSE ────────────────────────────────── */
-async function refreshHistoryAndHeat() {
-  const [rh, rm] = await Promise.all([
+async function refreshAllHistory() {
+  const [rh, rm, rn] = await Promise.all([
     fetch(`/api/history?range=${S.tf}`).then((r) => r.json()).catch(() => null),
     fetch("/api/heatmap").then((r) => r.json()).catch(() => null),
+    fetch(`/api/network-history?range=${S.netTf}`).then((r) => r.json()).catch(() => null),
   ]);
   if (rh) S.hist = rh;
   if (rm) S.heat = rm;
+  if (rn) S.netHist = rn;
   render(false);
 }
 
@@ -1001,7 +998,7 @@ function connectSSE() {
         } else { last.cons_kw = ckw; last.prod_kw = pkw; last.net_kw = nkw; }
       }
       render(first);
-      if (first) refreshHistoryAndHeat();
+      if (first) refreshAllHistory();
     } catch { /* ignore */ }
   });
   es.onerror = () => { S.sseState = "reconnecting"; renderSidebar(); };
@@ -1016,15 +1013,15 @@ function allCmds(): { g: string; l: string; h: string; ic: string; kw?: string; 
   return [
     { g: "Sections", l: "Énergie · Simple (Flux + Courbe + Heatmap)", h: "1", ic: "zap", run: () => { S.energyMode = "simple"; go("energy"); } },
     { g: "Sections", l: "Énergie · Consolidé (9 micro-onduleurs + V/A/Hz)", h: "1", ic: "zap", run: () => { S.energyMode = "cons"; go("energy"); } },
-    { g: "Sections", l: "Réseau & Sécurité · Détection d’intrus & Wi-Fi", h: "2", ic: "shield", run: () => go("network") },
+    { g: "Sections", l: "Réseau & Sécurité · Détection d’intrus", h: "2", ic: "shield", run: () => go("network") },
     { g: "Sections", l: "Caméras & Sonnette", h: "3", ic: "cam", run: () => go("cameras") },
-    { g: "Sections", l: "Domotique & Climat (Nest, Clims, Capteurs)", h: "4", ic: "thermo", run: () => go("domotique") },
-    { g: "Sections", l: "Paramètres · Tarifs, Alertes lissées, Appareils", h: "5", ic: "sliders", run: () => go("settings") },
+    { g: "Sections", l: "Domotique & Climat", h: "4", ic: "thermo", run: () => go("domotique") },
+    { g: "Sections", l: "Paramètres", h: "5", ic: "sliders", run: () => go("settings") },
     ...([["1h", "Dernière heure", "1H"], ["24h", "24 heures", "24H"], ["7d", "7 jours", "7J"], ["30d", "30 jours", "30J"]] as const)
-      .map(([k, l, h]) => ({ g: "Période", l, h, ic: "clock", run: () => { S.tf = k; S.section = "energy"; refreshHistoryAndHeat(); } })),
+      .map(([k, l, h]) => ({ g: "Période", l, h, ic: "clock", run: () => { S.tf = k; S.section = "energy"; refreshAllHistory(); } })),
     ...hosts.map((h) => ({
       g: "Réseau local", l: `${hostLabel(h)} · ${h.ip || "—"}`, h: h.active ? "actif" : "veille", ic: "wifi",
-      kw: `${h.name} ${h.mac} ${h.vendor} ${h.link_type} ${h.note}`,
+      kw: `${h.name} ${h.mac} ${h.vendor} ${h.link_type}`,
       run: () => { S.lanFilter = "all"; S.lanSearch = h.ip || h.mac; go("network"); },
     })),
   ];
@@ -1043,66 +1040,37 @@ function renderCk() {
 function openCk() { ck.classList.add("open"); ck.setAttribute("aria-hidden", "false"); ckQ.value = ""; ckSel = 0; renderCk(); ckQ.focus(); }
 function closeCk() { ck.classList.remove("open"); ck.setAttribute("aria-hidden", "true"); }
 
-/* ── Event Delegation ────────────────────────────────────────────── */
+/* ── Wiring ──────────────────────────────────────────────────────── */
 document.querySelectorAll<HTMLElement>("[data-ic]").forEach((el) => { el.outerHTML = ic(el.dataset.ic!, Number(el.dataset.s) || 15); });
-document.querySelector(".sb")!.addEventListener("click", (e) => {
-  const nav = (e.target as HTMLElement).closest<HTMLElement>("[data-nav]");
-  if (nav) go(nav.dataset.nav as Section);
-});
+document.querySelector(".sb")!.addEventListener("click", (e) => { const n = (e.target as HTMLElement).closest<HTMLElement>("[data-nav]"); if (n) go(n.dataset.nav as Section); });
 document.getElementById("topbar")!.addEventListener("click", (e) => {
   const t = e.target as HTMLElement;
-  const em = t.closest<HTMLElement>("[data-emode]");
-  if (em) { S.energyMode = em.dataset.emode as "simple" | "cons"; render(true); return; }
-  const tf = t.closest<HTMLElement>("[data-tf]");
-  if (tf) { S.tf = tf.dataset.tf as typeof S.tf; refreshHistoryAndHeat(); return; }
-  const lf = t.closest<HTMLElement>("[data-lf]");
-  if (lf) { S.lanFilter = lf.dataset.lf as typeof S.lanFilter; render(true); }
+  const em = t.closest<HTMLElement>("[data-emode]"); if (em) { S.energyMode = em.dataset.emode as "simple" | "cons"; render(true); return; }
+  const tf = t.closest<HTMLElement>("[data-tf]"); if (tf) { S.tf = tf.dataset.tf as typeof S.tf; refreshAllHistory(); return; }
+  const ntf = t.closest<HTMLElement>("[data-ntf]"); if (ntf) { S.netTf = ntf.dataset.ntf as "1h" | "24h"; refreshAllHistory(); return; }
+  const lf = t.closest<HTMLElement>("[data-lf]"); if (lf) { S.lanFilter = lf.dataset.lf as typeof S.lanFilter; render(true); }
 });
 document.getElementById("cmdk-btn")!.addEventListener("click", openCk);
 ck.addEventListener("mousedown", (e) => { if (e.target === ck) closeCk(); });
 ckQ.addEventListener("input", () => { ckSel = 0; renderCk(); });
-ckList.addEventListener("click", (e) => {
-  const b = (e.target as HTMLElement).closest<HTMLElement>(".ck-it");
-  if (b) { const it = ckItems[Number(b.dataset.i)]; closeCk(); it?.run(); }
-});
+ckList.addEventListener("click", (e) => { const b = (e.target as HTMLElement).closest<HTMLElement>(".ck-it"); if (b) { const it = ckItems[Number(b.dataset.i)]; closeCk(); it?.run(); } });
 
 const mainEl = document.getElementById("main")!;
 mainEl.addEventListener("click", async (e) => {
   const t = e.target as HTMLElement;
   const ack = t.closest<HTMLElement>("[data-ack-id]");
-  if (ack) {
-    const id = Number(ack.dataset.ackId);
-    await fetch(`/api/anomalies/${id}/ack`, { method: "POST" });
-    if (S.snap) S.snap.active_anomalies = S.snap.active_anomalies.filter((a) => a.id !== id);
-    renderAlertBar();
-    return;
-  }
+  if (ack) { const id = Number(ack.dataset.ackId); await fetch(`/api/anomalies/${id}/ack`, { method: "POST" }); if (S.snap) S.snap.active_anomalies = S.snap.active_anomalies.filter((a) => a.id !== id); renderAlertBar(); return; }
   const trust = t.closest<HTMLElement>("[data-trust-mac]");
-  if (trust) {
-    const mac = trust.dataset.trustMac!;
-    await fetch(`/api/devices/${encodeURIComponent(mac)}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ trusted: true }) });
-    if (S.snap) S.snap.active_anomalies = S.snap.active_anomalies.filter((a) => !a.detail.includes(mac));
-    renderAlertBar();
-    return;
-  }
+  if (trust) { const mac = trust.dataset.trustMac!; await fetch(`/api/devices/${encodeURIComponent(mac)}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ trusted: true }) }); if (S.snap) S.snap.active_anomalies = S.snap.active_anomalies.filter((a) => !a.detail.includes(mac)); renderAlertBar(); return; }
   const tog = t.closest<HTMLElement>("[data-toggle-trust]");
-  if (tog) {
-    const mac = tog.dataset.toggleTrust!;
-    const next = tog.dataset.cur !== "1";
-    await fetch(`/api/devices/${encodeURIComponent(mac)}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ trusted: next }) });
-    const h = S.snap?.freebox.hosts.find((x) => x.mac === mac);
-    if (h) h.trusted = next;
-    render(true);
-  }
+  if (tog) { const mac = tog.dataset.toggleTrust!; const next = tog.dataset.cur !== "1"; await fetch(`/api/devices/${encodeURIComponent(mac)}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ trusted: next }) }); const h = S.snap?.freebox.hosts.find((x) => x.mac === mac); if (h) h.trusted = next; render(true); }
 });
 
-// Heatmap tooltip
 const tip = document.getElementById("tip")!;
 mainEl.addEventListener("mouseover", (e) => {
   const cell = (e.target as HTMLElement).closest<HTMLElement>(".hm .c[data-k]");
   if (!cell || !S.heat) { tip.style.opacity = "0"; return; }
-  const day = S.heat.days[Number(cell.dataset.k)];
-  const v = day?.hours[Number(cell.dataset.h)];
+  const day = S.heat.days[Number(cell.dataset.k)], v = day?.hours[Number(cell.dataset.h)];
   if (!v || v.cons_kw == null) { tip.style.opacity = "0"; return; }
   tip.innerHTML = `<div class="k">${esc(day.label)} · ${hh(Number(cell.dataset.h))}–${hh(Number(cell.dataset.h) + 1)} h</div><b>${nf(v.cons_kw, 2)} kW</b> <span class="k">moyenne · solaire ${nf(v.prod_kw, 2)} kW</span>`;
   tip.style.opacity = "1";
@@ -1130,10 +1098,7 @@ addEventListener("keydown", (e) => {
 });
 
 let raf = 0;
-new ResizeObserver(() => {
-  cancelAnimationFrame(raf);
-  raf = requestAnimationFrame(() => { chart?.resize(); mountFlows(); });
-}).observe(mainEl);
+new ResizeObserver(() => { cancelAnimationFrame(raf); raf = requestAnimationFrame(() => { chart?.resize(); mountFlows(); }); }).observe(mainEl);
 
 const hashSec = location.hash.slice(1) as Section;
 if (["energy", "network", "cameras", "domotique", "settings"].includes(hashSec)) S.section = hashSec;
@@ -1142,7 +1107,7 @@ fetch("/api/overview").then((r) => r.json()).then((d) => {
   S.userEmail = d.user_email ?? null;
   S.snap = d;
   render(true);
-  refreshHistoryAndHeat();
+  refreshAllHistory();
 }).catch(() => {});
 connectSSE();
-setInterval(refreshHistoryAndHeat, 60_000);
+setInterval(refreshAllHistory, 60_000);

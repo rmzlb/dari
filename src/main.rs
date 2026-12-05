@@ -15,7 +15,7 @@ use axum::{
 use chrono::{Timelike, Utc};
 use chrono_tz::Europe::Paris;
 use config::{AppSettings, SecretConfig};
-use db::{AnomalyRecord, Db, HeatmapResponse, HistoryResponse, LanEvent, SampleInput};
+use db::{AnomalyRecord, Db, HeatmapResponse, HistoryResponse, LanEvent, NetworkHistoryPoint, SampleInput};
 use enphase::{EnphaseClient, EnphaseData};
 use freebox::{FreeboxClient, FreeboxData};
 use futures_util::stream::{self, Stream};
@@ -46,6 +46,7 @@ pub struct TelemetrySnapshot {
     pub freebox: FreeboxData,
     pub habit: HabitStatus,
     pub active_anomalies: Vec<AnomalyRecord>,
+    pub recent_anomalies: Vec<AnomalyRecord>,
     pub lan_events: Vec<LanEvent>,
     pub talon_kw: Option<f64>,
     pub settings: AppSettings,
@@ -140,6 +141,7 @@ async fn main() {
             summary: "Démarrage de la collecte…".into(),
         },
         active_anomalies: db.list_anomalies(false, 20),
+        recent_anomalies: db.list_anomalies(true, 12),
         lan_events: db.list_lan_events(30),
         talon_kw: db.query_talon_kw(),
         settings: settings.clone(),
@@ -174,6 +176,7 @@ async fn main() {
         .route("/api/overview", get(api_overview))
         .route("/api/stream", get(api_stream))
         .route("/api/history", get(api_history))
+        .route("/api/network-history", get(api_network_history))
         .route("/api/heatmap", get(api_heatmap))
         .route("/api/anomalies", get(api_anomalies))
         .route("/api/anomalies/{id}/ack", post(api_ack_anomaly))
@@ -297,6 +300,7 @@ async fn collector_loop(state: Arc<AppState>) {
             freebox: last_freebox.clone(),
             habit: last_habit.clone(),
             active_anomalies: state.db.list_anomalies(false, 20),
+            recent_anomalies: state.db.list_anomalies(true, 12),
             lan_events: state.db.list_lan_events(30),
             talon_kw: state.db.query_talon_kw().map(|v| (v * 100.0).round() / 100.0),
             settings: set,
@@ -349,6 +353,14 @@ async fn api_history(
     let range = q.range.as_deref().unwrap_or("24h");
     let set = st.settings.read().await.clone();
     Json(st.db.query_history(range, &set))
+}
+
+async fn api_network_history(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<HistoryQuery>,
+) -> Json<Vec<NetworkHistoryPoint>> {
+    let range = q.range.as_deref().unwrap_or("24h");
+    Json(st.db.query_network_history(range))
 }
 
 async fn api_heatmap(State(st): State<Arc<AppState>>) -> Json<HeatmapResponse> {
