@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Maison · Telemetry</title>
+  <meta name="theme-color" content="#111213" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=http://www.w3.org/2000/svg viewBox=0 0 16 16%3E%3Crect width=16 height=16 rx=3 fill=%23111213/%3E%3Ccircle cx=8 cy=8 r=3.5 fill=%23e85d24/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@300;400;500;600&display=swap" rel="stylesheet" />
+</head>
+<body data-view="simple">
+  <header class="tb">
+    <div class="tb-l">
+      <span data-ic="home"></span><b>Maison</b><span class="v2">Telemetry</span>
+      <span class="st" id="st-pill"><i></i><span id="st-txt">Connexion…</span></span>
+    </div>
+    <nav class="seg" role="group" aria-label="Vue" id="views">
+      <button data-view="simple" aria-pressed="true"><kbd>1</kbd><span>Simple</span></button>
+      <button data-view="cons" aria-pressed="false"><kbd>2</kbd><span>Consolidé</span></button>
+    </nav>
+    <div class="tb-r">
+      <div class="seg" role="group" aria-label="Période" id="tf">
+        <button data-tf="1h" aria-pressed="false">1H</button>
+        <button data-tf="24h" aria-pressed="true">24H</button>
+        <button data-tf="7d" aria-pressed="false">7J</button>
+        <button data-tf="30d" aria-pressed="false">30J</button>
+      </div>
+      <button class="cmdk" id="settings-btn" aria-label="Paramètres"><span data-ic="sliders" data-s="13"></span><span>Paramètres</span><kbd>3</kbd></button>
+      <button class="cmdk" id="cmdk-btn" aria-label="Rechercher"><span data-ic="search" data-s="13"></span><span>Rechercher</span><kbd>⌘K</kbd></button>
+    </div>
+  </header>
+
+  <main>
+    <div id="alert-bar"></div>
+    <section class="view on" id="v-simple" aria-label="Vue simple"></section>
+    <section class="view" id="v-cons" aria-label="Vue consolidée"></section>
+  </main>
+
+  <div class="tip" id="tip" role="tooltip"></div>
+
+  <div class="ck" id="ck" aria-hidden="true">
+    <div class="ck-box" role="dialog" aria-modal="true" aria-label="Palette de commandes">
+      <div class="ck-in"><span data-ic="search" data-s="15"></span><input id="ck-q" placeholder="Vue, période, appareil, IP, paramètres…" autocomplete="off" spellcheck="false" /><kbd>esc</kbd></div>
+      <div class="ck-list" id="ck-list" role="listbox"></div>
+    </div>
+  </div>
+
+  <div class="drawer-bg" id="drawer-bg" aria-hidden="true">
+    <aside class="drawer" role="dialog" aria-modal="true" aria-label="Paramètres">
+      <div class="dr-hd">
+        <div class="dr-t"><span data-ic="sliders" data-s="15"></span><b>Paramètres</b><span class="dr-user" id="dr-user"></span></div>
+        <button class="dr-x" id="dr-close" aria-label="Fermer"><span data-ic="x" data-s="15"></span></button>
+      </div>
+      <div class="dr-body" id="dr-body"></div>
+    </aside>
+  </div>
+
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

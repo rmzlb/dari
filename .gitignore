@@ -8,5 +8,5 @@ config.json
 *.db-wal
 .venv
 .env
-server.py
-index.html
+/server.py
+/index.html
