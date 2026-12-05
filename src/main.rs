@@ -15,7 +15,7 @@ use axum::{
 use chrono::{Timelike, Utc};
 use chrono_tz::Europe::Paris;
 use config::{AppSettings, SecretConfig};
-use db::{AnomalyRecord, Db, HeatmapResponse, HistoryResponse, SampleInput};
+use db::{AnomalyRecord, Db, HeatmapResponse, HistoryResponse, LanEvent, SampleInput};
 use enphase::{EnphaseClient, EnphaseData};
 use freebox::{FreeboxClient, FreeboxData};
 use futures_util::stream::{self, Stream};
@@ -46,6 +46,7 @@ pub struct TelemetrySnapshot {
     pub freebox: FreeboxData,
     pub habit: HabitStatus,
     pub active_anomalies: Vec<AnomalyRecord>,
+    pub lan_events: Vec<LanEvent>,
     pub talon_kw: Option<f64>,
     pub settings: AppSettings,
     pub sources: SourcesStatus,
@@ -139,6 +140,7 @@ async fn main() {
             summary: "Démarrage de la collecte…".into(),
         },
         active_anomalies: db.list_anomalies(false, 20),
+        lan_events: db.list_lan_events(30),
         talon_kw: db.query_talon_kw(),
         settings: settings.clone(),
         sources: SourcesStatus {
@@ -237,6 +239,7 @@ async fn collector_loop(state: Arc<AppState>) {
             let mut fbx = freebox_client.poll(&sec.freebox_host, &sec.freebox_app_token).await;
             if !fbx.hosts.is_empty() {
                 newly_untrusted = state.db.sync_lan_devices(&mut fbx.hosts, now_ts);
+                freebox::compute_security_audit(&mut fbx);
             }
             last_freebox = fbx;
         }
@@ -294,6 +297,7 @@ async fn collector_loop(state: Arc<AppState>) {
             freebox: last_freebox.clone(),
             habit: last_habit.clone(),
             active_anomalies: state.db.list_anomalies(false, 20),
+            lan_events: state.db.list_lan_events(30),
             talon_kw: state.db.query_talon_kw().map(|v| (v * 100.0).round() / 100.0),
             settings: set,
             sources: SourcesStatus {

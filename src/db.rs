@@ -98,6 +98,17 @@ pub struct AnomalyRecord {
     pub ack: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LanEvent {
+    pub id: i64,
+    pub ts: i64,
+    pub mac: String,
+    pub name: String,
+    pub ip: String,
+    pub event: String,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct SampleInput {
     pub ts: i64,
@@ -198,7 +209,17 @@ impl Db {
 
             CREATE INDEX IF NOT EXISTS idx_rollups_1h_hour ON rollups_1h(hour_paris);
             CREATE INDEX IF NOT EXISTS idx_rollups_1h_date ON rollups_1h(date_paris);
+            CREATE TABLE IF NOT EXISTS lan_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL,
+                mac TEXT NOT NULL,
+                name TEXT NOT NULL,
+                ip TEXT NOT NULL,
+                event TEXT NOT NULL,
+                detail TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_anomalies_ts ON anomalies(ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_lan_events_ts ON lan_events(ts DESC);
             ",
         )?;
         Ok(Self { conn: Mutex::new(conn) })
@@ -286,22 +307,42 @@ impl Db {
             if h.mac.is_empty() {
                 continue;
             }
-            let row: Option<(Option<String>, i64)> = c
+            let row: Option<(Option<String>, i64, i64)> = c
                 .query_row(
-                    "SELECT custom_name, trusted FROM lan_devices WHERE mac = ?1",
+                    "SELECT custom_name, trusted, active FROM lan_devices WHERE mac = ?1",
                     params![h.mac],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
                 .unwrap_or(None);
 
             match row {
-                Some((custom_name, trusted)) => {
+                Some((custom_name, trusted, prev_active)) => {
                     h.custom_name = custom_name.filter(|s| !s.trim().is_empty());
                     h.trusted = trusted != 0;
+                    let now_active = h.active as i64;
+                    if prev_active != now_active {
+                        let ev = if now_active == 1 { "joined" } else { "left" };
+                        let disp = h.custom_name.as_deref().unwrap_or(&h.name);
+                        let det = if !h.link_type.is_empty() {
+                            if let Some(sig) = h.signal_dbm {
+                                format!("{} · {} dBm", h.link_type, sig)
+                            } else {
+                                h.link_type.clone()
+                            }
+                        } else if !h.vendor.is_empty() {
+                            h.vendor.clone()
+                        } else {
+                            "MAC privée".to_string()
+                        };
+                        let _ = c.execute(
+                            "INSERT INTO lan_events (ts, mac, name, ip, event, detail) VALUES (?1,?2,?3,?4,?5,?6)",
+                            params![now_ts, h.mac, disp, h.ip, ev, det],
+                        );
+                    }
                     let _ = c.execute(
                         "UPDATE lan_devices SET name = ?2, ip = ?3, vendor = ?4, host_type = ?5, last_seen = MAX(last_seen, ?6), active = ?7 WHERE mac = ?1",
-                        params![h.mac, h.name, h.ip, h.vendor, h.host_type, if h.last_seen > 0 { h.last_seen } else { now_ts }, h.active as i64],
+                        params![h.mac, h.name, h.ip, h.vendor, h.host_type, if h.last_seen > 0 { h.last_seen } else { now_ts }, now_active],
                     );
                 }
                 None => {
@@ -312,8 +353,14 @@ impl Db {
                          VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                         params![h.mac, h.name, h.ip, h.vendor, h.host_type, trusted_val, now_ts, if h.last_seen > 0 { h.last_seen } else { now_ts }, h.active as i64],
                     );
-                    if !is_initial_seed && h.active {
-                        newly_untrusted.push(h.clone());
+                    if !is_initial_seed {
+                        let _ = c.execute(
+                            "INSERT INTO lan_events (ts, mac, name, ip, event, detail) VALUES (?1,?2,?3,?4,'new_device',?5)",
+                            params![now_ts, h.mac, h.name, h.ip, if h.vendor.is_empty() { "MAC inconnue" } else { &h.vendor }],
+                        );
+                        if h.active {
+                            newly_untrusted.push(h.clone());
+                        }
                     }
                 }
             }
@@ -371,6 +418,27 @@ impl Db {
                 value: r.get(6)?,
                 baseline: r.get(7)?,
                 ack: r.get::<_, i64>(8)? != 0,
+            })
+        })
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+    }
+
+    pub fn list_lan_events(&self, limit: usize) -> Vec<LanEvent> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = match c.prepare("SELECT id, ts, mac, name, ip, event, detail FROM lan_events ORDER BY ts DESC LIMIT ?1") {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map(params![limit as i64], |r| {
+            Ok(LanEvent {
+                id: r.get(0)?,
+                ts: r.get(1)?,
+                mac: r.get(2)?,
+                name: r.get(3)?,
+                ip: r.get(4)?,
+                event: r.get(5)?,
+                detail: r.get(6)?,
             })
         })
         .map(|rows| rows.filter_map(Result::ok).collect())
