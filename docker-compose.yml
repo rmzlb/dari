@@ -1,0 +1,21 @@
+services:
+  maison-telemetry:
+    build: .
+    container_name: maison-telemetry
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8789:8789"
+    volumes:
+      - ./data:/data
+    environment:
+      - PORT=8789
+      - MAISON_DATA_DIR=/data
+      - MAISON_DIST_DIR=/app/dist
+
+  go2rtc:
+    image: alexxit/go2rtc:latest
+    container_name: maison-go2rtc
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./data/go2rtc.yaml:/config/go2rtc.yaml

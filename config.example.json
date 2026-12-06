@@ -1,0 +1,10 @@
+{
+  "enphase_token": "",
+  "envoy_ip": "192.168.1.34",
+  "freebox_host": "http://192.168.1.254",
+  "freebox_app_token": "",
+  "cf_api_token": "",
+  "cf_account_id": "",
+  "cf_access_app_id": "",
+  "cf_access_policy_id": ""
+}

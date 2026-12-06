@@ -1,15 +1,31 @@
 # Maison Telemetry
 
-Dashboard temps réel (énergie Enphase + réseau Freebox Pop + alertes lissées sur habitudes) conçu dans le style **Braun ET66 Instrument**.
+Self-hosted, ultra-lightweight home energy, network security, local camera & weather telemetry platform — built in **100% Rust (`Axum` + `SQLite WAL` + SSE)** + **Bun / Vite / TypeScript / ECharts**, with a **Braun ET66 × Linear** interface.
 
-## Stack
-- **Backend** : 100 % Rust (`axum`, `tokio`, `reqwest`, `rusqlite` SQLite WAL, SSE `/api/stream`)
-- **Frontend** : Bun + Vite + TypeScript + Apache ECharts
-- **Réseau** : WireGuard (`wg-freebox`, route strictement `192.168.1.0/24`) + Cloudflare Tunnel + Cloudflare Access (email OTP)
+## Highlights
+- **Multi-Homes (Organizations) & RBAC (`owner` / `admin` / `member`)** — Linear-style home switcher, isolated members per home, optional Cloudflare Zero Trust Access OTP sync.
+- **Real-Time Solar & Energy (Enphase IQ Gateway / Envoy D8)** — Community-safe `sessionId` cookie auth + single `/ivp/meters/readings` polling (adaptive 12s live / 60s idle), 30-day seasonal habit baseline & smoothed anti-spam anomaly detection.
+- **Historical Backfill** — Drag-and-drop **Enphase Enlighten 15-min CSV** importer + **Enedis Linky (MyElectricalData)** API importer, with `1H / 24H / 7J / 30J / TOUT` charts and 7d×24h heatmap.
+- **Automatic Open Data Electricity Tariffs (France)** — Live sync from official **CRE / data.gouv.fr** TRV grids (`GEG / GreenAlp / EDF`, Base & HP/HC, 3–36 kVA).
+- **Local Weather & Solar Irradiance** — Live **Open-Meteo (Météo-France AROME 1.5 km)** per home with automatic city geocoding.
+- **Network & Intruder Audit (Freebox OS)** — Wi-Fi 2.4/5 GHz RSSI & traffic, Ethernet switch ports, DMZ/port-forward audit, presence timeline & MAC trust management.
+- **100% Local Camera Relay (`go2rtc`)** — Direct LAN RTSP / Tapo / ONVIF / MJPEG / MP4 streaming proxied through Rust (zero cloud, zero open ports) + LAN port auto-scanner.
 
-## Build & Deploy
+## Quickstart (Docker)
 ```bash
-cd web && bun install && bun run build
-cd .. && cargo build --release
-sudo systemctl restart maison-telemetry.service
+cp config.example.json data/config.json
+docker compose up -d --build
+# Open http://127.0.0.1:8789
 ```
+
+## Development (Local)
+```bash
+# Frontend (Bun + Vite)
+cd web && bun install && bun run build
+
+# Backend (Rust)
+cargo run --release
+```
+
+## Configuration (`$MAISON_DATA_DIR/config.json`)
+See `config.example.json`. Never commit real tokens or private keys.

@@ -77,6 +77,12 @@ pub struct AppSettings {
     /// "base" or "hphc"
     #[serde(default = "default_tariff_mode")]
     pub tariff_mode: String,
+    #[serde(default = "default_tariff_provider")]
+    pub tariff_provider: String,
+    #[serde(default = "default_power_kva")]
+    pub power_kva: u32,
+    #[serde(default = "default_true")]
+    pub auto_sync_tariff: bool,
     #[serde(default = "default_price_hp")]
     pub price_hp_eur: f64,
     #[serde(default = "default_price_hc")]
@@ -104,6 +110,8 @@ pub struct AppSettings {
 }
 
 fn default_tariff_mode() -> String { "hphc".into() }
+fn default_tariff_provider() -> String { "trv_greenalp".into() }
+fn default_power_kva() -> u32 { 6 }
 fn default_price_hp() -> f64 { 0.2146 }
 fn default_price_hc() -> f64 { 0.1696 }
 fn default_hc_start() -> u8 { 22 }
@@ -120,6 +128,9 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             tariff_mode: default_tariff_mode(),
+            tariff_provider: default_tariff_provider(),
+            power_kva: default_power_kva(),
+            auto_sync_tariff: true,
             price_hp_eur: default_price_hp(),
             price_hc_eur: default_price_hc(),
             hc_start_hour: default_hc_start(),

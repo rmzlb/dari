@@ -631,3 +631,40 @@ table.dt tr:hover td { background: var(--pn2); color: var(--tx); }
 .lin-drop.over { border-color: var(--grd); background: rgba(111, 168, 220, 0.08); }
 .lin-drop-t { font-size: 13px; font-weight: 500; color: var(--tx); }
 .lin-drop-s { font-size: 11.5px; color: var(--tx3); margin-top: 3px; }
+
+/* ── Linear Home/Org Switcher & Weather Pill ────────────────────── */
+.sb-brand { position: relative; }
+.sb-org-btn { background: transparent; border: 1px solid transparent; border-radius: 8px; padding: 4px 7px 4px 4px; cursor: pointer; text-align: left; flex: 1; min-width: 0; transition: background 0.12s, border-color 0.12s; }
+.sb-org-btn:hover { background: rgba(255,255,255,0.04); border-color: var(--ln); }
+.sb-org-txt { min-width: 0; flex: 1; }
+.sb-org-txt b, .sb-org-txt .sb-sub { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sb-chev { font-size: 11px; color: var(--tx3); margin-left: 2px; }
+
+.org-pop { position: absolute; top: calc(100% + 6px); left: 0; right: 0; z-index: 60; background: var(--pn2); border: 1px solid var(--ln); border-radius: 10px; padding: 6px; box-shadow: 0 14px 36px rgba(0,0,0,0.55); }
+.org-pop-hd { font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--tx3); padding: 4px 8px 6px; }
+.org-opt { display: flex; align-items: center; gap: 9px; width: 100%; padding: 7px 8px; border-radius: 7px; border: 1px solid transparent; background: transparent; color: var(--tx); cursor: pointer; text-align: left; }
+.org-opt:hover { background: rgba(255,255,255,0.05); }
+.org-opt.on { background: rgba(111,168,220,0.1); border-color: rgba(111,168,220,0.28); }
+.org-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--tx3); flex-shrink: 0; }
+.org-dot.ok { background: var(--ok); }
+.org-opt-m { flex: 1; min-width: 0; }
+.org-opt-m strong { display: block; font-size: 12.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.org-opt-m span { display: block; font-size: 10.5px; color: var(--tx3); }
+.org-role { font-family: var(--fm); font-size: 9.5px; text-transform: uppercase; color: var(--tx3); background: rgba(255,255,255,0.05); padding: 2px 5px; border-radius: 4px; }
+.org-pop-sep { height: 1px; background: var(--ln); margin: 5px 4px; }
+.org-new > span { width: 18px; height: 18px; border-radius: 5px; background: rgba(255,255,255,0.07); display: inline-flex; align-items: center; justify-content: center; font-size: 13px; color: var(--tx2); }
+
+.wx-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 7px; border: 1px solid var(--ln); background: var(--pn); font-size: 11.5px; color: var(--tx2); white-space: nowrap; }
+.wx-pill strong { font-family: var(--fm); font-weight: 600; color: var(--tx); }
+.wx-pill span { color: var(--tx3); }
+
+.hm-modal { position: fixed; inset: 0; z-index: 90; background: rgba(0,0,0,0.62); backdrop-filter: blur(4px); display: flex; align-items: center; justify-content: center; padding: 16px; }
+.hm-modal[hidden] { display: none; }
+.hm-box { width: 100%; max-width: 460px; background: var(--pn2); border: 1px solid var(--ln); border-radius: 12px; padding: 18px 20px; box-shadow: 0 20px 60px rgba(0,0,0,0.65); }
+.hm-hd { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+.hm-hd h3 { margin: 0; font-size: 15.5px; font-weight: 600; color: var(--tx); }
+.hm-desc { margin: 0 0 14px; font-size: 12px; color: var(--tx3); line-height: 1.45; }
+.hm-fields { display: flex; flex-direction: column; gap: 10px; }
+.hm-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--ln); }
+.hm-foot .dr-msg { margin-right: auto; }
+@media (max-width: 780px) { .wx-pill span { display: none; } }

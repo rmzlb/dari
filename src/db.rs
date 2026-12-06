@@ -1,5 +1,6 @@
 use crate::config::AppSettings;
 use crate::freebox::FreeboxHost;
+use crate::homes::{HomeMember, HomeRecord};
 use chrono::{Datelike, Duration, TimeZone, Timelike, Utc};
 use chrono_tz::Europe::Paris;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -255,6 +256,25 @@ impl Db {
             );
             CREATE INDEX IF NOT EXISTS idx_anomalies_ts ON anomalies(ts DESC);
             CREATE INDEX IF NOT EXISTS idx_lan_events_ts ON lan_events(ts DESC);
+            CREATE TABLE IF NOT EXISTS homes (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                city TEXT NOT NULL DEFAULT 'Grenoble',
+                lat REAL NOT NULL DEFAULT 45.1885,
+                lon REAL NOT NULL DEFAULT 5.7245,
+                tariff_provider TEXT NOT NULL DEFAULT 'trv_greenalp',
+                power_kva INTEGER NOT NULL DEFAULT 6,
+                enphase_ip TEXT NOT NULL DEFAULT '',
+                freebox_host TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS home_members (
+                home_id TEXT NOT NULL,
+                email TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'member',
+                added_at INTEGER NOT NULL,
+                PRIMARY KEY (home_id, email)
+            );
             CREATE TABLE IF NOT EXISTS cameras (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -1107,6 +1127,196 @@ impl Db {
     pub fn delete_camera(&self, id: &str) -> rusqlite::Result<()> {
         let c = self.conn.lock().unwrap();
         c.execute("DELETE FROM cameras WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn seed_default_home(&self, envoy_ip: &str, freebox_host: &str) {
+        let c = self.conn.lock().unwrap();
+        let count: i64 = c.query_row("SELECT COUNT(*) FROM homes", [], |r| r.get(0)).unwrap_or(0);
+        if count > 0 {
+            return;
+        }
+        let now = Utc::now().timestamp();
+        let _ = c.execute(
+            "INSERT OR IGNORE INTO homes (id, name, city, lat, lon, tariff_provider, power_kva, enphase_ip, freebox_host, created_at)
+             VALUES ('bulle', 'Bulle', 'Grenoble', 45.1885, 5.7245, 'trv_greenalp', 6, ?1, ?2, ?3)",
+            params![envoy_ip, freebox_host, now],
+        );
+        let seed_members = [
+            ("owner@example.com", "owner"),
+            ("member1@example.com", "admin"),
+            ("owner@example.com", "admin"),
+            ("member4@example.com", "member"),
+            ("member2@example.com", "member"),
+            ("member3@example.com", "member"),
+        ];
+        for (email, role) in seed_members {
+            let _ = c.execute(
+                "INSERT OR IGNORE INTO home_members (home_id, email, role, added_at) VALUES ('bulle', ?1, ?2, ?3)",
+                params![email, role, now],
+            );
+        }
+    }
+
+    pub fn list_homes_for_user(&self, email: Option<&str>) -> Vec<(HomeRecord, String, usize)> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = match c.prepare(
+            "SELECT id, name, city, lat, lon, tariff_provider, power_kva, enphase_ip, freebox_host, created_at FROM homes ORDER BY CASE WHEN id='bulle' THEN 0 ELSE 1 END, created_at ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let all_homes: Vec<HomeRecord> = stmt
+            .query_map([], |r| {
+                Ok(HomeRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    city: r.get(2)?,
+                    lat: r.get(3)?,
+                    lon: r.get(4)?,
+                    tariff_provider: r.get(5)?,
+                    power_kva: r.get::<_, i64>(6)? as u32,
+                    enphase_ip: r.get(7)?,
+                    freebox_host: r.get(8)?,
+                    created_at: r.get(9)?,
+                })
+            })
+            .ok()
+            .map(|iter| iter.flatten().collect())
+            .unwrap_or_default();
+
+        let mut out = Vec::new();
+        for h in all_homes {
+            let mcount: usize = c
+                .query_row("SELECT COUNT(*) FROM home_members WHERE home_id = ?1", params![h.id], |r| r.get::<_, i64>(0))
+                .unwrap_or(0) as usize;
+            match email {
+                Some(em) if !em.trim().is_empty() => {
+                    let norm = em.trim().to_lowercase();
+                    let role: Option<String> = c
+                        .query_row(
+                            "SELECT role FROM home_members WHERE home_id = ?1 AND lower(email) = ?2",
+                            params![h.id, norm],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .unwrap_or(None);
+                    if let Some(r) = role {
+                        out.push((h, r, mcount));
+                    }
+                }
+                _ => {
+                    // Local / Tailscale direct access (no CF header) -> owner view for local admin
+                    out.push((h, "owner".to_string(), mcount));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn get_home(&self, id: &str) -> Option<HomeRecord> {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT id, name, city, lat, lon, tariff_provider, power_kva, enphase_ip, freebox_host, created_at FROM homes WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(HomeRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    city: r.get(2)?,
+                    lat: r.get(3)?,
+                    lon: r.get(4)?,
+                    tariff_provider: r.get(5)?,
+                    power_kva: r.get::<_, i64>(6)? as u32,
+                    enphase_ip: r.get(7)?,
+                    freebox_host: r.get(8)?,
+                    created_at: r.get(9)?,
+                })
+            },
+        )
+        .optional()
+        .unwrap_or(None)
+    }
+
+    pub fn upsert_home(&self, h: &HomeRecord) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO homes (id, name, city, lat, lon, tariff_provider, power_kva, enphase_ip, freebox_host, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               city = excluded.city,
+               lat = excluded.lat,
+               lon = excluded.lon,
+               tariff_provider = excluded.tariff_provider,
+               power_kva = excluded.power_kva,
+               enphase_ip = excluded.enphase_ip,
+               freebox_host = excluded.freebox_host",
+            params![h.id, h.name, h.city, h.lat, h.lon, h.tariff_provider, h.power_kva as i64, h.enphase_ip, h.freebox_host, h.created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_home(&self, id: &str) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute("DELETE FROM home_members WHERE home_id = ?1", params![id])?;
+        c.execute("DELETE FROM homes WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn get_member_role(&self, home_id: &str, email: Option<&str>) -> Option<String> {
+        let Some(em) = email.filter(|s| !s.trim().is_empty()) else {
+            return Some("owner".into()); // direct local / Tailscale access
+        };
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT role FROM home_members WHERE home_id = ?1 AND lower(email) = ?2",
+            params![home_id, em.trim().to_lowercase()],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None)
+    }
+
+    pub fn list_home_members(&self, home_id: &str) -> Vec<HomeMember> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = match c.prepare(
+            "SELECT home_id, email, role, added_at FROM home_members WHERE home_id = ?1 ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, email ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map(params![home_id], |r| {
+            Ok(HomeMember {
+                home_id: r.get(0)?,
+                email: r.get(1)?,
+                role: r.get(2)?,
+                added_at: r.get(3)?,
+            })
+        })
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn upsert_home_member(&self, home_id: &str, email: &str, role: &str) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        let now = Utc::now().timestamp();
+        c.execute(
+            "INSERT INTO home_members (home_id, email, role, added_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(home_id, email) DO UPDATE SET role = excluded.role",
+            params![home_id, email.trim().to_lowercase(), role, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_home_member(&self, home_id: &str, email: &str) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "DELETE FROM home_members WHERE home_id = ?1 AND lower(email) = ?2",
+            params![home_id, email.trim().to_lowercase()],
+        )?;
         Ok(())
     }
 }

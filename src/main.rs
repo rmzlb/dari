@@ -6,7 +6,10 @@ mod enphase;
 mod enphase_csv;
 mod cameras;
 mod freebox;
+mod homes;
 mod linky;
+mod tariffs;
+mod weather;
 
 use anomaly::{AnomalyEngine, HabitStatus};
 use axum::{
@@ -55,6 +58,8 @@ pub struct TelemetrySnapshot {
     pub talon_kw: Option<f64>,
     pub settings: AppSettings,
     pub sources: SourcesStatus,
+    pub weather: Option<weather::WeatherData>,
+    pub cre_tariffs: Option<tariffs::CreTariffCatalog>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,6 +82,7 @@ struct AppState {
     latest: RwLock<TelemetrySnapshot>,
     tx: broadcast::Sender<String>,
     http: reqwest::Client,
+    cre_tariffs: RwLock<tariffs::CreTariffCatalog>,
 }
 
 #[derive(Deserialize)]
@@ -123,7 +129,9 @@ async fn main() {
 
     let secrets = SecretConfig::load(&config_path);
     let db = Db::open(&db_path).expect("failed to open sqlite telemetry.db");
+    db.seed_default_home(&secrets.envoy_ip, &secrets.freebox_host);
     let settings = db.load_settings();
+    let cached_cre: tariffs::CreTariffCatalog = db.get_kv("cre_trv_cache").and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_else(tariffs::default_catalog);
 
     let now = Utc::now();
     let paris = now.with_timezone(&Paris);
@@ -168,6 +176,8 @@ async fn main() {
                 .get_kv("enphase_csv_last_import")
                 .and_then(|v| serde_json::from_str(&v).ok()),
         },
+        weather: None,
+        cre_tariffs: Some(cached_cre.clone()),
     };
 
     let (tx, _) = broadcast::channel::<String>(32);
@@ -183,6 +193,7 @@ async fn main() {
         latest: RwLock::new(initial),
         tx,
         http,
+        cre_tariffs: RwLock::new(cached_cre),
     });
 
     // Sync saved local cameras into go2rtc on startup
@@ -219,6 +230,13 @@ async fn main() {
         .route("/api/import/enphase-csv", post(api_import_enphase_csv).layer(DefaultBodyLimit::max(10 * 1024 * 1024)))
         .route("/api/access/emails", get(api_list_access_emails).post(api_add_access_email))
         .route("/api/access/emails/{email}", delete(api_delete_access_email))
+        .route("/api/homes", get(api_list_homes).post(api_create_home))
+        .route("/api/homes/{id}", axum::routing::put(api_update_home).delete(api_delete_home))
+        .route("/api/homes/{id}/weather", get(api_home_weather))
+        .route("/api/homes/{id}/members", get(api_list_home_members).post(api_add_home_member))
+        .route("/api/homes/{id}/members/{email}", delete(api_remove_home_member))
+        .route("/api/tariffs/cre", get(api_get_cre_tariffs))
+        .route("/api/tariffs/sync", post(api_sync_cre_tariffs))
         .route("/api/cameras", get(api_list_cameras).post(api_create_camera))
         .route("/api/cameras/scan", post(api_scan_lan_cameras))
         .route("/api/cameras/{id}", delete(api_delete_camera))
@@ -267,6 +285,9 @@ async fn collector_loop(state: Arc<AppState>) {
     let mut tick: u64 = 0;
     let mut last_freebox = FreeboxData::default();
     let mut last_enphase = EnphaseData::default();
+    let mut last_weather: Option<weather::WeatherData> = None;
+    let mut last_weather_poll: i64 = 0;
+    let mut last_tariff_sync: i64 = 0;
     let mut last_enphase_poll: i64 = 0;
     let mut last_db_write: i64 = 0;
     let mut last_habit = state.latest.read().await.habit.clone();
@@ -352,6 +373,44 @@ async fn collector_loop(state: Arc<AppState>) {
             );
         }
 
+        // Open-Meteo Météo-France AROME refresh every 15 min for primary home
+        if last_weather_poll == 0 || (now_ts - last_weather_poll) >= 900 {
+            last_weather_poll = now_ts;
+            let h_bulle = state.db.get_home("bulle");
+            let (city, lat, lon) = h_bulle
+                .map(|h| (h.city, h.lat, h.lon))
+                .unwrap_or_else(|| ("Grenoble".into(), 45.1885, 5.7245));
+            if let Some(w) = weather::fetch_weather(&state.http, &city, lat, lon).await {
+                last_weather = Some(w);
+            }
+        }
+
+        // Official CRE TRV Open Data sync on startup and every 24h
+        if last_tariff_sync == 0 || (now_ts - last_tariff_sync) >= 86400 {
+            last_tariff_sync = now_ts;
+            let cat = tariffs::fetch_cre_tariffs(&state.http).await;
+            if cat.live_open_data {
+                if let Ok(raw) = serde_json::to_string(&cat) {
+                    let _ = state.db.set_kv("cre_trv_cache", &raw);
+                }
+            }
+            if set.auto_sync_tariff && set.tariff_provider != "custom" {
+                if let Some(tier) = cat.powers.iter().find(|p| p.kva == set.power_kva).or_else(|| cat.powers.first()) {
+                    let mut updated = set.clone();
+                    if updated.tariff_mode == "base" {
+                        updated.price_hp_eur = tier.base_ttc;
+                    } else {
+                        updated.price_hp_eur = tier.hp_ttc;
+                        updated.price_hc_eur = tier.hc_ttc;
+                    }
+                    let _ = state.db.save_settings(&updated);
+                    *state.settings.write().await = updated;
+                }
+            }
+            *state.cre_tariffs.write().await = cat;
+        }
+
+        let set = state.settings.read().await.clone();
         let (price, slot) = set.current_price_for_hour(paris.hour() as u8);
         let net_kw = enphase.net_w.unwrap_or(0.0).max(0.0) / 1000.0;
         let hourly_cost = (net_kw * price * 100.0).round() / 100.0;
@@ -393,6 +452,8 @@ async fn collector_loop(state: Arc<AppState>) {
                         .and_then(|v| serde_json::from_str(&v).ok()),
                 }
             },
+            weather: last_weather.clone(),
+            cre_tariffs: Some(state.cre_tariffs.read().await.clone()),
         };
 
         if let Ok(json_str) = serde_json::to_string(&snap) {
@@ -679,4 +740,231 @@ async fn api_import_enphase_csv(
         Ok(summary) => Ok(Json(summary)),
         Err(msg) => Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))),
     }
+}
+
+
+fn current_user_email(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("cf-access-authenticated-user-email")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+async fn api_list_homes(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Json<Vec<homes::HomePublic>> {
+    let cur = current_user_email(&headers);
+    let rows = st.db.list_homes_for_user(cur.as_deref());
+    let out = rows
+        .into_iter()
+        .map(|(home, my_role, members_count)| {
+            let is_primary = home.id == "bulle";
+            homes::HomePublic {
+                home,
+                my_role,
+                members_count,
+                is_primary,
+            }
+        })
+        .collect();
+    Json(out)
+}
+
+async fn api_create_home(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<homes::HomeCreateReq>,
+) -> Result<Json<homes::HomePublic>, (StatusCode, Json<serde_json::Value>)> {
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Nom de la maison requis."}))));
+    }
+    let city_in = req.city.unwrap_or_else(|| "Grenoble".into()).trim().to_string();
+    let (city_final, lat, lon) = match weather::geocode_city(&st.http, &city_in).await {
+        Some(g) => (g.name, g.lat, g.lon),
+        None => (city_in, 45.1885, 5.7245),
+    };
+    let mut id = homes::make_home_slug(&name);
+    if st.db.get_home(&id).is_some() {
+        id = format!("{}-{}", id, Utc::now().timestamp() % 10000);
+    }
+    let rec = homes::HomeRecord {
+        id: id.clone(),
+        name,
+        city: city_final,
+        lat,
+        lon,
+        tariff_provider: req.tariff_provider.unwrap_or_else(|| "trv_greenalp".into()),
+        power_kva: req.power_kva.unwrap_or(6),
+        enphase_ip: req.enphase_ip.unwrap_or_default().trim().to_string(),
+        freebox_host: req.freebox_host.unwrap_or_default().trim().to_string(),
+        created_at: Utc::now().timestamp(),
+    };
+    st.db.upsert_home(&rec).map_err(|e| {
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")})))
+    })?;
+    let creator = current_user_email(&headers).unwrap_or_else(|| "owner@example.com".into());
+    let _ = st.db.upsert_home_member(&id, &creator, "owner");
+
+    Ok(Json(homes::HomePublic {
+        home: rec,
+        my_role: "owner".into(),
+        members_count: 1,
+        is_primary: false,
+    }))
+}
+
+async fn api_update_home(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<homes::HomeUpdateReq>,
+) -> Result<Json<homes::HomeRecord>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if !homes::can_manage(&role) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner ou admin requis."}))));
+    }
+    let mut h = st.db.get_home(&id).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Maison introuvable."})))
+    })?;
+    if let Some(n) = req.name {
+        if !n.trim().is_empty() { h.name = n.trim().to_string(); }
+    }
+    if let Some(c) = req.city {
+        let ct = c.trim();
+        if !ct.is_empty() && ct != h.city {
+            if let Some(g) = weather::geocode_city(&st.http, ct).await {
+                h.city = g.name;
+                h.lat = g.lat;
+                h.lon = g.lon;
+            } else {
+                h.city = ct.to_string();
+            }
+        }
+    }
+    if let Some(tp) = req.tariff_provider { h.tariff_provider = tp; }
+    if let Some(kva) = req.power_kva { h.power_kva = kva; }
+    if let Some(ip) = req.enphase_ip { h.enphase_ip = ip.trim().to_string(); }
+    if let Some(fb) = req.freebox_host { h.freebox_host = fb.trim().to_string(); }
+    st.db.upsert_home(&h).map_err(|e| {
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")})))
+    })?;
+    Ok(Json(h))
+}
+
+async fn api_delete_home(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
+    if id == "bulle" {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Impossible de supprimer la maison principale."}))) );
+    }
+    let cur = current_user_email(&headers);
+    let role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if role != "owner" {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner requis pour supprimer une maison."}))));
+    }
+    st.db.delete_home(&id).map_err(|e| {
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")})))
+    })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_home_weather(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<weather::WeatherData>, StatusCode> {
+    let h = st.db.get_home(&id).ok_or(StatusCode::NOT_FOUND)?;
+    weather::fetch_weather(&st.http, &h.city, h.lat, h.lon)
+        .await
+        .map(Json)
+        .ok_or(StatusCode::BAD_GATEWAY)
+}
+
+async fn api_list_home_members(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<homes::HomeMember>>, StatusCode> {
+    let cur = current_user_email(&headers);
+    if st.db.get_member_role(&id, cur.as_deref()).is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(Json(st.db.list_home_members(&id)))
+}
+
+async fn api_add_home_member(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<homes::HomeMemberReq>,
+) -> Result<Json<Vec<homes::HomeMember>>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let my_role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if !homes::can_manage(&my_role) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner ou admin requis."}))));
+    }
+    let email = req.email.trim().to_lowercase();
+    if !email.contains('@') || !email.contains('.') {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Adresse email invalide."}))));
+    }
+    let role = homes::normalize_role(req.role.as_deref());
+    st.db.upsert_home_member(&id, &email, &role).map_err(|e| {
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")})))
+    })?;
+    // Also ensure this email is whitelisted in Cloudflare Access so they can sign in via OTP
+    let sec = st.secrets.read().await.clone();
+    let _ = access::add_email(&st.http, &sec, &email, cur).await;
+
+    Ok(Json(st.db.list_home_members(&id)))
+}
+
+async fn api_remove_home_member(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, email)): Path<(String, String)>,
+) -> Result<Json<Vec<homes::HomeMember>>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let my_role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if !homes::can_manage(&my_role) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner ou admin requis."}))));
+    }
+    if cur.as_deref() == Some(email.trim().to_lowercase().as_str()) {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Impossible de vous retirer vous-même."}))));
+    }
+    let _ = st.db.remove_home_member(&id, &email);
+    Ok(Json(st.db.list_home_members(&id)))
+}
+
+async fn api_get_cre_tariffs(State(st): State<Arc<AppState>>) -> Json<tariffs::CreTariffCatalog> {
+    Json(st.cre_tariffs.read().await.clone())
+}
+
+async fn api_sync_cre_tariffs(State(st): State<Arc<AppState>>) -> Json<tariffs::CreTariffCatalog> {
+    let cat = tariffs::fetch_cre_tariffs(&st.http).await;
+    if cat.live_open_data {
+        if let Ok(raw) = serde_json::to_string(&cat) {
+            let _ = st.db.set_kv("cre_trv_cache", &raw);
+        }
+    }
+    let set = st.settings.read().await.clone();
+    if set.auto_sync_tariff && set.tariff_provider != "custom" {
+        if let Some(tier) = cat.powers.iter().find(|p| p.kva == set.power_kva).or_else(|| cat.powers.first()) {
+            let mut updated = set.clone();
+            if updated.tariff_mode == "base" {
+                updated.price_hp_eur = tier.base_ttc;
+            } else {
+                updated.price_hp_eur = tier.hp_ttc;
+                updated.price_hc_eur = tier.hc_ttc;
+            }
+            let _ = st.db.save_settings(&updated);
+            *st.settings.write().await = updated;
+        }
+    }
+    *st.cre_tariffs.write().await = cat.clone();
+    Json(cat)
 }

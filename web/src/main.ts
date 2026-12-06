@@ -55,8 +55,31 @@ interface HabitStatus {
 interface AnomalyRecord { id: number; ts: number; kind: string; severity: string; title: string; detail: string; value: number | null; baseline: number | null; ack: boolean; }
 interface LanEvent { id: number; ts: number; mac: string; name: string; ip: string; event: string; detail: string; }
 interface NetPoint { ts: number; label: string; down_mbps: number; up_mbps: number; cpu_c: number | null; lan_active: number; }
+interface WeatherData {
+  city: string; lat: number; lon: number;
+  temp_c: number | null; feels_like_c: number | null; humidity_pct: number | null;
+  wind_kmh: number | null; cloud_pct: number | null; solar_wm2: number | null;
+  condition: string; is_day: boolean; min_c: number | null; max_c: number | null;
+  precip_mm: number | null; model: string; updated_at: number;
+}
+interface PowerTariff {
+  kva: number; base_ttc: number; base_sub_year_ttc: number;
+  hp_ttc: number; hc_ttc: number; hphc_sub_year_ttc: number;
+}
+interface CreTariffCatalog {
+  source: string; effective_date: string; synced_at: number;
+  live_open_data: boolean; powers: PowerTariff[];
+}
+interface HomePublic {
+  id: string; name: string; city: string; lat: number; lon: number;
+  tariff_provider: string; power_kva: number; enphase_ip: string; freebox_host: string;
+  created_at: number; my_role: string; members_count: number; is_primary: boolean;
+}
+interface HomeMember {
+  home_id: string; email: string; role: string; added_at: number;
+}
 interface AppSettings {
-  tariff_mode: string; price_hp_eur: number; price_hc_eur: number; hc_start_hour: number; hc_end_hour: number;
+  tariff_mode: string; tariff_provider?: string; power_kva?: number; auto_sync_tariff?: boolean; price_hp_eur: number; price_hc_eur: number; hc_start_hour: number; hc_end_hour: number;
   alert_sensitivity: string; alert_new_mac: boolean; alert_freebox_cpu_c: number; alert_upload_mbps: number;
   alert_voltage_min: number; alert_voltage_max: number; min_baseline_hours: number;
 }
@@ -81,6 +104,8 @@ interface TelemetrySnapshot {
       date_from: string; date_to: string; interval_minutes: number;
     } | null;
   };
+  weather?: WeatherData | null;
+  cre_tariffs?: CreTariffCatalog | null;
   user_email?: string | null;
 }
 interface HistoryPoint { ts: number; label: string; cons_kw: number; cons_max_kw: number; prod_kw: number; net_kw: number; baseline_kw: number | null; baseline_hi_kw: number | null; }
@@ -202,6 +227,11 @@ const S = {
   accessError: null as string | null,
   devSearch: "",
   devOnlyActive: false,
+  homes: [] as HomePublic[],
+  activeHomeId: localStorage.getItem("maison_home_id") || "bulle",
+  homeMembers: [] as HomeMember[],
+  homeWeather: {} as Record<string, WeatherData>,
+  homeMenuOpen: false,
 };
 
 const TF_LBL: Record<string, string> = {
@@ -214,6 +244,93 @@ const TF_LBL: Record<string, string> = {
 
 let chart: echarts.ECharts | null = null;
 let chartDomKey = "";
+
+
+function activeHome(): HomePublic | null {
+  return S.homes.find((h) => h.id === S.activeHomeId) || S.homes[0] || null;
+}
+function activeWeather(): WeatherData | null {
+  const h = activeHome();
+  if (h && S.homeWeather[h.id]) return S.homeWeather[h.id];
+  return S.snap?.weather ?? null;
+}
+async function fetchHomes() {
+  const r = await fetch("/api/homes").then((x) => x.json()).catch(() => null);
+  if (Array.isArray(r) && r.length) {
+    S.homes = r;
+    if (!S.homes.some((h) => h.id === S.activeHomeId)) {
+      S.activeHomeId = S.homes[0].id;
+    }
+    const h = activeHome();
+    if (h) {
+      await fetchHomeMembers(h.id);
+      if (!h.is_primary) fetchHomeWeather(h.id);
+    }
+    renderSidebar();
+    if (S.section === "settings") render(true);
+  }
+}
+async function fetchHomeMembers(homeId: string) {
+  const r = await fetch(`/api/homes/${encodeURIComponent(homeId)}/members`).then((x) => x.json()).catch(() => null);
+  if (Array.isArray(r)) S.homeMembers = r;
+}
+async function fetchHomeWeather(homeId: string) {
+  const r = await fetch(`/api/homes/${encodeURIComponent(homeId)}/weather`).then((x) => x.json()).catch(() => null);
+  if (r && r.city) { S.homeWeather[homeId] = r; renderTopbar(); renderSidebar(); }
+}
+function switchHome(homeId: string) {
+  S.activeHomeId = homeId;
+  S.homeMenuOpen = false;
+  localStorage.setItem("maison_home_id", homeId);
+  const menu = document.getElementById("home-menu");
+  if (menu) menu.hidden = true;
+  document.getElementById("home-switch-btn")?.setAttribute("aria-expanded", "false");
+  fetchHomeMembers(homeId).then(() => { if (S.section === "settings") render(true); });
+  const h = activeHome();
+  if (h && !h.is_primary) fetchHomeWeather(h.id);
+  render(true);
+}
+function renderWeatherPill(): string {
+  const w = activeWeather();
+  if (!w || w.temp_c == null) return "";
+  const sol = w.solar_wm2 != null && w.solar_wm2 > 5 ? ` · ${Math.round(w.solar_wm2)} W/m²` : "";
+  const tip = `${w.city} (${w.model}) · Ressenti ${nf(w.feels_like_c, 1)} °C · Min ${nf(w.min_c, 1)}° / Max ${nf(w.max_c, 1)}° · Humidité ${nf(w.humidity_pct, 0)} % · Vent ${nf(w.wind_kmh, 0)} km/h`;
+  return `<div class="wx-pill" title="${esc(tip)}">${ic("sun", 13)}<strong>${nf(w.temp_c, 1)} °C</strong><span>${esc(w.condition)}${sol}</span></div>`;
+}
+function renderHomeMenu() {
+  const menu = document.getElementById("home-menu");
+  if (!menu) return;
+  const cur = activeHome();
+  const list = S.homes.length ? S.homes : [{ id: "bulle", name: "Bulle", city: "Grenoble", my_role: "owner", members_count: 6, is_primary: true } as HomePublic];
+  menu.innerHTML = `
+    <div class="org-pop-hd">Mes maisons</div>
+    ${list.map((h) => `
+      <button class="org-opt ${cur?.id === h.id ? "on" : ""}" data-pick-home="${esc(h.id)}" type="button">
+        <span class="org-dot ${h.is_primary ? "ok" : ""}"></span>
+        <div class="org-opt-m">
+          <strong>${esc(h.name)}</strong>
+          <span>${esc(h.city)} · ${h.members_count} membre${h.members_count > 1 ? "s" : ""}</span>
+        </div>
+        <span class="org-role">${esc(h.my_role)}</span>
+      </button>`).join("")}
+    <div class="org-pop-sep"></div>
+    <button class="org-opt org-new" id="open-new-home" type="button">
+      <span>+</span>
+      <div class="org-opt-m"><strong>Nouvelle maison</strong><span>Appartement, résidence…</span></div>
+    </button>`;
+  menu.querySelectorAll<HTMLButtonElement>("[data-pick-home]").forEach((b) => {
+    b.addEventListener("click", () => switchHome(b.dataset.pickHome!));
+  });
+  document.getElementById("open-new-home")?.addEventListener("click", () => {
+    S.homeMenuOpen = false;
+    menu.hidden = true;
+    const modal = document.getElementById("home-modal");
+    if (modal) {
+      modal.hidden = false;
+      (document.getElementById("hm-name") as HTMLInputElement | null)?.focus();
+    }
+  });
+}
 
 /* ── Sidebar Bold Colored Tiles ──────────────────────────────────── */
 function renderSidebar() {
@@ -259,6 +376,15 @@ function renderSidebar() {
   `).join("");
 
   document.getElementById("sb-settings")!.setAttribute("aria-pressed", String(S.section === "settings"));
+  const hCur = activeHome();
+  const wCur = activeWeather();
+  const hNameEl = document.getElementById("sb-home-name");
+  const hSubEl = document.getElementById("sb-home-sub");
+  if (hNameEl) hNameEl.textContent = hCur ? hCur.name : "Bulle";
+  if (hSubEl) {
+    const tStr = wCur?.temp_c != null ? ` · ${nf(wCur.temp_c, 1)} °C` : "";
+    hSubEl.textContent = `${hCur ? hCur.city : "Grenoble"}${tStr}`;
+  }
   document.getElementById("sb-meta")!.textContent = S.userEmail || "WireGuard · Enphase + Freebox";
 
   const st = document.getElementById("st-pill")!;
@@ -279,6 +405,7 @@ function renderTopbar() {
     tb.innerHTML = `
       <div class="tb-title">${ic("zap", 15)}<span>Énergie &amp; Habitudes</span><small>Enphase · 9 micro-onduleurs</small></div>
       <div class="tb-r">
+        ${renderWeatherPill()}
         <div class="seg"><button data-emode="simple" aria-pressed="${S.energyMode === "simple"}">Simple</button><button data-emode="cons" aria-pressed="${S.energyMode === "cons"}">Consolidé</button></div>
         <div class="seg">${(["1h", "24h", "7d", "30d", "1y"] as const).map((k) => `<button data-tf="${k}" aria-pressed="${S.tf === k}">${k === "1y" ? "TOUT" : k.toUpperCase().replace("D", "J")}</button>`).join("")}</div>
       </div>`;
@@ -291,6 +418,7 @@ function renderTopbar() {
     tb.innerHTML = `
       <div class="tb-title">${ic("shield", 15)}<span>Réseau &amp; Sécurité</span><small>Freebox Pop · Wi-Fi + Switch</small></div>
       <div class="tb-r">
+        ${renderWeatherPill()}
         <div class="seg sm"><button data-ntf="1h" aria-pressed="${S.netTf === "1h"}">1H</button><button data-ntf="24h" aria-pressed="${S.netTf === "24h"}">24H</button></div>
         <div class="seg sm">
           ${([["active", `Actifs ${active}`], ["all", `Tous ${hosts.length}`], ["wifi", `Wi-Fi ${wifi}`], ["eth", `Eth ${eth}`], ...(susp > 0 ? [["untrusted", `Suspects ${susp}`]] : [])] as [typeof S.lanFilter, string][])
@@ -298,11 +426,11 @@ function renderTopbar() {
         </div>
       </div>`;
   } else if (S.section === "cameras") {
-    tb.innerHTML = `<div class="tb-title">${ic("cam", 15)}<span>Caméras &amp; Sonnette</span><small>Blink &amp; flux privés</small></div>`;
+    tb.innerHTML = `<div class="tb-title">${ic("cam", 15)}<span>Caméras &amp; Sonnette</span><small>go2rtc local · RTSP · Blink</small></div><div class="tb-r">${renderWeatherPill()}</div>`;
   } else if (S.section === "domotique") {
-    tb.innerHTML = `<div class="tb-title">${ic("thermo", 15)}<span>Domotique &amp; Climat</span><small>Nest, Clims, Capteurs &amp; Prises</small></div>`;
+    tb.innerHTML = `<div class="tb-title">${ic("thermo", 15)}<span>Domotique &amp; Climat</span><small>Nest, Clims, Capteurs &amp; Prises</small></div><div class="tb-r">${renderWeatherPill()}</div>`;
   } else {
-    tb.innerHTML = `<div class="tb-title">${ic("sliders", 15)}<span>Paramètres</span><small>Tarifs, alertes lissées, appareils &amp; sources</small></div>`;
+    tb.innerHTML = `<div class="tb-title">${ic("sliders", 15)}<span>Paramètres</span><small>${esc(activeHome()?.name || "Bulle")} · Orgs, Tarifs Open Data &amp; Sources</small></div><div class="tb-r">${renderWeatherPill()}</div>`;
   }
 }
 
@@ -978,62 +1106,75 @@ function renderSettingsPage(snap: TelemetrySnapshot): string {
   let body = "";
 
   if (tab === "access") {
-    const acc = S.accessEmails;
-    const curUser = (acc?.current_user || S.userEmail || "").toLowerCase();
-    const emails = acc?.emails ?? [];
+    const h = activeHome();
+    const hName = h?.name || "Bulle";
+    const hId = h?.id || "bulle";
+    const canManage = !h || h.my_role === "owner" || h.my_role === "admin";
+    const curUser = (S.accessEmails?.current_user || S.userEmail || "").toLowerCase();
+    const members = S.homeMembers;
+    const cfCount = S.accessEmails?.emails.length ?? 0;
+
     body = `
       <div class="lin-hd">
         <div>
-          <h2>Accès &amp; Famille</h2>
-          <p>Gérez qui peut ouvrir <code>home.example.com</code> via code OTP Cloudflare Zero Trust (session 30 jours).</p>
+          <h2>Accès &amp; Membres — ${esc(hName)}</h2>
+          <p>Gérez qui peut accéder à <strong>${esc(hName)}</strong> et son rôle. Chaque email ajouté est automatiquement autorisé dans Cloudflare Access OTP.</p>
         </div>
-        <span class="pill ok">Cloudflare Access</span>
+        <span class="pill ok">${esc(h?.my_role || "owner")} · OTP 30 j</span>
       </div>
 
+      ${canManage ? `
       <div class="lin-group">
         <div class="lin-row">
           <div class="lin-k">
-            <strong>Autoriser un nouvel email</strong>
-            <span>La personne recevra un code à 6 chiffres lors de sa première connexion.</span>
+            <strong>Inviter un membre dans ${esc(hName)}</strong>
+            <span>Synchronisé automatiquement avec Cloudflare Zero Trust.</span>
           </div>
           <div class="lin-v lin-add">
-            <input id="cf-add-email" type="email" placeholder="prenom@domaine.fr" autocomplete="off" />
-            <button class="btn pri" id="cf-add-btn">Ajouter</button>
+            <input id="hm-add-email" type="email" placeholder="prenom@domaine.fr" autocomplete="off" />
+            <select id="hm-add-role" style="min-width:110px">
+              <option value="member">Membre</option>
+              <option value="admin">Admin</option>
+              <option value="owner">Owner</option>
+            </select>
+            <button class="btn pri" id="hm-add-btn">Ajouter</button>
           </div>
         </div>
-      </div>
+      </div>` : `<div class="scan-note">Vous avez le rôle <strong>Membre</strong> sur ${esc(hName)} (lecture seule des réglages d'accès).</div>`}
 
       <div class="lin-msg-line" id="cf-msg">${S.accessError ? `<span style="color:var(--al)">${esc(S.accessError)}</span>` : ""}</div>
 
       <div class="lin-subcap">
-        <span>Emails autorisés (${emails.length})</span>
-        <button class="btn sm" id="cf-refresh-btn">${S.accessLoading ? "Synchronisation…" : "Actualiser"}</button>
+        <span>Membres de ${esc(hName)} (${members.length})</span>
+        <span style="font-weight:400;text-transform:none">Cloudflare Access : ${cfCount} email(s) actifs</span>
       </div>
 
       <div class="lin-group">
-        ${S.accessLoading && !acc
-          ? `<div class="lin-empty">Chargement de la politique Cloudflare Access…</div>`
-          : emails.length
-          ? emails.map((em) => {
-              const isMe = curUser && em.toLowerCase() === curUser;
-              const init = em.slice(0, 1).toUpperCase();
+        ${members.length
+          ? members.map((m) => {
+              const isMe = curUser && m.email.toLowerCase() === curUser;
+              const init = m.email.slice(0, 1).toUpperCase();
               return `<div class="lin-row lin-member">
                 <div class="lin-user">
                   <span class="lin-av">${esc(init)}</span>
                   <div>
-                    <strong class="mono">${esc(em)}</strong>
-                    <span>${isMe ? "Session active · protégé contre la suppression" : "Accès autorisé · OTP email"}</span>
+                    <strong class="mono">${esc(m.email)}</strong>
+                    <span>${isMe ? "Session active · protégé" : `Accès à ${esc(hName)} uniquement`}</span>
                   </div>
                 </div>
                 <div class="lin-v">
-                  ${isMe
-                    ? `<span class="pill ok">Vous</span>`
-                    : `<button class="btn sm ghost-del" data-cf-del="${esc(em)}">Retirer</button>`}
+                  <span class="pill ${m.role === "owner" ? "ok" : ""}">${esc(m.role)}</span>
+                  ${!isMe && canManage ? `<button class="btn sm ghost-del" data-hm-del="${esc(hId)}|${esc(m.email)}">Retirer</button>` : ""}
                 </div>
               </div>`;
             }).join("")
-          : `<div class="lin-empty">Aucun email récupéré. Cliquez sur Actualiser.</div>`}
+          : `<div class="lin-empty">Chargement des membres…</div>`}
       </div>
+
+      ${h && !h.is_primary && h.my_role === "owner" ? `
+      <div class="lin-foot" style="margin-top:22px;padding-top:14px;border-top:1px solid var(--ln)">
+        <button class="btn ghost-del" id="del-home-btn" data-del-home="${esc(h.id)}">Supprimer la maison "${esc(h.name)}"</button>
+      </div>` : ""}
     `;
   } else if (tab === "energy") {
     body = `
@@ -1045,8 +1186,31 @@ function renderSettingsPage(snap: TelemetrySnapshot): string {
         <span class="pill">${snap.habit.hours_collected} h / ${st.min_baseline_hours} h</span>
       </div>
 
-      <div class="lin-subcap"><span>Tarification électricité</span></div>
+      <div class="lin-subcap">
+        <span>Tarification électricité (Open Data CRE · GreenAlp / GEG / EDF)</span>
+        <button class="btn sm" id="sync-cre-btn">Synchroniser CRE</button>
+      </div>
+      ${snap.cre_tariffs ? `<div class="scan-note" style="margin-bottom:10px;border-color:rgba(125,211,160,0.28);background:rgba(125,211,160,0.06)"><strong>${esc(snap.cre_tariffs.source)}</strong> · en vigueur depuis le <strong>${esc(snap.cre_tariffs.effective_date)}</strong> (${snap.cre_tariffs.live_open_data ? "synchronisé en direct depuis data.gouv.fr / CRE" : "barème officiel intégré"}).</div>` : ""}
       <div class="lin-group">
+        <div class="lin-row">
+          <div class="lin-k"><strong>Grille tarifaire</strong><span>GEG / GreenAlp (Grenoble) et EDF appliquent le TRV officiel CRE.</span></div>
+          <div class="lin-v">
+            <select id="set-tprov">
+              <option value="trv_greenalp" ${(st.tariff_provider || "trv_greenalp") === "trv_greenalp" ? "selected" : ""}>TRV · GEG / GreenAlp (Grenoble)</option>
+              <option value="trv_edf" ${st.tariff_provider === "trv_edf" ? "selected" : ""}>TRV · EDF Bleu (Enedis)</option>
+              <option value="custom" ${st.tariff_provider === "custom" ? "selected" : ""}>Tarif personnalisé (Manuel)</option>
+            </select>
+          </div>
+        </div>
+        <div class="lin-row">
+          <div class="lin-k"><strong>Puissance compteur &amp; synchro auto</strong><span>Met à jour HP/HC/Base automatiquement à chaque évolution CRE.</span></div>
+          <div class="lin-v" style="gap:10px">
+            <select id="set-kva" style="min-width:96px">
+              ${[3, 6, 9, 12, 15].map((k) => `<option value="${k}" ${(st.power_kva || 6) === k ? "selected" : ""}>${k} kVA</option>`).join("")}
+            </select>
+            <label class="lin-sw" title="Synchro auto Open Data CRE"><input id="set-autosync" type="checkbox" ${st.auto_sync_tariff !== false ? "checked" : ""} /><i></i></label>
+          </div>
+        </div>
         <div class="lin-row">
           <div class="lin-k"><strong>Option tarifaire</strong><span>Utilisée pour le coût horaire, journalier et l'économie solaire.</span></div>
           <div class="lin-v">
@@ -1291,6 +1455,75 @@ function bindSettingsEvents() {
     });
   });
 
+  // Home Members + RBAC + auto Cloudflare Access sync
+  const doAddMember = async () => {
+    const h = activeHome();
+    const homeId = h?.id || "bulle";
+    const inp = document.getElementById("hm-add-email") as HTMLInputElement | null;
+    const roleSel = document.getElementById("hm-add-role") as HTMLSelectElement | null;
+    const msg = document.getElementById("cf-msg");
+    const email = inp?.value.trim() || "";
+    const role = roleSel?.value || "member";
+    if (!email) { if (msg) msg.textContent = "Saisissez une adresse email."; return; }
+    if (msg) msg.textContent = "Ajout + synchro Cloudflare Access…";
+    const r = await fetch(`/api/homes/${encodeURIComponent(homeId)}/members`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email, role }),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (r.ok && Array.isArray(data)) {
+      S.homeMembers = data;
+      await fetchAccessEmails();
+      await fetchHomes();
+      render(true);
+      const m2 = document.getElementById("cf-msg");
+      if (m2) m2.innerHTML = `<span style="color:var(--ok)">${esc(email)} (${esc(role)}) ajouté et autorisé dans Cloudflare Access.</span>`;
+    } else if (msg) {
+      msg.innerHTML = `<span style="color:var(--al)">${esc(data.error || "Erreur")}</span>`;
+    }
+  };
+  document.getElementById("hm-add-btn")?.addEventListener("click", doAddMember);
+  document.getElementById("hm-add-email")?.addEventListener("keydown", (e) => {
+    if ((e as KeyboardEvent).key === "Enter") doAddMember();
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-hm-del]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const [hid, email] = btn.dataset.hmDel!.split("|");
+      btn.disabled = true;
+      const r = await fetch(`/api/homes/${encodeURIComponent(hid)}/members/${encodeURIComponent(email)}`, { method: "DELETE" });
+      const data = await r.json().catch(() => ({}));
+      if (r.ok && Array.isArray(data)) {
+        S.homeMembers = data;
+        await fetchHomes();
+        render(true);
+      } else {
+        S.accessError = data.error || "Erreur";
+        render(true);
+      }
+    });
+  });
+  document.getElementById("del-home-btn")?.addEventListener("click", async (e) => {
+    const hid = (e.currentTarget as HTMLButtonElement).dataset.delHome!;
+    const r = await fetch(`/api/homes/${encodeURIComponent(hid)}`, { method: "DELETE" });
+    if (r.ok) {
+      await fetchHomes();
+      switchHome("bulle");
+    }
+  });
+  document.getElementById("sync-cre-btn")?.addEventListener("click", async () => {
+    const msg = document.getElementById("save-msg");
+    if (msg) msg.textContent = "Synchronisation CRE Open Data…";
+    const r = await fetch("/api/tariffs/sync", { method: "POST" });
+    if (r.ok) {
+      const ov = await fetch("/api/overview").then((x) => x.json()).catch(() => null);
+      if (ov) S.snap = ov;
+      render(true);
+      const m2 = document.getElementById("save-msg");
+      if (m2) m2.textContent = "Tarifs CRE synchronisés !";
+    }
+  });
+
   // Cloudflare Access email actions
   const doAddEmail = async () => {
     const inp = document.getElementById("cf-add-email") as HTMLInputElement | null;
@@ -1347,6 +1580,9 @@ function bindSettingsEvents() {
     const payload: AppSettings = {
       ...S.snap!.settings,
       tariff_mode: (document.getElementById("set-tmode") as HTMLSelectElement).value,
+      tariff_provider: (document.getElementById("set-tprov") as HTMLSelectElement)?.value || "trv_greenalp",
+      power_kva: parseInt((document.getElementById("set-kva") as HTMLSelectElement)?.value || "6", 10) || 6,
+      auto_sync_tariff: (document.getElementById("set-autosync") as HTMLInputElement)?.checked ?? true,
       price_hp_eur: parseFloat((document.getElementById("set-php") as HTMLInputElement).value) || 0.2146,
       price_hc_eur: parseFloat((document.getElementById("set-phc") as HTMLInputElement).value) || 0.1696,
       hc_start_hour: parseInt((document.getElementById("set-hcs") as HTMLInputElement).value, 10) || 22,
@@ -1576,6 +1812,49 @@ function mountFlows() {
   });
 }
 
+
+function renderSecondaryHomeSetup(h: HomePublic): string {
+  const w = activeWeather();
+  const cat = S.snap?.cre_tariffs;
+  const tier = cat?.powers.find((p) => p.kva === h.power_kva) || cat?.powers[0];
+  const provLbl = h.tariff_provider === "trv_greenalp" ? "TRV · GEG / GreenAlp (Grenoble)" : h.tariff_provider === "trv_edf" ? "TRV · EDF Bleu" : "Personnalisé";
+  return `<div class="sv">
+    <div class="tile" style="--c:var(--ok);--t:10%">
+      <div class="cap2">${ic("home", 14)}<span>Maison active</span><span class="state"><i></i>${esc(h.my_role)}</span></div>
+      <div class="big">${esc(h.name)}</div>
+      <div class="tline">${esc(h.city)} · ${h.members_count} membre${h.members_count > 1 ? "s" : ""}</div>
+      <div class="tfoot"><div class="mlbl"><span>Organisation isolée</span><span>RBAC actif</span></div></div>
+    </div>
+    <div class="tile" style="--c:var(--sol);--t:10%">
+      <div class="cap2">${ic("sun", 14)}<span>Météo locale</span><span class="state"><i></i>AROME</span></div>
+      <div class="big">${w?.temp_c != null ? nf(w.temp_c, 1) : "—"}<u>°C</u></div>
+      <div class="tline">${esc(w?.condition || "Chargement Météo-France…")}</div>
+      <div class="tfoot"><div class="mlbl"><span>Ensoleillement</span><span>${w?.solar_wm2 != null ? `${Math.round(w.solar_wm2)} W/m²` : "—"}</span></div></div>
+    </div>
+    <div class="tile" style="--c:var(--grd);--t:10%">
+      <div class="cap2">${ic("zap", 14)}<span>Tarif Open Data</span><span class="state"><i></i>CRE</span></div>
+      <div class="big">${tier ? nf(tier.hp_ttc, 4) : "0,2142"}<u>€/kWh</u></div>
+      <div class="tline">${esc(provLbl)} · ${h.power_kva} kVA</div>
+      <div class="tfoot"><div class="mlbl"><span>Heures Creuses</span><span>${tier ? `${nf(tier.hc_ttc, 4)} €` : "0,1589 €"}</span></div></div>
+    </div>
+    <div class="tile" style="--c:var(--sand);--t:8%">
+      <div class="cap2">${ic("server", 14)}<span>Sources connectées</span><span class="state warn"><i></i>À lier</span></div>
+      <div class="big">0<u>sonde</u></div>
+      <div class="tline">Linky · Bbox · Enphase · Home Assistant</div>
+      <div class="tfoot"><div class="mlbl"><span>Prêt à connecter</span><span>Paramètres</span></div></div>
+    </div>
+
+    <div class="sp s-12">
+      <div class="cap2">${ic("sliders", 14)}<span>Connecter les équipements de ${esc(h.name)}</span><span class="r"><button class="btn sm pri" onclick="document.getElementById('sb-settings').click()">Ouvrir Paramètres</button></span></div>
+      <div class="lin-steps" style="margin-top:10px;margin-bottom:0">
+        <div class="lin-step"><span>1</span><div><strong>Énergie (Linky / Enphase)</strong> — Dans <em>Paramètres → Historique Énergie</em>, importez la courbe Linky (MyElectricalData) ou un CSV Enphase de ce logement.</div></div>
+        <div class="lin-step"><span>2</span><div><strong>Membres &amp; Rôles</strong> — Dans <em>Paramètres → Accès &amp; Famille</em>, invitez qui vous voulez avec le rôle <code>admin</code> ou <code>member</code> (isolé de Bulle).</div></div>
+        <div class="lin-step"><span>3</span><div><strong>Box internet / Caméras / Domotique</strong> — Ajoutez un tunnel WireGuard ou le pont Home Assistant Core (Lot 2) pour suivre votre box, clims, prises et caméras locales.</div></div>
+      </div>
+    </div>
+  </div>`;
+}
+
 /* ── Main Render ─────────────────────────────────────────────────── */
 function render(forcePage = true) {
   renderSidebar();
@@ -1587,7 +1866,11 @@ function render(forcePage = true) {
   if (!forcePage && (S.section === "settings" || S.section === "cameras" || activeTag === "INPUT" || activeTag === "SELECT")) return;
 
   const page = document.getElementById("page")!;
-  if (S.section === "energy") {
+  const curHome = activeHome();
+  if (curHome && !curHome.is_primary && (S.section === "energy" || S.section === "network")) {
+    if (chart) { chart.dispose(); chart = null; chartDomKey = ""; }
+    page.innerHTML = renderSecondaryHomeSetup(curHome);
+  } else if (S.section === "energy") {
     page.innerHTML = S.energyMode === "simple" ? renderEnergySimple(S.snap, S.hist, S.heat) : renderEnergyCons(S.snap, S.hist, S.heat);
     mountFlows();
     mountEnergyChart();
@@ -1755,3 +2038,53 @@ fetch("/api/overview").then((r) => r.json()).then((d) => {
 }).catch(() => {});
 connectSSE();
 setInterval(refreshAllHistory, 60_000);
+fetchHomes();
+fetchCameras();
+fetchAccessEmails();
+
+// Linear Home/Org Switcher & Create Modal
+document.getElementById("home-switch-btn")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const menu = document.getElementById("home-menu");
+  if (!menu) return;
+  S.homeMenuOpen = !S.homeMenuOpen;
+  if (S.homeMenuOpen) renderHomeMenu();
+  menu.hidden = !S.homeMenuOpen;
+  (e.currentTarget as HTMLElement).setAttribute("aria-expanded", String(S.homeMenuOpen));
+});
+document.addEventListener("click", (e) => {
+  const menu = document.getElementById("home-menu");
+  const btn = document.getElementById("home-switch-btn");
+  if (S.homeMenuOpen && menu && !menu.contains(e.target as Node) && !btn?.contains(e.target as Node)) {
+    S.homeMenuOpen = false;
+    menu.hidden = true;
+    btn?.setAttribute("aria-expanded", "false");
+  }
+});
+const closeHmModal = () => { const m = document.getElementById("home-modal"); if (m) m.hidden = true; };
+document.getElementById("hm-close")?.addEventListener("click", closeHmModal);
+document.getElementById("hm-cancel")?.addEventListener("click", closeHmModal);
+document.getElementById("hm-create")?.addEventListener("click", async () => {
+  const name = (document.getElementById("hm-name") as HTMLInputElement).value.trim();
+  const city = (document.getElementById("hm-city") as HTMLInputElement).value.trim() || "Grenoble";
+  const tariff_provider = (document.getElementById("hm-prov") as HTMLSelectElement).value;
+  const power_kva = parseInt((document.getElementById("hm-kva") as HTMLSelectElement).value, 10) || 6;
+  const msg = document.getElementById("hm-msg")!;
+  if (!name) { msg.textContent = "Nom requis"; return; }
+  msg.textContent = "Création + géocodage météo…";
+  const r = await fetch("/api/homes", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, city, tariff_provider, power_kva }),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (r.ok && data.id) {
+    (document.getElementById("hm-name") as HTMLInputElement).value = "";
+    msg.textContent = "";
+    closeHmModal();
+    await fetchHomes();
+    switchHome(data.id);
+  } else {
+    msg.textContent = data.error || "Erreur";
+  }
+});

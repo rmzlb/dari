@@ -1,0 +1,86 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HomeRecord {
+    pub id: String,
+    pub name: String,
+    pub city: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub tariff_provider: String, // "trv_greenalp" | "trv_edf" | "custom"
+    pub power_kva: u32,
+    pub enphase_ip: String,
+    pub freebox_host: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HomeMember {
+    pub home_id: String,
+    pub email: String,
+    pub role: String, // "owner" | "admin" | "member"
+    pub added_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HomePublic {
+    #[serde(flatten)]
+    pub home: HomeRecord,
+    pub my_role: String,
+    pub members_count: usize,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HomeCreateReq {
+    pub name: String,
+    pub city: Option<String>,
+    pub tariff_provider: Option<String>,
+    pub power_kva: Option<u32>,
+    pub enphase_ip: Option<String>,
+    pub freebox_host: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HomeUpdateReq {
+    pub name: Option<String>,
+    pub city: Option<String>,
+    pub tariff_provider: Option<String>,
+    pub power_kva: Option<u32>,
+    pub enphase_ip: Option<String>,
+    pub freebox_host: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HomeMemberReq {
+    pub email: String,
+    pub role: Option<String>,
+}
+
+pub fn make_home_slug(name: &str) -> String {
+    let mut slug: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    while slug.contains("--") {
+        slug = slug.replace("--", "-");
+    }
+    slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        slug = "maison".into();
+    }
+    slug
+}
+
+pub fn normalize_role(role: Option<&str>) -> String {
+    match role.unwrap_or("member").trim().to_lowercase().as_str() {
+        "owner" => "owner".into(),
+        "admin" => "admin".into(),
+        _ => "member".into(),
+    }
+}
+
+pub fn can_manage(role: &str) -> bool {
+    matches!(role, "owner" | "admin")
+}
