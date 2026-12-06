@@ -238,6 +238,9 @@ async fn main() {
         .route("/api/homes/{id}/ha/test", post(api_home_ha_test))
         .route("/api/homes/{id}/ha/service", post(api_home_ha_service))
         .route("/api/homes/{id}/ha/camera/{entity_id}", get(api_home_ha_camera))
+        .route("/api/homes/{id}/ha/flow/start", post(api_home_ha_flow_start))
+        .route("/api/homes/{id}/ha/flow/{flow_id}", post(api_home_ha_flow_submit).delete(api_home_ha_flow_abort))
+        .route("/api/homes/{id}/ha/integrations/{entry_id}", delete(api_home_ha_delete_integration))
         .route("/api/homes/{id}/members", get(api_list_home_members).post(api_add_home_member))
         .route("/api/homes/{id}/members/{email}", delete(api_remove_home_member))
         .route("/api/tariffs/cre", get(api_get_cre_tariffs))
@@ -761,12 +764,13 @@ async fn api_list_homes(
     headers: HeaderMap,
 ) -> Json<Vec<homes::HomePublic>> {
     let cur = current_user_email(&headers);
+    let has_builtin = st.secrets.read().await.ha_internal_token.clone();
     let rows = st.db.list_homes_for_user(cur.as_deref());
     let out = rows
         .into_iter()
         .map(|(home, my_role, members_count)| {
             let is_primary = home.id == "bulle";
-            let ha_configured = !home.ha_url.trim().is_empty() && !home.ha_token.trim().is_empty();
+            let ha_configured = (!home.ha_url.trim().is_empty() && !home.ha_token.trim().is_empty()) || !has_builtin.is_empty();
             homes::HomePublic {
                 home,
                 my_role,
@@ -983,6 +987,17 @@ async fn api_sync_cre_tariffs(State(st): State<Arc<AppState>>) -> Json<tariffs::
 }
 
 
+async fn resolve_home_ha(st: &AppState, h: &homes::HomeRecord) -> (String, String, bool) {
+    if !h.ha_url.trim().is_empty() && !h.ha_token.trim().is_empty() {
+        return (h.ha_url.clone(), h.ha_token.clone(), false);
+    }
+    let sec = st.secrets.read().await;
+    if !sec.ha_internal_url.trim().is_empty() && !sec.ha_internal_token.trim().is_empty() {
+        return (sec.ha_internal_url.clone(), sec.ha_internal_token.clone(), true);
+    }
+    (String::new(), String::new(), false)
+}
+
 async fn api_home_ha_overview(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -993,7 +1008,9 @@ async fn api_home_ha_overview(
         return Err(StatusCode::FORBIDDEN);
     }
     let h = st.db.get_home(&id).ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(ha::fetch_overview(&st.http, &h.ha_url, &h.ha_token).await))
+    let (url, tok, is_builtin) = resolve_home_ha(&st, &h).await;
+    let integrations = st.db.list_home_integrations(&id);
+    Ok(Json(ha::fetch_overview(&st.http, &url, &tok, is_builtin, integrations).await))
 }
 
 async fn api_home_ha_config(
@@ -1011,7 +1028,10 @@ async fn api_home_ha_config(
         (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Maison introuvable."})))
     })?;
     h.ha_url = req.ha_url.trim().to_string();
-    if let Some(tok) = req.ha_token {
+    if h.ha_url.is_empty() {
+        // Empty URL = revert to zero-touch built-in haros HA hub!
+        h.ha_token = String::new();
+    } else if let Some(tok) = req.ha_token {
         if !tok.trim().is_empty() {
             h.ha_token = tok.trim().to_string();
         }
@@ -1019,7 +1039,8 @@ async fn api_home_ha_config(
     st.db.upsert_home(&h).map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")})))
     })?;
-    Ok(Json(ha::test_connection(&st.http, &h.ha_url, &h.ha_token).await))
+    let (url, tok, _) = resolve_home_ha(&st, &h).await;
+    Ok(Json(ha::test_connection(&st.http, &url, &tok).await))
 }
 
 async fn api_home_ha_test(
@@ -1051,7 +1072,8 @@ async fn api_home_ha_service(
     let h = st.db.get_home(&id).ok_or_else(|| {
         (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Maison introuvable."})))
     })?;
-    match ha::call_service(&st.http, &h.ha_url, &h.ha_token, &req).await {
+    let (url, tok, _) = resolve_home_ha(&st, &h).await;
+    match ha::call_service(&st.http, &url, &tok, &req).await {
         Ok(_) => Ok(StatusCode::NO_CONTENT),
         Err(msg) => Err((StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": msg})))),
     }
@@ -1067,5 +1089,108 @@ async fn api_home_ha_camera(
         return Err(StatusCode::FORBIDDEN);
     }
     let h = st.db.get_home(&id).ok_or(StatusCode::NOT_FOUND)?;
-    ha::proxy_camera_snapshot(&st.http, &h.ha_url, &h.ha_token, &entity_id).await
+    let (url, tok, _) = resolve_home_ha(&st, &h).await;
+    ha::proxy_camera_snapshot(&st.http, &url, &tok, &entity_id).await
+}
+
+async fn api_home_ha_flow_start(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ha::HaFlowStartReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if !homes::can_manage(&role) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner ou admin requis."}))));
+    }
+    let h = st.db.get_home(&id).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Maison introuvable."})))
+    })?;
+    let (url, tok, _) = resolve_home_ha(&st, &h).await;
+    match ha::start_flow(&st.http, &url, &tok, &req.handler).await {
+        Ok(v) => Ok(Json(v)),
+        Err(msg) => Err((StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": msg})))),
+    }
+}
+
+async fn api_home_ha_flow_submit(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, flow_id)): Path<(String, String)>,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if !homes::can_manage(&role) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner ou admin requis."}))));
+    }
+    let h = st.db.get_home(&id).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Maison introuvable."})))
+    })?;
+    let (url, tok, _) = resolve_home_ha(&st, &h).await;
+    match ha::submit_flow(&st.http, &url, &tok, &flow_id, payload).await {
+        Ok(v) => {
+            if v.get("type").and_then(|s| s.as_str()) == Some("create_entry") {
+                if let Some(entry_id) = v.pointer("/result/entry_id").and_then(|s| s.as_str()) {
+                    let domain = v
+                        .pointer("/result/domain")
+                        .or_else(|| v.get("handler"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("integration")
+                        .to_string();
+                    let title = v
+                        .pointer("/result/title")
+                        .or_else(|| v.get("title"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or(&domain)
+                        .to_string();
+                    let _ = st.db.upsert_home_integration(&ha::HomeIntegration {
+                        entry_id: entry_id.to_string(),
+                        home_id: id,
+                        domain,
+                        title,
+                        created_at: Utc::now().timestamp(),
+                    });
+                }
+            }
+            Ok(Json(v))
+        }
+        Err(msg) => Err((StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": msg})))),
+    }
+}
+
+async fn api_home_ha_flow_abort(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, flow_id)): Path<(String, String)>,
+) -> StatusCode {
+    let cur = current_user_email(&headers);
+    if st.db.get_member_role(&id, cur.as_deref()).is_none() {
+        return StatusCode::FORBIDDEN;
+    }
+    if let Some(h) = st.db.get_home(&id) {
+        let (url, tok, _) = resolve_home_ha(&st, &h).await;
+        ha::abort_flow(&st.http, &url, &tok, &flow_id).await;
+    }
+    StatusCode::NO_CONTENT
+}
+
+async fn api_home_ha_delete_integration(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, entry_id)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if !homes::can_manage(&role) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner ou admin requis."}))));
+    }
+    let h = st.db.get_home(&id).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Maison introuvable."})))
+    })?;
+    let (url, tok, _) = resolve_home_ha(&st, &h).await;
+    let _ = ha::delete_entry(&st.http, &url, &tok, &entry_id).await;
+    let _ = st.db.delete_home_integration(&id, &entry_id);
+    Ok(StatusCode::NO_CONTENT)
 }

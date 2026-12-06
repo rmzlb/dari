@@ -76,8 +76,11 @@ interface HaEntity {
   current_temp: number | null; target_temp: number | null;
   hvac_modes: string[]; brightness_pct: number | null; last_changed: string;
 }
+interface HomeIntegration {
+  entry_id: string; home_id: string; domain: string; title: string; created_at: number;
+}
 interface HaOverview {
-  configured: boolean; reachable: boolean; ha_url: string; version: string | null;
+  configured: boolean; reachable: boolean; is_builtin_hub?: boolean; integrations?: HomeIntegration[]; ha_url: string; version: string | null;
   total_entities: number; power_w: number | null;
   climates: HaEntity[]; switches_lights: HaEntity[]; locks: HaEntity[];
   sensors: HaEntity[]; cameras: HaEntity[]; trackers: HaEntity[];
@@ -247,6 +250,7 @@ const S = {
   homeMenuOpen: false,
   haByHome: {} as Record<string, HaOverview>,
   wzStep: 1,
+  activeFlow: null as { homeId: string; flowId: string; handler: string; label: string; step: any } | null,
 };
 
 const TF_LBL: Record<string, string> = {
@@ -376,8 +380,9 @@ function renderSidebar() {
   let eColor = "var(--sol)", eVal = "À connecter", eSub = "Linky · HA";
   let nColor = "var(--ok)", nVal = "À lier", nSub = "Box · HA";
   let cVal = "0 flux", cSub = "prêt";
-  let dVal = ha?.reachable ? `${ha.total_entities} ent.` : (ha?.configured ? "Hors ligne" : "HA prêt");
-  let dSub = ha?.reachable ? `HA ${ha.version || ""}` : (hCur?.ha_configured ? "vérifier" : "à lier");
+  const intCnt = ha?.integrations?.length ?? 0;
+  let dVal = ha?.reachable ? (ha.total_entities > 0 ? `${ha.total_entities} ent.` : `${intCnt} source`) : "HA prêt";
+  let dSub = ha?.reachable ? (ha.is_builtin_hub ? "hub haros" : `HA ${ha.version || ""}`) : "démarrage";
 
   if (isPrim) {
     const cons = snap?.enphase.consumption_w;
@@ -873,7 +878,21 @@ function renderCameras(snap: TelemetrySnapshot): string {
   const scan = S.camScan;
   const directCount = cams.filter((c) => c.local_direct).length;
 
-  const camGridHtml = cams.length
+  const haCams = activeHa()?.cameras ?? [];
+  const hIdNow = activeHome()?.id || "bulle";
+  const haCamCards = haCams.map((hc) => `<div class="cam-card">
+    <div class="cam-head">
+      <div><strong>${esc(hc.name)}</strong><span class="cam-loc">Home Assistant · ${esc(hc.state)}</span></div>
+      <span class="pill ok">Hub haros</span>
+    </div>
+    <div class="cam-stage"><img class="cam-video" src="/api/homes/${encodeURIComponent(hIdNow)}/ha/camera/${encodeURIComponent(hc.entity_id)}?t=${Date.now()}" alt="${esc(hc.name)}" /></div>
+    <div class="cam-foot">
+      <span class="mono cam-src">${esc(hc.entity_id)}</span>
+      <div class="cam-acts"><button class="btn sm" onclick="this.closest('.cam-card').querySelector('img').src='/api/homes/${encodeURIComponent(hIdNow)}/ha/camera/${encodeURIComponent(hc.entity_id)}?t='+Date.now()">Actualiser</button></div>
+    </div>
+  </div>`).join("");
+
+  const camGridHtml = (cams.length || haCams.length)
     ? `<div class="cam-grid">${cams.map((c) => {
         const mode = S.camMode[c.id] || "mp4";
         const ts = Date.now();
@@ -901,7 +920,7 @@ function renderCameras(snap: TelemetrySnapshot): string {
             </div>
           </div>
         </div>`;
-      }).join("")}</div>`
+      }).join("")}${haCamCards}</div>`
     : `<div class="slot-grid" style="margin-top:8px">
         <div class="slot-card" style="--c:var(--ok)">
           <h3>${ic("cam", 15)}<span>Flux direct 100 % local (zéro cloud)</span></h3>
@@ -911,7 +930,7 @@ function renderCameras(snap: TelemetrySnapshot): string {
         <div class="slot-card" style="--c:var(--grd)">
           <h3>${ic("bell", 15)}<span>Blink &amp; Google Nest (API cloud requise)</span></h3>
           <p>Blink (batterie) et Nest ne publient <strong>pas de flux RTSP local</strong>. Ils passent par leur API officielle/communautaire (<code>blinkpy</code> 2FA / Google SDM 5 $).</p>
-          <div class="slot-foot"><span>Snapshots &amp; alertes</span><span class="pill warn">Cloud requis</span></div>
+          <div class="slot-foot"><span>Snapshots &amp; alertes</span><button class="btn sm pri" data-start-flow="blink|Amazon Blink (Caméras & Sonnette)">Connecter Blink</button></div>
         </div>
       </div>`;
 
@@ -1017,6 +1036,7 @@ async function fetchCameras() {
 }
 
 function bindCamerasEvents() {
+  bindFlowTriggers();
   document.getElementById("scan-lan-btn")?.addEventListener("click", async () => {
     S.camScanning = true;
     render(true);
@@ -1078,7 +1098,22 @@ function bindCamerasEvents() {
   });
 }
 
-/* ── PAGE 4 · DOMOTIQUE & CLIMAT (Home Assistant Bridge · 4 / 8+4) ── */
+/* ── PAGE 4 · DOMOTIQUE & CLIMAT (Zero-Touch HA Hub + Catalog) ──── */
+const HA_CATALOG: { handler: string; name: string; sub: string; cat: string }[] = [
+  { handler: "blink", name: "Amazon Blink", sub: "Caméras & sonnette (2FA)", cat: "Caméras" },
+  { handler: "melcloud", name: "Mitsubishi MELCloud", sub: "Clims & PAC Wi-Fi", cat: "Climat" },
+  { handler: "overkiz", name: "Atlantic / Somfy / Cozytouch", sub: "Clims, radiateurs, volets", cat: "Climat" },
+  { handler: "tuya", name: "Tuya / SmartLife", sub: "Clims, prises & capteurs", cat: "Climat" },
+  { handler: "daikin", name: "Daikin", sub: "Clims Wi-Fi locales", cat: "Climat" },
+  { handler: "tplink", name: "TP-Link Tapo / Kasa", sub: "Caméras & prises conso", cat: "Prises" },
+  { handler: "hue", name: "Philips Hue", sub: "Éclairage & pont local", cat: "Éclairage" },
+  { handler: "nuki", name: "Nuki Smart Lock", sub: "Serrure connectée", cat: "Sécurité" },
+  { handler: "shelly", name: "Shelly", sub: "Prises & compteurs", cat: "Énergie" },
+  { handler: "reolink", name: "Reolink", sub: "Caméras & sonnettes IP", cat: "Caméras" },
+  { handler: "netatmo", name: "Netatmo", sub: "Thermostat & météo", cat: "Climat" },
+  { handler: "tado", name: "Tado°", sub: "Thermostats intelligents", cat: "Climat" },
+];
+
 function renderDomotique(): string {
   const h = activeHome();
   const hName = h?.name || "Bulle";
@@ -1088,13 +1123,44 @@ function renderDomotique(): string {
   const swl = ha?.switches_lights ?? [];
   const locks = ha?.locks ?? [];
   const sensors = ha?.sensors ?? [];
+  const integs = ha?.integrations ?? [];
   const onCount = swl.filter((x) => x.state === "on").length;
   const lockedCount = locks.filter((x) => x.state === "locked").length;
   const firstClim = climbs[0];
+  const hasDevices = climbs.length + swl.length + locks.length + sensors.length > 0;
 
-  const haBody = ha?.reachable
+  const catalogHtml = `
+    <div class="sp s-12">
+      <div class="cap2">
+        ${ic("plug", 14)}<span>Ajouter un équipement dans ${esc(hName)} (2 500+ drivers Home Assistant intégrés — zéro compte HA requis)</span>
+        <span class="r" style="display:flex;gap:6px;align-items:center">
+          <input id="custom-ha-domain" class="cat-inp" type="text" placeholder="Autre driver (ex: sensibo, sonos, ring…)" />
+          <button class="btn sm pri" id="custom-ha-go" ${!canCtrl ? "disabled" : ""}>Connecter</button>
+        </span>
+      </div>
+      <div class="cat-grid">
+        ${HA_CATALOG.map((it) => `
+          <button class="cat-card" type="button" data-start-flow="${esc(it.handler)}|${esc(it.name)}" ${!canCtrl ? "disabled" : ""}>
+            <div class="cat-top"><strong>${esc(it.name)}</strong><span class="cat-tag">${esc(it.cat)}</span></div>
+            <div class="cat-sub">${esc(it.sub)}</div>
+          </button>`).join("")}
+      </div>
+      ${integs.length ? `
+        <div class="lin-subcap" style="margin-top:16px"><span>Intégrations actives sur ${esc(hName)} (${integs.length})</span></div>
+        <div class="lin-group">
+          ${integs.map((ig) => `<div class="lin-row">
+            <div class="lin-k"><strong>${esc(ig.title)}</strong><span class="mono">${esc(ig.domain)} · isolé sur ${esc(hName)}</span></div>
+            <div class="lin-v">
+              <span class="pill ok">Connecté</span>
+              ${canCtrl ? `<button class="btn sm ghost-del" data-del-integ="${esc(ig.entry_id)}">Déconnecter</button>` : ""}
+            </div>
+          </div>`).join("")}
+        </div>` : ""}
+    </div>`;
+
+  const liveBlock = hasDevices
     ? `<div class="sp s-8">
-        <div class="cap2">${ic("sliders", 14)}<span>Contrôle en direct — ${esc(hName)} (Home Assistant ${esc(ha.version || "")})</span><span class="r"><button class="btn sm" id="ha-refresh-btn">Actualiser</button></span></div>
+        <div class="cap2">${ic("sliders", 14)}<span>Pilotage en direct — ${esc(hName)}</span><span class="r"><button class="btn sm" id="ha-refresh-btn">Actualiser</button></span></div>
         ${climbs.length ? `
           <div class="lin-subcap" style="margin-top:10px"><span>Climatisation &amp; Thermostats (${climbs.length})</span></div>
           <div class="ha-grid">${climbs.map((c) => `
@@ -1127,94 +1193,169 @@ function renderDomotique(): string {
                   : `<span class="pill ${x.state === "on" ? "ok" : ""}">${esc(x.state.toUpperCase())}</span>`}
               </div>
             </div>`).join("")}</div>` : ""}
-        ${!climbs.length && !locks.length && !swl.length ? `<div class="lbl" style="margin-top:10px">Home Assistant est connecté (${ha.total_entities} entités). Ajoutez vos intégrations (Hue, Nuki, Nest, Clims, Blink, Tuya) dans Home Assistant et elles apparaîtront automatiquement ici.</div>` : ""}
       </div>
       <div class="sp s-4">
         <div class="cap2">${ic("gauge", 14)}<span>Capteurs (${sensors.length})</span></div>
         <div class="rows scroll-y" style="margin-top:8px;max-height:420px">
-          ${sensors.slice(0, 30).map((s) => `<div class="row"><span>${esc(s.name)}</span><strong class="mono">${esc(s.state)}${s.unit ? ` ${esc(s.unit)}` : ""}</strong></div>`).join("") || `<div class="lbl">Aucun capteur température/puissance/ouverture détecté.</div>`}
+          ${sensors.slice(0, 30).map((s) => `<div class="row"><span>${esc(s.name)}</span><strong class="mono">${esc(s.state)}${s.unit ? ` ${esc(s.unit)}` : ""}</strong></div>`).join("") || `<div class="lbl">Aucun capteur actif.</div>`}
         </div>
       </div>`
-    : `<div class="sp s-8">
-        <div class="cap2">${ic("server", 14)}<span>Connecter Home Assistant à ${esc(hName)}</span><span class="r"><span class="pill ${ha?.configured ? "warn" : ""}">${ha?.configured ? "Injoignable" : "Non lié"}</span></span></div>
-        ${ha?.error ? `<div class="scan-note warn" style="margin-bottom:10px">${esc(ha.error)}</div>` : ""}
-        <p class="lbl" style="margin:8px 0 12px;line-height:1.5">Branchez votre instance <strong>Home Assistant</strong> (mini-PC <code>teddy</code> via Tailscale pour <strong>Hut</strong>, ou <strong>HA Core headless</strong> sur <code>haros</code> pour <strong>Bulle</strong>) pour piloter vos clims, Nest, Hue, Nuki, prises et Blink dans cette interface.</p>
-        <div class="fgrid">
-          <div class="fld"><label>URL Home Assistant</label><input id="dom-ha-url" type="text" value="${esc(h?.ha_url || (h?.is_primary ? "http://127.0.0.1:8123" : ""))}" placeholder="http://100.x.x.x:8123 ou http://127.0.0.1:8123" /></div>
-          <div class="fld"><label>Token longue durée (Long-Lived Access Token)</label><input id="dom-ha-tok" type="password" placeholder="Profil HA → Sécurité → Créer un jeton" /></div>
-        </div>
-        <div style="margin-top:12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <button class="btn pri" id="dom-ha-save">Tester &amp; Connecter Home Assistant</button>
-          ${h?.is_primary ? `<button class="btn" id="dom-ha-local">Pré-remplir HA Core local (haros)</button>` : ""}
-          <span class="dr-msg" id="dom-ha-msg"></span>
-        </div>
-      </div>
-      <div class="sp s-4">
-        <div class="cap2">${ic("zap", 14)}<span>2 500+ drivers compatibles</span></div>
-        <div class="lin-steps" style="margin-top:8px">
-          <div class="lin-step"><span>1</span><div><strong>Clims &amp; Chauffage</strong> — Google Nest, Daikin, Midea, Mitsubishi, Atlantic, Tuya.</div></div>
-          <div class="lin-step"><span>2</span><div><strong>Éclairage &amp; Accès</strong> — Philips Hue, Nuki Smart Lock, Shelly, Tapo.</div></div>
-          <div class="lin-step"><span>3</span><div><strong>Caméras &amp; Alertes</strong> — Amazon Blink, Reolink, capteurs ouverture/fuite.</div></div>
-        </div>
-      </div>`;
+    : "";
 
   return `<div class="sv">
+    <div class="tile" style="--c:var(--ok);--t:10%">
+      <div class="cap2">${ic("server", 14)}<span>Moteur intégré</span><span class="state ${ha?.reachable ? "" : "warn"}"><i></i>${ha?.reachable ? "Actif" : "Init"}</span></div>
+      <div class="big">${ha?.reachable ? "Prêt" : "…"}</div>
+      <div class="tline">HA Core ${esc(ha?.version || "2026")} sur haros · zéro login</div>
+      <div class="tfoot"><div class="mlbl"><span>Session unique OTP</span><span>${integs.length} liée(s)</span></div></div>
+    </div>
     <div class="tile" style="--c:var(--sand);--t:10%">
-      <div class="cap2">${ic("thermo", 14)}<span>Climat &amp; Nest</span><span class="state ${climbs.length ? "" : "warn"}"><i></i>${climbs.length ? "Actif" : "Prêt"}</span></div>
+      <div class="cap2">${ic("thermo", 14)}<span>Climat &amp; Nest</span><span class="state"><i></i>${climbs.length ? "Actif" : "Prêt"}</span></div>
       <div class="big">${firstClim?.current_temp != null ? nf(firstClim.current_temp, 1) : "--.-"}<u>°C</u></div>
-      <div class="tline">${climbs.length ? `${climbs.length} zone(s) · cible ${firstClim?.target_temp ?? "—"} °C` : "Nest · Clims Wi-Fi via HA"}</div>
-      <div class="tfoot"><div class="mlbl"><span>${esc(hName)}</span><span>${ha?.reachable ? "Connecté" : "À lier"}</span></div></div>
+      <div class="tline">${climbs.length ? `${climbs.length} zone(s) · cible ${firstClim?.target_temp ?? "—"} °C` : "MELCloud · Daikin · Tuya · Overkiz"}</div>
+      <div class="tfoot"><div class="mlbl"><span>${esc(hName)}</span><span>${canCtrl ? "Pilotage ON" : "Lecture"}</span></div></div>
     </div>
     <div class="tile" style="--c:var(--sol);--t:10%">
       <div class="cap2">${ic("plug", 14)}<span>Lumières &amp; Prises</span><span class="state"><i></i>${onCount > 0 ? `${onCount} ON` : "Calme"}</span></div>
       <div class="big">${onCount}<u>/ ${swl.length}</u></div>
-      <div class="tline">Hue · Shelly · Tapo · Tuya</div>
-      <div class="tfoot"><div class="mlbl"><span>Contrôle direct</span><span>${canCtrl ? "Activé" : "Lecture"}</span></div></div>
-    </div>
-    <div class="tile" style="--c:var(--ok);--t:8%">
-      <div class="cap2">${ic("shield", 14)}<span>Serrures &amp; Accès</span><span class="state"><i></i>${locks.length ? (lockedCount === locks.length ? "Fermé" : "Ouvert") : "Prêt"}</span></div>
-      <div class="big">${locks.length ? `${lockedCount}/${locks.length}` : "0"}<u>serr.</u></div>
-      <div class="tline">Nuki Smart Lock · Capteurs portes</div>
-      <div class="tfoot"><div class="mlbl"><span>RBAC</span><span>Owner / Admin</span></div></div>
+      <div class="tline">Hue · Tapo · Shelly · SmartLife</div>
+      <div class="tfoot"><div class="mlbl"><span>Contrôle direct</span><span>1 clic</span></div></div>
     </div>
     <div class="tile" style="--c:var(--grd);--t:8%">
-      <div class="cap2">${ic("gauge", 14)}<span>Capteurs HA</span><span class="state"><i></i>${ha?.reachable ? "Live" : "Prêt"}</span></div>
-      <div class="big">${sensors.length}<u>actifs</u></div>
-      <div class="tline">Température · Humidité · Puissance</div>
-      <div class="tfoot"><div class="mlbl"><span>Pont Home Assistant</span><span>${ha?.version || "—"}</span></div></div>
+      <div class="cap2">${ic("shield", 14)}<span>Serrures &amp; Capteurs</span><span class="state"><i></i>${ha?.total_entities ? "Live" : "Prêt"}</span></div>
+      <div class="big">${locks.length + sensors.length}<u>ent.</u></div>
+      <div class="tline">${locks.length ? `${lockedCount}/${locks.length} serr. fermées` : "Nuki · Ouvertures · Températures"}</div>
+      <div class="tfoot"><div class="mlbl"><span>Isolé par maison</span><span>${esc(hName)}</span></div></div>
     </div>
-    ${haBody}
+    ${liveBlock}
+    ${catalogHtml}
   </div>`;
+}
+
+function renderFlowStepModal() {
+  const fl = S.activeFlow;
+  const modal = document.getElementById("flow-modal");
+  if (!fl || !modal) return;
+  modal.hidden = false;
+  const step = fl.step;
+  const titleEl = document.getElementById("fl-title")!;
+  const descEl = document.getElementById("fl-desc")!;
+  const fieldsEl = document.getElementById("fl-fields")!;
+  const msgEl = document.getElementById("fl-msg")!;
+  const submitBtn = document.getElementById("fl-submit") as HTMLButtonElement;
+
+  titleEl.textContent = `Connecter ${fl.label} → ${activeHome()?.name || "Maison"}`;
+  msgEl.textContent = "";
+
+  if (step.type === "abort") {
+    descEl.textContent = `Configuration interrompue (${step.reason || "non supporté ou déjà configuré"}).`;
+    fieldsEl.innerHTML = "";
+    submitBtn.hidden = true;
+    return;
+  }
+  if (step.type === "external") {
+    descEl.innerHTML = `Ce service utilise OAuth externe. Ouvrez le lien ci-dessous pour autoriser l'accès :`;
+    fieldsEl.innerHTML = `<a class="btn pri" href="${esc(step.url || "#")}" target="_blank" rel="noopener">Autoriser sur le site externe ↗</a>`;
+    submitBtn.hidden = true;
+    return;
+  }
+
+  submitBtn.hidden = false;
+  submitBtn.disabled = false;
+  submitBtn.textContent = step.step_id === "2fa" ? "Valider le code 2FA" : "Connecter";
+
+  const stepHint = step.step_id === "2fa"
+    ? "Saisissez le code de vérification (PIN) reçu par email ou SMS."
+    : `Étape "${step.step_id || "config"}" — vos identifiants restent chiffrés localement sur haros.`;
+  descEl.textContent = stepHint;
+
+  const errs = step.errors || {};
+  const errSummary = Object.entries(errs).map(([k, v]) => `${k}: ${v}`).join(" · ");
+  if (errSummary) {
+    msgEl.innerHTML = `<span style="color:var(--al)">${esc(errSummary)}</span>`;
+  }
+
+  const schema: any[] = Array.isArray(step.data_schema) ? step.data_schema : [];
+  if (!schema.length) {
+    fieldsEl.innerHTML = `<div class="lbl">Aucun champ requis pour cette étape. Cliquez sur <strong>Connecter</strong> pour valider.</div>`;
+    return;
+  }
+
+  fieldsEl.innerHTML = schema.map((f) => {
+    const name = String(f.name || "");
+    const label = name.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
+    const defVal = f.default ?? f.description?.suggested_value ?? "";
+    const isSecret = Boolean(f.secret) || /pass|token|secret|key|pin/i.test(name);
+    if (f.type === "select" && Array.isArray(f.options)) {
+      return `<div class="fld"><label>${esc(label)}</label><select data-fl-field="${esc(name)}" data-fl-type="string">
+        ${f.options.map((opt: any) => {
+          const val = Array.isArray(opt) ? opt[0] : (typeof opt === "object" ? opt.value : opt);
+          const lbl = Array.isArray(opt) ? opt[1] : (typeof opt === "object" ? opt.label : opt);
+          return `<option value="${esc(String(val))}" ${String(val) === String(defVal) ? "selected" : ""}>${esc(String(lbl))}</option>`;
+        }).join("")}
+      </select></div>`;
+    }
+    if (f.type === "boolean") {
+      return `<label class="chk" style="margin:4px 0"><input type="checkbox" data-fl-field="${esc(name)}" data-fl-type="boolean" ${defVal ? "checked" : ""} /> ${esc(label)}</label>`;
+    }
+    const itype = isSecret ? "password" : (f.type === "integer" || f.type === "float" ? "number" : "text");
+    return `<div class="fld"><label>${esc(label)}${f.required ? " *" : ""}</label><input type="${itype}" data-fl-field="${esc(name)}" data-fl-type="${esc(String(f.type || "string"))}" value="${esc(String(defVal))}" autocomplete="off" /></div>`;
+  }).join("");
+}
+
+async function openHaFlow(handler: string, label: string) {
+  const hid = activeHome()?.id || "bulle";
+  const modal = document.getElementById("flow-modal")!;
+  modal.hidden = false;
+  document.getElementById("fl-title")!.textContent = `Chargement ${label}…`;
+  document.getElementById("fl-desc")!.textContent = "Initialisation du module sur le moteur Home Assistant de haros…";
+  document.getElementById("fl-fields")!.innerHTML = "";
+  document.getElementById("fl-msg")!.textContent = "";
+  (document.getElementById("fl-submit") as HTMLButtonElement).hidden = true;
+
+  const r = await fetch(`/api/homes/${encodeURIComponent(hid)}/ha/flow/start`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ handler }),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok || !data.flow_id) {
+    document.getElementById("fl-desc")!.textContent = data.error || "Impossible d'ouvrir ce module.";
+    return;
+  }
+  S.activeFlow = { homeId: hid, flowId: data.flow_id, handler, label, step: data };
+  renderFlowStepModal();
+}
+
+function bindFlowTriggers() {
+  document.querySelectorAll<HTMLButtonElement>("[data-start-flow]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const [handler, label] = btn.dataset.startFlow!.split("|");
+      openHaFlow(handler, label || handler);
+    });
+  });
 }
 
 function bindDomotiqueEvents() {
   const h = activeHome();
   const hid = h?.id || "bulle";
+  bindFlowTriggers();
+
+  document.getElementById("custom-ha-go")?.addEventListener("click", () => {
+    const val = (document.getElementById("custom-ha-domain") as HTMLInputElement | null)?.value.trim();
+    if (val) openHaFlow(val, val);
+  });
   document.getElementById("ha-refresh-btn")?.addEventListener("click", () => fetchHomeHa(hid));
-  document.getElementById("dom-ha-local")?.addEventListener("click", () => {
-    const inp = document.getElementById("dom-ha-url") as HTMLInputElement | null;
-    if (inp) inp.value = "http://127.0.0.1:8123";
-  });
-  document.getElementById("dom-ha-save")?.addEventListener("click", async () => {
-    const ha_url = (document.getElementById("dom-ha-url") as HTMLInputElement).value.trim();
-    const ha_token = (document.getElementById("dom-ha-tok") as HTMLInputElement).value.trim();
-    const msg = document.getElementById("dom-ha-msg")!;
-    if (!ha_url) { msg.textContent = "URL requise"; return; }
-    msg.textContent = "Test de connexion…";
-    const r = await fetch(`/api/homes/${encodeURIComponent(hid)}/ha`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ha_url, ha_token: ha_token || undefined }),
-    });
-    const data = await r.json().catch(() => ({}));
-    if (r.ok && data.ok) {
-      msg.innerHTML = `<span style="color:var(--ok)">${esc(data.message)}</span>`;
-      await fetchHomes();
+
+  document.querySelectorAll<HTMLButtonElement>("[data-del-integ]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const eid = btn.dataset.delInteg!;
+      btn.disabled = true;
+      await fetch(`/api/homes/${encodeURIComponent(hid)}/ha/integrations/${encodeURIComponent(eid)}`, { method: "DELETE" });
       await fetchHomeHa(hid);
-    } else {
-      msg.innerHTML = `<span style="color:var(--al)">${esc(data.message || data.error || "Connexion échouée")}</span>`;
-    }
+    });
   });
+
   document.querySelectorAll<HTMLButtonElement>("[data-ha-toggle]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const [domain, entity_id] = btn.dataset.haToggle!.split("|");
@@ -2320,5 +2461,54 @@ document.getElementById("hm-create")?.addEventListener("click", async () => {
     switchHome(data.id);
   } else {
     msg.textContent = data.error || "Erreur";
+  }
+});
+
+const closeFlowModal = async () => {
+  const modal = document.getElementById("flow-modal");
+  if (modal) modal.hidden = true;
+  if (S.activeFlow) {
+    const { homeId, flowId } = S.activeFlow;
+    S.activeFlow = null;
+    fetch(`/api/homes/${encodeURIComponent(homeId)}/ha/flow/${encodeURIComponent(flowId)}`, { method: "DELETE" }).catch(() => {});
+  }
+};
+document.getElementById("fl-close")?.addEventListener("click", closeFlowModal);
+document.getElementById("fl-cancel")?.addEventListener("click", closeFlowModal);
+document.getElementById("fl-submit")?.addEventListener("click", async () => {
+  const fl = S.activeFlow;
+  if (!fl) return;
+  const payload: Record<string, any> = {};
+  document.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-fl-field]").forEach((el) => {
+    const k = el.dataset.flField!;
+    const t = el.dataset.flType || "string";
+    if (t === "boolean") payload[k] = (el as HTMLInputElement).checked;
+    else if (t === "integer") { const n = parseInt(el.value, 10); if (!Number.isNaN(n)) payload[k] = n; }
+    else if (t === "float") { const n = parseFloat(el.value); if (!Number.isNaN(n)) payload[k] = n; }
+    else if (el.value !== "") payload[k] = el.value;
+  });
+  const btn = document.getElementById("fl-submit") as HTMLButtonElement;
+  const msg = document.getElementById("fl-msg")!;
+  btn.disabled = true;
+  msg.textContent = "Validation en cours…";
+  const r = await fetch(`/api/homes/${encodeURIComponent(fl.homeId)}/ha/flow/${encodeURIComponent(fl.flowId)}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    btn.disabled = false;
+    msg.innerHTML = `<span style="color:var(--al)">${esc(data.error || "Erreur")}</span>`;
+    return;
+  }
+  if (data.type === "create_entry") {
+    S.activeFlow = null;
+    document.getElementById("flow-modal")!.hidden = true;
+    await fetchHomeHa(fl.homeId);
+    render(true);
+  } else {
+    fl.step = data;
+    renderFlowStepModal();
   }
 });

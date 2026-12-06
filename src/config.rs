@@ -22,6 +22,10 @@ pub struct SecretConfig {
     pub cf_access_app_id: String,
     #[serde(default)]
     pub cf_access_policy_id: String,
+    #[serde(default)]
+    pub ha_internal_url: String,
+    #[serde(default)]
+    pub ha_internal_token: String,
 }
 
 fn default_envoy_ip() -> String {
@@ -44,6 +48,8 @@ impl Default for SecretConfig {
             cf_account_id: String::new(),
             cf_access_app_id: String::new(),
             cf_access_policy_id: String::new(),
+            ha_internal_url: String::new(),
+            ha_internal_token: String::new(),
         }
     }
 }

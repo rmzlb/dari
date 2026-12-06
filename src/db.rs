@@ -1,5 +1,6 @@
 use crate::config::AppSettings;
 use crate::freebox::FreeboxHost;
+use crate::ha::HomeIntegration;
 use crate::homes::{HomeMember, HomeRecord};
 use chrono::{Datelike, Duration, TimeZone, Timelike, Utc};
 use chrono_tz::Europe::Paris;
@@ -274,6 +275,13 @@ impl Db {
                 role TEXT NOT NULL DEFAULT 'member',
                 added_at INTEGER NOT NULL,
                 PRIMARY KEY (home_id, email)
+            );
+            CREATE TABLE IF NOT EXISTS home_integrations (
+                entry_id TEXT PRIMARY KEY,
+                home_id TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                title TEXT NOT NULL,
+                created_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS cameras (
                 id TEXT PRIMARY KEY,
@@ -1324,6 +1332,48 @@ impl Db {
         c.execute(
             "DELETE FROM home_members WHERE home_id = ?1 AND lower(email) = ?2",
             params![home_id, email.trim().to_lowercase()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_home_integrations(&self, home_id: &str) -> Vec<HomeIntegration> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = match c.prepare(
+            "SELECT entry_id, home_id, domain, title, created_at FROM home_integrations WHERE home_id = ?1 ORDER BY created_at ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map(params![home_id], |r| {
+            Ok(HomeIntegration {
+                entry_id: r.get(0)?,
+                home_id: r.get(1)?,
+                domain: r.get(2)?,
+                title: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn upsert_home_integration(&self, integ: &HomeIntegration) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO home_integrations (entry_id, home_id, domain, title, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(entry_id) DO UPDATE SET home_id = excluded.home_id, title = excluded.title",
+            params![integ.entry_id, integ.home_id, integ.domain, integ.title, integ.created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_home_integration(&self, home_id: &str, entry_id: &str) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "DELETE FROM home_integrations WHERE home_id = ?1 AND entry_id = ?2",
+            params![home_id, entry_id],
         )?;
         Ok(())
     }

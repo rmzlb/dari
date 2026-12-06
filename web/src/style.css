@@ -688,3 +688,15 @@ table.dt tr:hover td { background: var(--pn2); color: var(--tx); }
 .ha-temp { font-family: var(--fm); font-size: 20px; font-weight: 600; color: var(--tx); margin: 8px 0; }
 .ha-temp small { font-size: 11px; font-weight: 400; color: var(--tx3); margin-left: 4px; }
 .ha-acts { display: flex; gap: 6px; flex-wrap: wrap; }
+
+/* ── Native Integrations Catalog (Linear × Braun) ───────────────── */
+.cat-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 8px; margin-top: 10px; }
+.cat-card { background: var(--pn2); border: 1px solid var(--ln); border-radius: 9px; padding: 11px 12px; text-align: left; cursor: pointer; transition: border-color 0.14s, background 0.14s, transform 0.1s; }
+.cat-card:hover:not(:disabled) { border-color: var(--grd); background: rgba(111,168,220,0.08); transform: translateY(-1px); }
+.cat-card:disabled { opacity: 0.45; cursor: not-allowed; }
+.cat-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.cat-top strong { font-size: 12.5px; font-weight: 600; color: var(--tx); }
+.cat-tag { font-family: var(--fm); font-size: 9.5px; color: var(--tx3); background: rgba(255,255,255,0.05); padding: 2px 5px; border-radius: 4px; }
+.cat-sub { font-size: 11px; color: var(--tx3); margin-top: 4px; line-height: 1.35; }
+.cat-inp { background: var(--bg); border: 1px solid var(--ln); border-radius: 6px; color: var(--tx); font-size: 11.5px; padding: 4px 8px; width: 220px; }
+.cat-inp:focus { outline: none; border-color: var(--grd); }

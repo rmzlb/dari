@@ -5,8 +5,18 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::time::Duration;
 use tracing::info;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HomeIntegration {
+    pub entry_id: String,
+    pub home_id: String,
+    pub domain: String,
+    pub title: String,
+    pub created_at: i64,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HaEntity {
@@ -27,10 +37,12 @@ pub struct HaEntity {
 pub struct HaOverview {
     pub configured: bool,
     pub reachable: bool,
+    pub is_builtin_hub: bool,
     pub ha_url: String,
     pub version: Option<String>,
     pub total_entities: usize,
     pub power_w: Option<f64>,
+    pub integrations: Vec<HomeIntegration>,
     pub climates: Vec<HaEntity>,
     pub switches_lights: Vec<HaEntity>,
     pub locks: Vec<HaEntity>,
@@ -55,6 +67,11 @@ pub struct HaServiceReq {
     pub data: Option<Value>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct HaFlowStartReq {
+    pub handler: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct HaTestResult {
     pub ok: bool,
@@ -75,7 +92,7 @@ pub async fn test_connection(client: &reqwest::Client, url: &str, token: &str) -
             ok: false,
             version: None,
             entity_count: 0,
-            message: "URL Home Assistant et token longue durée requis.".into(),
+            message: "URL Home Assistant et token requis.".into(),
         };
     }
 
@@ -145,17 +162,61 @@ pub async fn test_connection(client: &reqwest::Client, url: &str, token: &str) -
     }
 }
 
-pub async fn fetch_overview(client: &reqwest::Client, url: &str, token: &str) -> HaOverview {
+/// Resolves exact entity_ids belonging to a specific home's HA config entries (strict per-home isolation!).
+async fn allowed_entities_for_entries(
+    client: &reqwest::Client,
+    base: &str,
+    tok: &str,
+    integrations: &[HomeIntegration],
+) -> HashSet<String> {
+    if integrations.is_empty() {
+        return HashSet::new();
+    }
+    let ids_json = serde_json::to_string(
+        &integrations.iter().map(|i| i.entry_id.as_str()).collect::<Vec<_>>(),
+    )
+    .unwrap_or_else(|_| "[]".into());
+    let tpl = format!(
+        "{{% set ids = {ids_json} %}}{{% set ns = namespace(out=[]) %}}{{% for s in states %}}{{% if config_entry_id(s.entity_id) in ids %}}{{% set ns.out = ns.out + [s.entity_id] %}}{{% endif %}}{{% endfor %}}{{{{ ns.out | tojson }}}}"
+    );
+    if let Ok(resp) = client
+        .post(format!("{base}/api/template"))
+        .bearer_auth(tok)
+        .json(&json!({ "template": tpl }))
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(txt) = resp.text().await {
+                if let Ok(list) = serde_json::from_str::<Vec<String>>(txt.trim()) {
+                    return list.into_iter().collect();
+                }
+            }
+        }
+    }
+    HashSet::new()
+}
+
+pub async fn fetch_overview(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    is_builtin_hub: bool,
+    integrations: Vec<HomeIntegration>,
+) -> HaOverview {
     let base = clean_base(url);
     let tok = token.trim();
     if base.is_empty() || tok.is_empty() {
         return HaOverview {
             configured: false,
             reachable: false,
+            is_builtin_hub,
             ha_url: base,
             version: None,
             total_entities: 0,
             power_w: None,
+            integrations,
             climates: Vec::new(),
             switches_lights: Vec::new(),
             locks: Vec::new(),
@@ -166,42 +227,28 @@ pub async fn fetch_overview(client: &reqwest::Client, url: &str, token: &str) ->
         };
     }
 
-    let states_resp = client
-        .get(format!("{base}/api/states"))
+    let version = match client
+        .get(format!("{base}/api/config"))
         .bearer_auth(tok)
-        .timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(5))
         .send()
-        .await;
-
-    let raw_states: Vec<Value> = match states_resp {
-        Ok(r) if r.status().is_success() => match r.json::<Vec<Value>>().await {
-            Ok(v) => v,
-            Err(e) => {
-                return HaOverview {
-                    configured: true,
-                    reachable: false,
-                    ha_url: base,
-                    version: None,
-                    total_entities: 0,
-                    power_w: None,
-                    climates: Vec::new(),
-                    switches_lights: Vec::new(),
-                    locks: Vec::new(),
-                    sensors: Vec::new(),
-                    cameras: Vec::new(),
-                    trackers: Vec::new(),
-                    error: Some(format!("JSON HA invalide: {e}")),
-                };
-            }
-        },
+        .await
+    {
+        Ok(r) if r.status().is_success() => r
+            .json::<Value>()
+            .await
+            .ok()
+            .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(String::from)),
         Ok(r) => {
             return HaOverview {
                 configured: true,
                 reachable: false,
+                is_builtin_hub,
                 ha_url: base,
                 version: None,
                 total_entities: 0,
                 power_w: None,
+                integrations,
                 climates: Vec::new(),
                 switches_lights: Vec::new(),
                 locks: Vec::new(),
@@ -215,39 +262,62 @@ pub async fn fetch_overview(client: &reqwest::Client, url: &str, token: &str) ->
             return HaOverview {
                 configured: true,
                 reachable: false,
+                is_builtin_hub,
                 ha_url: base,
                 version: None,
                 total_entities: 0,
                 power_w: None,
+                integrations,
                 climates: Vec::new(),
                 switches_lights: Vec::new(),
                 locks: Vec::new(),
                 sensors: Vec::new(),
                 cameras: Vec::new(),
                 trackers: Vec::new(),
-                error: Some(format!("Home Assistant injoignable ({e})")),
+                error: Some(format!("Moteur Home Assistant injoignable ({e})")),
             };
         }
     };
 
-    let version = client
-        .get(format!("{base}/api/config"))
-        .bearer_auth(tok)
-        .timeout(Duration::from_secs(3))
-        .send()
-        .await
-        .ok()
-        .and_then(|r| if r.status().is_success() { Some(r) } else { None });
-    let version = match version {
-        Some(r) => r
-            .json::<Value>()
-            .await
-            .ok()
-            .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(String::from)),
-        None => None,
+    // On shared built-in hub, if this home has 0 integrations linked yet, return clean empty state (no noise!)
+    if is_builtin_hub && integrations.is_empty() {
+        return HaOverview {
+            configured: true,
+            reachable: true,
+            is_builtin_hub: true,
+            ha_url: base,
+            version,
+            total_entities: 0,
+            power_w: None,
+            integrations,
+            climates: Vec::new(),
+            switches_lights: Vec::new(),
+            locks: Vec::new(),
+            sensors: Vec::new(),
+            cameras: Vec::new(),
+            trackers: Vec::new(),
+            error: None,
+        };
+    }
+
+    let allowed: Option<HashSet<String>> = if is_builtin_hub {
+        Some(allowed_entities_for_entries(client, &base, tok, &integrations).await)
+    } else {
+        None
     };
 
-    let total_entities = raw_states.len();
+    let raw_states: Vec<Value> = match client
+        .get(format!("{base}/api/states"))
+        .bearer_auth(tok)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r.json::<Vec<Value>>().await.unwrap_or_default(),
+        _ => Vec::new(),
+    };
+
+    let mut matched_count = 0usize;
     let mut climates = Vec::new();
     let mut switches_lights = Vec::new();
     let mut locks = Vec::new();
@@ -259,6 +329,12 @@ pub async fn fetch_overview(client: &reqwest::Client, url: &str, token: &str) ->
 
     for st in raw_states {
         let Some(eid) = st.get("entity_id").and_then(|s| s.as_str()) else { continue };
+        if let Some(ref set) = allowed {
+            if !set.contains(eid) {
+                continue;
+            }
+        }
+        matched_count += 1;
         let domain = eid.split('.').next().unwrap_or("").to_string();
         let state = st.get("state").and_then(|s| s.as_str()).unwrap_or("unknown").to_string();
         let attrs = st.get("attributes").unwrap_or(&Value::Null);
@@ -344,10 +420,12 @@ pub async fn fetch_overview(client: &reqwest::Client, url: &str, token: &str) ->
     HaOverview {
         configured: true,
         reachable: true,
+        is_builtin_hub,
         ha_url: base,
         version,
-        total_entities,
+        total_entities: matched_count,
         power_w: if has_power { Some((power_sum * 10.0).round() / 10.0) } else { None },
+        integrations,
         climates,
         switches_lights,
         locks,
@@ -356,6 +434,101 @@ pub async fn fetch_overview(client: &reqwest::Client, url: &str, token: &str) ->
         trackers,
         error: None,
     }
+}
+
+pub async fn start_flow(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    handler: &str,
+) -> Result<Value, String> {
+    let base = clean_base(url);
+    let tok = token.trim();
+    let clean_handler: String = handler
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if clean_handler.is_empty() {
+        return Err("Nom d'intégration invalide.".into());
+    }
+    let resp = client
+        .post(format!("{base}/api/config/config_entries/flow"))
+        .bearer_auth(tok)
+        .json(&json!({ "handler": clean_handler, "show_advanced_options": false }))
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("Moteur HA injoignable: {e}"))?;
+
+    let status = resp.status();
+    let v: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Réponse HA invalide (HTTP {status}): {e}"))?;
+    if !status.is_success() {
+        let msg = v.get("message").and_then(|s| s.as_str()).unwrap_or("Intégration indisponible ou erreur HA");
+        return Err(format!("HA ({status}): {msg}"));
+    }
+    Ok(v)
+}
+
+pub async fn submit_flow(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    flow_id: &str,
+    data: Value,
+) -> Result<Value, String> {
+    let base = clean_base(url);
+    let tok = token.trim();
+    let resp = client
+        .post(format!("{base}/api/config/config_entries/flow/{flow_id}"))
+        .bearer_auth(tok)
+        .json(&data)
+        .timeout(Duration::from_secs(25))
+        .send()
+        .await
+        .map_err(|e| format!("Erreur soumission HA: {e}"))?;
+
+    let status = resp.status();
+    let v: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Réponse HA invalide (HTTP {status}): {e}"))?;
+    if !status.is_success() && v.get("errors").is_none() {
+        let msg = v.get("message").and_then(|s| s.as_str()).unwrap_or("Erreur validation formulaire");
+        return Err(format!("HA ({status}): {msg}"));
+    }
+    Ok(v)
+}
+
+pub async fn abort_flow(client: &reqwest::Client, url: &str, token: &str, flow_id: &str) {
+    let base = clean_base(url);
+    let tok = token.trim();
+    let _ = client
+        .delete(format!("{base}/api/config/config_entries/flow/{flow_id}"))
+        .bearer_auth(tok)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await;
+}
+
+pub async fn delete_entry(client: &reqwest::Client, url: &str, token: &str, entry_id: &str) -> Result<(), String> {
+    let base = clean_base(url);
+    let tok = token.trim();
+    let resp = client
+        .delete(format!("{base}/api/config/config_entries/entry/{entry_id}"))
+        .bearer_auth(tok)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| format!("Erreur suppression HA: {e}"))?;
+    if !resp.status().is_success() && resp.status().as_u16() != 404 {
+        return Err(format!("HA HTTP {}", resp.status()));
+    }
+    Ok(())
 }
 
 pub async fn call_service(
@@ -369,7 +542,6 @@ pub async fn call_service(
     if base.is_empty() || tok.is_empty() {
         return Err("Home Assistant non configuré pour cette maison.".into());
     }
-    // Whitelist safe interactive domains only
     if !matches!(req.domain.as_str(), "light" | "switch" | "climate" | "lock" | "cover" | "fan") {
         return Err("Domaine Home Assistant non autorisé.".into());
     }
