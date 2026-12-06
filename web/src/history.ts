@@ -1,5 +1,6 @@
-/* History explorer: presets and arrows drive an hours × days heat map (gap to habits or power), the unusual
-   episodes of the window, a detail curve with the habit line, and the energy flows of the window. */
+/* History explorer: presets and arrows drive an hours × days heat map (gap to the window's typical hour, to
+   habits, or power), the unusual episodes of the window, a detail curve with the habit line, and the energy
+   flows of the window against the same weeks last year. */
 import { getJSON, homeApi, send } from "./api";
 import { alpha, axisLabel, mountChart, palette, tipRow, tooltip, type Chart } from "./charts";
 import { flowsHTML } from "./flows";
@@ -49,7 +50,7 @@ export class HistoryExplorer {
   private ins: Insights | null = null;
   private metric: Metric = "cons";
   private unit: Unit = "kwh";
-  private mode: HeatMode = "gap";
+  private mode: HeatMode = "period";
   private timer = 0;
   private ctrl: AbortController | null = null;
   private hoverIdx = -1;
@@ -72,7 +73,7 @@ export class HistoryExplorer {
       <div class="hx-heat" data-b="heatwrap">
         <div class="hx-hh">
           <span class="cap">Heure par heure</span><span class="hx-sum" data-b="hsum"></span>
-          <span class="hx-hm"><span data-b="hleg"></span><span class="seg sm" role="group" aria-label="Couleur"><button type="button" data-mode="gap">Écart</button><button type="button" data-mode="kw">kW</button></span></span>
+          <span class="hx-hm"><span data-b="hleg"></span><span class="seg sm" role="group" aria-label="Couleur"><button type="button" data-mode="period" title="Chaque heure comparée à la même heure, typique sur la période affichée">Période</button><button type="button" data-mode="habit" title="Chaque heure comparée aux mêmes semaines l’an dernier">Habitudes</button><button type="button" data-mode="kw">kW</button></span></span>
         </div>
         <div class="hx-grid" data-b="heat"></div>
       </div>
@@ -229,7 +230,8 @@ export class HistoryExplorer {
     if (next) next.disabled = live;
     const span36 = this.heatOn();
     this.root.querySelector<HTMLElement>('[data-b="heatwrap"]')!.hidden = !span36;
-    const txt = span < 36 * 3600 ? `${dayShort(this.from)} ${hm(this.from)} – ${hm(this.to)}`
+    const wholeDay = hm(this.from) === "00:00" && hm(this.to) === "00:00";
+    const txt = span < 36 * 3600 ? (wholeDay ? dayShort(this.from) : `${dayShort(this.from)} ${hm(this.from)} – ${hm(this.to)}`)
       : `${isoDay(this.from).slice(0, 4) === isoDay(this.to).slice(0, 4) ? dayMonth(this.from) : fullDate(this.from)} – ${fullDate(this.to)}`;
     const el = this.root.querySelector('[data-b="range"]');
     if (el) el.textContent = txt;
@@ -320,7 +322,8 @@ export class HistoryExplorer {
     const own = t.self_kwh, prod = t.prod_kwh, cons = t.cons_kwh;
     const selfUse = prod > 0.05 ? (own / prod) * 100 : null, cover = cons > 0.05 ? (own / cons) * 100 : null;
     const named = this.ins?.episodes.length === 1 ? this.ins.episodes[0].label : null;
-    el.innerHTML = `${flowsHTML(t, this.ins?.usage ?? [], named)}
+    const ya = isoDay(this.from - 364 * DAY).slice(0, 4), yb = isoDay(this.to - 1 - 364 * DAY).slice(0, 4);
+    el.innerHTML = `${flowsHTML(t, this.ins?.usage ?? [], named, this.main?.last_year ?? null, ya === yb ? ya : "an dernier")}
       <div class="hx-kpis">
         <div><span class="cap">Autoconsommation</span><b>${selfUse == null ? "—" : nf(selfUse) + " %"}</b></div>
         <div><span class="cap">Couverture solaire</span><b>${cover == null ? "—" : nf(cover) + " %"}</b></div>

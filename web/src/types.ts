@@ -163,7 +163,7 @@ export interface SeriesPoint {
 }
 export interface Series {
   available: boolean; step: "5m" | "1h" | "1d" | "1mo"; step_hours: number; from: number; to: number;
-  points: SeriesPoint[]; totals: Totals; data_start: number | null; data_end: number | null;
+  points: SeriesPoint[]; totals: Totals; last_year: Totals | null; data_start: number | null; data_end: number | null;
 }
 export interface Unavailable { available: false; }
 

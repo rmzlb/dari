@@ -606,8 +606,25 @@ pub struct Series {
     pub to: i64,
     pub points: Vec<SeriesPoint>,
     pub totals: Totals,
+    /// The same window 52 weeks earlier (same weekdays), when the data covers all of it.
+    pub last_year: Option<Totals>,
     pub data_start: Option<i64>,
     pub data_end: Option<i64>,
+}
+
+const WEEKS_52: i64 = 364 * 86400;
+
+/// Totals of [from, to) shifted 52 weeks back, from rows already loaded; None when that window is not
+/// covered at 90 % or more, so a partial year never passes for a real comparison.
+fn last_year_totals(rows: &[EnergyRow], set: &AppSettings, from: i64, to: i64, now: i64) -> Option<Totals> {
+    let (a, b) = (from - WEEKS_52, to - WEEKS_52);
+    let mut t = Totals::default();
+    for r in rows.iter().filter(|r| r.ts >= a && r.ts < b) {
+        if let Some(s) = slot_from_row(r, now) {
+            t.add(&s, set);
+        }
+    }
+    (t.hours >= 0.9 * (b - a) as f64 / 3600.0).then(|| t.rounded())
 }
 
 pub fn auto_step(from: i64, to: i64, now: i64) -> Step {
@@ -644,7 +661,8 @@ fn point(ts: i64, label: String, s: &Slot, set: &AppSettings, normal_kw: Option<
 pub fn series(db: &Db, set: &AppSettings, from: i64, to: i64, step: Option<Step>, now: i64) -> Series {
     let step = step.unwrap_or_else(|| auto_step(from, to, now));
     let to_eff = to.min(now + 1);
-    let habits = Hourly::new(&db.hourly_rows(from - 400 * 86400, to_eff));
+    let history = db.hourly_rows(from - 400 * 86400, to_eff);
+    let habits = Hourly::new(&history);
     let normal = |s: &Slot| habits.normal(s.date, s.hour);
     let mut totals = Totals::default();
     let mut points = Vec::new();
@@ -760,6 +778,7 @@ pub fn series(db: &Db, set: &AppSettings, from: i64, to: i64, step: Option<Step>
         to,
         points,
         totals: totals.rounded(),
+        last_year: last_year_totals(&history, set, from, to_eff, now),
         data_start: bounds.map(|b| b.0),
         data_end: bounds.map(|b| b.1),
     }
@@ -793,6 +812,18 @@ mod tests {
         assert_eq!(reference_start(Unit::Month, d("2026-01-01"), RefKind::Prev), d("2025-12-01"));
         assert_eq!(reference_start(Unit::Month, d("2026-12-01"), RefKind::Yoy), d("2025-12-01"));
         assert_eq!(reference_start(Unit::Year, d("2026-01-01"), RefKind::Prev), d("2025-01-01"));
+    }
+
+    #[test]
+    fn last_year_needs_the_whole_shifted_window() {
+        let set = AppSettings::default();
+        let now = ts_at("2026-12-06", 12, 0);
+        let (from, to) = (ts_at("2026-12-02", 0, 0), ts_at("2026-12-04", 0, 0));
+        // 52 weeks earlier: Wed 3 and Thu 4 Dec 2025, the same weekdays.
+        let full: Vec<EnergyRow> = ["2025-12-03", "2025-12-04"].iter().flat_map(|day| (0..24).map(move |h| row(day, h, 1500.0, 0.0))).collect();
+        let t = last_year_totals(&full, &set, from, to, now).expect("covered");
+        assert!((t.cons_kwh - 72.0).abs() < 1e-6);
+        assert!(last_year_totals(&full[..30], &set, from, to, now).is_none());
     }
 
     #[test]
