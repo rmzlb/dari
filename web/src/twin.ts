@@ -20,7 +20,15 @@ export interface TwinFrame {
   capKw: number;
   sun: { alt: number; dir: P3 };
   hasSolar: boolean;
+  /** Name of the dashed reference ("an dernier", "habitude"). */
+  refLabel?: string;
+  /** Building only: no power labels or flows (pages other than energy). */
+  quiet?: boolean;
 }
+/** A device placed on the plan (metres in the building frame). */
+export interface TwinMarker { id: string; x: number; y: number; level: number; label: string; tone: "on" | "off" | "alert"; angle: number | null; }
+/** A probable consumer shown under the building. */
+export interface TwinConsumer { label: string; kw: number | null; active: boolean; note: string; }
 
 export const GENERIC_HOUSE: TwinModel = { ring: [[-5, -3.5], [5, -3.5], [5, 3.5], [-5, 3.5]], height: 3, levels: 1, neighbors: [], generic: true };
 
@@ -80,16 +88,24 @@ function prism(ring: P2[], z0: number, z1: number): { walls: Face[]; top: Face }
   return { walls, top: { n: [0, 0, 1], pts: ring.map((p) => [p[0], p[1], z1]) } };
 }
 
-interface Cam { P: (x: number, y: number, z: number) => P2; depth: (x: number, y: number, z: number) => number; vis: (n: P3) => boolean; }
+interface Cam {
+  P: (x: number, y: number, z: number) => P2;
+  depth: (x: number, y: number, z: number) => number;
+  vis: (n: P3) => boolean;
+  /** Screen → ground (exact for the top-down plan). */
+  inv: (u: number, v: number) => P2;
+}
 
-function camera(W: number, H: number, az: number, sh: Shape): Cam {
-  const r = Math.PI / 180, th = az * r, ct = Math.cos(th), st = Math.sin(th), sp = Math.sin(PITCH), cp = Math.cos(PITCH);
+function camera(W: number, H: number, az: number, sh: Shape, pitch = PITCH): Cam {
+  const r = Math.PI / 180, th = az * r, ct = Math.cos(th), st = Math.sin(th), sp = Math.sin(pitch), cp = Math.cos(pitch);
   const [px0, py0, px1, py1] = sh.plate, CX = (px0 + px1) / 2, CY = (py0 + py1) / 2;
   const tops: P3[] = sh.ring.map((p) => [p[0], p[1], sh.top + 0.3] as P3);
   sh.neighbors.forEach((n) => n.ring.forEach((p) => tops.push([p[0], p[1], n.height])));
   const corners: P2[] = [[px0, py0], [px1, py0], [px1, py1], [px0, py1]];
   let bx = 0, by0 = 0, by1 = 0;
-  for (let a = 0; a < 360; a += 15) {
+  /* The 3D view keeps one scale for every azimuth (no zoom while turning); the plan fits its fixed north-up view. */
+  const angles = pitch === PITCH ? Array.from({ length: 24 }, (_, i) => i * 15) : [az];
+  for (const a of angles) {
     const c2 = Math.cos(a * r), s2 = Math.sin(a * r);
     const q = (x: number, y: number): P2 => [(x - CX) * c2 - (y - CY) * s2, ((x - CX) * s2 + (y - CY) * c2) * sp];
     for (const [x, y] of corners) {
@@ -109,6 +125,10 @@ function camera(W: number, H: number, az: number, sh: Shape): Cam {
     P: (x, y, z) => [ox + ((x - CX) * ct - (y - CY) * st) * s, oy - (((x - CX) * st + (y - CY) * ct) * sp + z * cp) * s],
     depth: (x, y, z) => ((x - CX) * st + (y - CY) * ct) * cp - z * sp,
     vis: (n) => -(n[0] * st + n[1] * ct) * cp + n[2] * sp > 1e-6,
+    inv: (u, v) => {
+      const a = (u - ox) / s, b = (oy - v) / s / Math.max(sp, 1e-6);
+      return [CX + a * ct + b * st, CY - a * st + b * ct];
+    },
   };
 }
 
@@ -127,8 +147,14 @@ function shader(f: TwinFrame | null) {
 }
 
 export class Twin {
+  private view: HTMLElement;
   private svg: SVGSVGElement;
   private labs: HTMLElement;
+  private leg: HTMLElement;
+  private markers: TwinMarker[] = [];
+  private consumers: TwinConsumer[] = [];
+  private plan: { level: number; pick: ((x: number, y: number) => void) | null } | null = null;
+  private cam: Cam | null = null;
   private model: TwinModel = GENERIC_HOUSE;
   private shape: Shape = shapeOf(GENERIC_HOUSE);
   private frame: TwinFrame | null = null;
@@ -142,11 +168,15 @@ export class Twin {
     stage.classList.add("tw");
     stage.tabIndex = 0;
     stage.setAttribute("aria-label", "Maquette de la maison. Glisser ou flèches gauche et droite pour tourner.");
-    stage.innerHTML = `<svg class="tw-svg" role="img" aria-label="Maison : consommation empilée, production et réseau"></svg>
+    stage.innerHTML = `<div class="tw-view"><svg class="tw-svg" role="img" aria-label="Maison : consommation empilée, production et réseau"></svg>
       <div class="tw-labs"></div>
-      <div class="tw-rot"><button type="button" data-rot="-30" aria-label="Tourner à gauche">${ic("rotL", 14)}</button><button type="button" data-rot="30" aria-label="Tourner à droite">${ic("rotR", 14)}</button></div>`;
+      <div class="tw-rot"><button type="button" data-rot="-30" aria-label="Tourner à gauche">${ic("rotL", 14)}</button><button type="button" data-rot="30" aria-label="Tourner à droite">${ic("rotR", 14)}</button></div></div>
+      <div class="tw-leg" aria-live="polite"></div>`;
+    this.view = stage.querySelector(".tw-view")!;
     this.svg = stage.querySelector("svg")!;
     this.labs = stage.querySelector(".tw-labs")!;
+    this.leg = stage.querySelector(".tw-leg")!;
+    this.svg.addEventListener("click", this.onPlanClick);
     stage.addEventListener("click", this.onClick);
     stage.addEventListener("keydown", this.onKey);
     this.svg.addEventListener("pointerdown", this.onDown);
@@ -155,7 +185,29 @@ export class Twin {
     this.svg.addEventListener("pointercancel", this.onUp);
     this.svg.addEventListener("dblclick", () => this.rotateTo(-30));
     this.ro = new ResizeObserver(() => this.redraw());
-    this.ro.observe(stage);
+    this.ro.observe(this.view);
+  }
+
+  setMarkers(m: TwinMarker[]): void {
+    this.markers = m;
+    this.redraw();
+  }
+  setConsumers(c: TwinConsumer[]): void {
+    this.consumers = c;
+    this.redraw();
+  }
+  /** Top-down plan of one level; `pick` receives ground coordinates of a click (placement). */
+  setPlan(p: { level: number; pick: ((x: number, y: number) => void) | null } | null): void {
+    this.plan = p;
+    this.stage.classList.toggle("tw-plan", !!p);
+    this.stage.classList.toggle("tw-arm", !!p?.pick);
+    this.redraw();
+  }
+  get levels(): number {
+    return Math.max(1, this.model.levels ?? 1);
+  }
+  private levelZ(level: number): number {
+    return (this.shape.walls * Math.min(level, this.levels - 1)) / this.levels;
   }
 
   setModel(m: TwinModel): void {
@@ -202,7 +254,14 @@ export class Twin {
     e.preventDefault();
     this.rotateTo(this.az + (e.key === "ArrowLeft" ? -15 : 15));
   };
+  private onPlanClick = (e: MouseEvent) => {
+    if (!this.plan?.pick || !this.cam) return;
+    const r = this.svg.getBoundingClientRect(), [x, y] = this.cam.inv(e.clientX - r.left, e.clientY - r.top);
+    const [px0, py0, px1, py1] = this.shape.plate;
+    if (x >= px0 && x <= px1 && y >= py0 && y <= py1) this.plan.pick(Math.round(x * 10) / 10, Math.round(y * 10) / 10);
+  };
   private onDown = (e: PointerEvent) => {
+    if (this.plan) return;
     this.drag = { x: e.clientX, az: this.az };
     this.svg.setPointerCapture(e.pointerId);
     this.svg.classList.add("drag");
@@ -218,9 +277,11 @@ export class Twin {
   };
 
   private draw(): void {
-    const W = this.stage.clientWidth, H = this.stage.clientHeight;
+    const W = this.view.clientWidth, H = this.view.clientHeight;
     if (W < 40 || H < 40) return;
-    const sh = this.shape, f = this.frame, cam = camera(W, H, this.az, sh), shade = shader(f);
+    if (this.plan) return this.drawPlan(W, H);
+    const sh = this.shape, f = this.frame, cam = (this.cam = camera(W, H, this.az, sh)), shade = shader(f);
+    const xray = this.markers.length > 0;
     const out: string[] = [];
     const pts = (a: P3[]) => a.map((p) => cam.P(p[0], p[1], p[2]).map((v) => v.toFixed(1)).join(",")).join(" ");
     const poly = (a: P3[], fill: string, extra = "") => out.push(`<polygon points="${pts(a)}" fill="${fill}" ${extra}/>`);
@@ -258,7 +319,7 @@ export class Twin {
     const xs = sh.ring.map((p) => p[0]), x1 = Math.max(...xs), my = cy, mx = x1 + (px1 - x1) * 0.45;
     const a0 = cam.P(px1, my, 0.02), a1 = cam.P(x1, my, 0.02), cable = `M${a0[0].toFixed(1)},${a0[1].toFixed(1)}L${a1[0].toFixed(1)},${a1[1].toFixed(1)}`;
     out.push(`<path d="${cable}" fill="none" stroke="var(--ink4)" stroke-width="1.5"/>`);
-    const g = f?.gridKw ?? 0;
+    const g = f?.quiet ? 0 : f?.gridKw ?? 0;
     if (Math.abs(g) > 0.02) out.push(`<path class="tw-flow${g < 0 ? " rev" : ""}" d="${cable}" stroke="${g < 0 ? "var(--sol)" : "var(--ink2)"}" stroke-width="${(1.2 + 3.2 * Math.min(1, Math.abs(g) / 4.5)).toFixed(1)}"/>`);
     const u = Math.max(0.25, (px1 - px0) / 60);
     const box = prism([[mx - u, my - u * 0.7], [mx + u, my - u * 0.7], [mx + u, my + u * 0.7], [mx - u, my + u * 0.7]], 0, u * 3);
@@ -313,20 +374,20 @@ export class Twin {
       for (const fc of faces) if (!cam.vis(fc.n)) poly(fc.pts, MAT.roof, `fill-opacity=".45" ${edge} stroke-opacity=".7"`);
       for (const fc of faces) {
         if (!cam.vis(fc.n)) continue;
-        poly(fc.pts, shade(fc.n, "#242427", "#9a9892"), `fill-opacity=".66" ${edge}`);
+        poly(fc.pts, shade(fc.n, "#242427", "#9a9892"), `fill-opacity="${xray ? 0.2 : 0.66}" ${edge}`);
         if (fc.south && f?.hasSolar) panelMid = drawPanels(sh, poly, panelFill, panelAttr);
       }
       if (f?.hasSolar && panelMid === null) panelMid = southPanelMid(sh);
     } else {
       const lid = sh.ring.map((p) => [p[0], p[1], sh.top] as P3);
-      poly(lid, shade([0, 0, 1], "#242427", "#8f8d87"), `fill-opacity=".5" ${edge}`);
+      poly(lid, shade([0, 0, 1], "#242427", "#8f8d87"), `fill-opacity="${xray ? 0.18 : 0.5}" ${edge}`);
       if (f?.hasSolar) panelMid = drawFlatPanels(sh, poly, panelFill, panelAttr);
     }
     if (!meterBehind) meter();
 
     /* sun → house */
     const zTop = strata.length ? strata[strata.length - 1].z1 : 0;
-    if (f && f.prodKw > 0.02 && panelMid !== null) {
+    if (f && !f.quiet && f.prodKw > 0.02 && panelMid !== null) {
       const pm: P3 = panelMid, a = cam.P(pm[0], pm[1], pm[2]), b = cam.P(cx, cy, zTop + 0.05);
       out.push(`<path class="tw-flow" d="M${a[0].toFixed(1)},${a[1].toFixed(1)}L${b[0].toFixed(1)},${b[1].toFixed(1)}" stroke="var(--sol)" stroke-width="${(1.4 + 4 * Math.min(1, f.prodKw / 1.6)).toFixed(1)}"/>`);
     }
@@ -337,13 +398,63 @@ export class Twin {
       out.push(`<polygon points="${pts(n.ring.map((p) => [p[0], p[1], n.height] as P3))}" fill="none" stroke="${MAT.nbEdge}" stroke-opacity=".55" stroke-width=".7" stroke-dasharray="3 3"/>`);
     }
 
+    out.push(this.markerSVG(cam, null));
     this.svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
     this.svg.innerHTML = out.join("");
     this.labels(W, cam, sh, f, refPt, over, zOf);
   }
 
+  /** Top-down plan: plate, neighbours, footprint, the markers of one level. */
+  private drawPlan(W: number, H: number): void {
+    const sh = this.shape, cam = (this.cam = camera(W, H, 0, sh, Math.PI / 2)), out: string[] = [];
+    const pts = (a: P2[]) => a.map((p) => cam.P(p[0], p[1], 0).map((v) => v.toFixed(1)).join(",")).join(" ");
+    const [px0, py0, px1, py1] = sh.plate;
+    out.push(`<polygon points="${pts([[px0, py0], [px1, py0], [px1, py1], [px0, py1]])}" fill="${MAT.plate}"/>`);
+    sh.neighbors.forEach((n) => out.push(`<polygon points="${pts(n.ring)}" fill="${MAT.nbTop}" fill-opacity=".55" stroke="${MAT.nbEdge}" stroke-opacity=".6" stroke-width=".7"/>`));
+    out.push(`<polygon points="${pts(sh.ring)}" fill="${MAT.floor}" stroke="${MAT.edge}" stroke-width="1.6" stroke-linejoin="round"/>`);
+    out.push(`<polygon points="${pts(inset(sh.ring, 0.25))}" fill="none" stroke="${MAT.edge}" stroke-opacity=".35" stroke-width=".8"/>`);
+    const n = cam.P(px1 - 1.2, py1 - 1.2, 0);
+    out.push(`<text x="${n[0].toFixed(1)}" y="${(n[1] + 4).toFixed(1)}" text-anchor="middle" class="tw-n">N</text>`);
+    out.push(this.markerSVG(cam, this.plan!.level));
+    this.svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    this.svg.innerHTML = out.join("");
+    this.labs.innerHTML = "";
+    this.renderLegend(null);
+  }
+
+  /** Device dots (and camera view cones); in the plan, other levels are faded. */
+  private markerSVG(cam: Cam, level: number | null): string {
+    const out: string[] = [];
+    for (const m of this.markers) {
+      const other = level != null && m.level !== level, z = level != null ? 0 : this.levelZ(m.level) + 0.3;
+      const op = other ? 0.25 : 1, p = cam.P(m.x, m.y, z);
+      if (m.angle != null && !other) {
+        const a = (m.angle * Math.PI) / 180, R = 3.4, w = (30 * Math.PI) / 180;
+        const q1 = cam.P(m.x + R * Math.cos(a - w), m.y + R * Math.sin(a - w), z), q2 = cam.P(m.x + R * Math.cos(a + w), m.y + R * Math.sin(a + w), z);
+        out.push(`<path d="M${p[0].toFixed(1)},${p[1].toFixed(1)}L${q1[0].toFixed(1)},${q1[1].toFixed(1)}L${q2[0].toFixed(1)},${q2[1].toFixed(1)}Z" class="tw-cone"/>`);
+      }
+      out.push(`<g class="tw-mk ${m.tone}" opacity="${op}"><title>${esc(m.label)}</title><circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="${level != null ? 6 : 4.5}"/></g>`);
+    }
+    return out.join("");
+  }
+
+  /** Narrow stage: the numbers move to a legend under the building. Always: probable consumers. */
+  private renderLegend(f: TwinFrame | null): void {
+    const items: string[] = [];
+    if (f && !f.quiet) {
+      if (f.hasSolar) items.push(`<span class="${f.prodKw >= 0.03 ? "sol" : ""}"><em>Soleil</em>${kw(f.prodKw)}</span>`);
+      if (Math.abs(f.gridKw) > 0.02) items.push(`<span><em>${f.gridKw >= 0 ? "Réseau" : "Export"}</em>${kw(Math.abs(f.gridKw))}</span>`);
+      if (f.refKw != null) items.push(`<span class="ref"><em>${esc(f.refLabel ?? "An dernier")}</em>${kw(f.refKw)}</span>`);
+      if (f.consKw != null && f.refKw != null && f.consKw > f.refKw * 1.3 + 0.3) items.push(`<span class="alr">+${kw(f.consKw - f.refKw)}</span>`);
+    }
+    const cons = this.consumers.map((c) => `<span class="tw-c${c.active ? " on" : ""}" title="${esc(c.note)}"><i></i>${esc(c.label)}${c.kw != null ? ` <b>${kw(c.kw)}</b>` : ""}</span>`);
+    this.leg.innerHTML = `${items.length ? `<div class="tw-nums">${items.join("")}</div>` : ""}${cons.length ? `<div class="tw-cons">${cons.join("")}</div>` : ""}`;
+  }
+
   private labels(W: number, cam: Cam, sh: Shape, f: TwinFrame | null, refPt: P2 | null, over: boolean, zOf: (k: number) => number): void {
-    if (!f || W < 520) {
+    const narrow = W < 520;
+    this.renderLegend(narrow ? f : null);
+    if (!f || narrow || f.quiet) {
       this.labs.innerHTML = "";
       return;
     }
@@ -355,7 +466,7 @@ export class Twin {
     if (Math.abs(f.gridKw) > 0.02) html.push(`<div class="tw-lab${right ? "" : " r"}" style="left:${(gp[0] + (right ? 10 : -10)).toFixed(0)}px;top:${(gp[1] + 2).toFixed(0)}px">${kw(Math.abs(f.gridKw))} <span>${f.gridKw >= 0 ? "réseau" : "export"}</span></div>`);
     if (refPt) {
       const flip = refPt[0] + 140 > W;
-      html.push(`<div class="tw-lab ref${flip ? " r" : ""}" style="left:${(refPt[0] + (flip ? -10 : 10)).toFixed(0)}px;top:${refPt[1].toFixed(0)}px">${kw(f.refKw)} <span>an dernier</span></div>`);
+      html.push(`<div class="tw-lab ref${flip ? " r" : ""}" style="left:${(refPt[0] + (flip ? -10 : 10)).toFixed(0)}px;top:${refPt[1].toFixed(0)}px">${kw(f.refKw)} <span>${esc((f.refLabel ?? "an dernier").toLowerCase())}</span></div>`);
     }
     if (over && f.consKw != null && f.refKw != null) {
       const [cx, cy] = centroid(sh.ring), p = cam.P(cx, cy, zOf(f.consKw));

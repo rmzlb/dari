@@ -10,7 +10,7 @@ import { NetworkPage } from "./network";
 import { SettingsPage } from "./settings";
 import { Shell } from "./shell";
 import {
-  emit, hasPrimaryAccess, isPrimary, loadCameras, loadHa, loadHomes, loadTariffs, loadWeather, S, SECTIONS, subscribe, type Page, type Section,
+  emit, hasPrimaryAccess, isPrimary, loadCameras, loadHa, loadHomes, loadMembers, loadPlacements, loadTariffs, loadWeather, S, SECTIONS, subscribe, type Page, type Section,
 } from "./store";
 import type { TelemetrySnapshot } from "./types";
 
@@ -102,6 +102,8 @@ async function start(): Promise<void> {
   loadHa();
   loadWeather();
   loadTariffs();
+  loadMembers();
+  loadPlacements();
   const invTok = qs.get("invite");
   if (invTok) void shell.openInvite(invTok);
 }

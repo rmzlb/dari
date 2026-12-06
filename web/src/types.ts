@@ -85,10 +85,6 @@ export interface HomePublic {
 export interface Building { ring: [number, number][]; height_m: number; levels: number | null; usage: string; area_m2: number; dist_m: number; }
 export interface HomeModel { ring: [number, number][]; height_m: number; levels: number | null; usage: string; neighbors: Building[]; source: string; }
 export interface ModelLookup { point: { label: string; city: string; lat: number; lon: number; score: number }; buildings: Building[]; suggested: number | null; }
-export interface HeatmapResponse {
-  days: { date: string; label: string; is_today: boolean; cons_kwh: number; prod_kwh: number; hours: { cons_kw: number | null; prod_kw: number | null; is_future: boolean; is_now: boolean }[] }[];
-  peak_thr_kw: number; busiest_hour: [number, number] | null; quietest_hour: [number, number] | null;
-}
 export interface HomeMember { home_id: string; email: string; role: string; added_at: number; }
 export interface AppSettings {
   tariff_mode: string; tariff_provider?: string; power_kva?: number; auto_sync_tariff?: boolean; price_hp_eur: number; price_hc_eur: number; hc_start_hour: number; hc_end_hour: number;
@@ -151,6 +147,8 @@ export interface Comparison {
   b_full: Totals;
   cmp: { a_cons: number; b_cons: number; a_prod: number; b_prod: number; coverage: number; since: string | null };
   buckets: CompareBucket[];
+  forecast?: { cons_kwh: number; cost_eur: number } | null;
+  temp_a?: number | null; temp_b?: number | null;
 }
 export interface EnergySummary {
   available: boolean; now: number; data_start: string | null;
@@ -161,9 +159,33 @@ export interface EnergySummary {
 export interface SeriesPoint {
   ts: number; label: string; cons_kwh: number; prod_kwh: number; import_kwh: number; export_kwh: number;
   max_kw: number; cost_eur: number; saved_eur: number; hours: number;
+  normal_kwh?: number | null;
 }
 export interface Series {
   available: boolean; step: "5m" | "1h" | "1d" | "1mo"; step_hours: number; from: number; to: number;
   points: SeriesPoint[]; totals: Totals; data_start: number | null; data_end: number | null;
 }
 export interface Unavailable { available: false; }
+
+/* ── Habits, episodes, probable appliances ──────────────────────── */
+export interface HeatCol {
+  key: string; ts: number; label: string; kw: (number | null)[]; normal: (number | null)[];
+  kwh: number; normal_kwh: number | null; cost_eur: number; extra_eur: number;
+}
+export interface Heatmap { unit: "day" | "month"; cols: HeatCol[]; scale_kw: number; dev_kw: number; }
+export type EpisodeKind = "heating" | "continuous" | "ev" | "unusual";
+export interface Episode {
+  start: number; end: number; ongoing: boolean; excess_kwh: number; excess_eur: number; mean_kw: number;
+  night_share: number; probable: EpisodeKind; label: string | null; temp_delta: number | null;
+}
+export type UsageKey = "base" | "unusual" | "heating" | "cooling" | "rest";
+export interface Usage { key: UsageKey; kwh: number; eur: number; }
+export interface Insights {
+  available: boolean; heatmap: Heatmap; episodes: Episode[]; usage: Usage[];
+  model: { base_kwh: number; heat: number; cool: number; days: number } | null;
+}
+export type LoadKey = "ev" | "water" | "kettle" | "microwave" | "cooking" | "washing" | "dryer" | "heater" | "ac" | "unknown";
+export interface SeenLoad { key: LoadKey; count: number; kwh: number; eur: number; kw: number; last: number; active: boolean; }
+export interface LoadsReport { available: boolean; from: number; to: number; seen: SeenLoad[]; episode: Episode | null; base_kw: number | null; }
+export type PlaceKind = "lan" | "camera" | "ha";
+export interface Placement { kind: PlaceKind; key: string; level: number; x: number | null; y: number | null; angle: number | null; owner: string; }

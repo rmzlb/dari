@@ -1,6 +1,7 @@
 /* Domotique: live control + 1,200+ searchable Home Assistant brands with official French wizards. */
 import { getJSON, homeApi, send } from "./api";
 import { HaFlow } from "./ha-flow";
+import { pinButton, PlaceTwin } from "./place";
 import { activeHa, activeHome, canManage, loadHa, S, type Page, type Topic } from "./store";
 import type { HaEntity, HaOverview } from "./types";
 import { esc, ic, nf, say } from "./ui";
@@ -55,6 +56,7 @@ export class DomotiquePage implements Page {
   private catalogLoaded = false;
   private cat: CatFilter = "popular";
   private query = "";
+  private pt: PlaceTwin | null = null;
 
   mount(root: HTMLElement): void {
     this.root = root;
@@ -70,9 +72,11 @@ export class DomotiquePage implements Page {
           <button type="button" class="btn sm" data-act="refresh">${ic("refresh", 13)} Actualiser</button>
         </div>
       </div>
+      <div class="dm-twin" data-b="twin"></div>
       <span class="msg" data-b="msg"></span>
       <div data-b="body"></div>
     </div>`;
+    this.pt = new PlaceTwin(root.querySelector<HTMLElement>('[data-b="twin"]')!, "ha");
     root.addEventListener("click", this.onClick);
     root.addEventListener("input", this.onInput);
     void loadHa();
@@ -81,13 +85,16 @@ export class DomotiquePage implements Page {
   }
 
   update(t: Topic): void {
-    if (t === "ha" || t === "homes") this.render();
+    if (t === "ha" || t === "homes" || t === "placements") this.render();
+    if (t === "home" || t === "homes") this.pt?.refresh();
   }
 
   unmount(): void {
     this.root.removeEventListener("click", this.onClick);
     this.root.removeEventListener("input", this.onInput);
     this.flow.destroy();
+    this.pt?.destroy();
+    this.pt = null;
   }
 
   private set(key: string, html: string): void {
@@ -110,6 +117,8 @@ export class DomotiquePage implements Page {
       this.set("sub", "Connexion au moteur domotique intégré…");
       return;
     }
+    const tone = (x: HaEntity): "on" | "off" | "alert" => (x.domain === "lock" ? (x.state === "locked" ? "on" : "alert") : x.state === "off" || x.state === "unavailable" ? "off" : "on");
+    this.pt?.setItems([...ha.climates, ...ha.locks, ...ha.switches_lights, ...ha.sensors].map((x) => ({ key: x.entity_id, label: x.name, tone: tone(x) })));
     const modeLbl = ha.is_builtin_hub
       ? `Moteur intégré Home Assistant ${ha.version ?? ""} · isolé sur ${h?.name ?? "cette maison"}`
       : `Home Assistant externe (${ha.ha_url}) · ${ha.version ?? ""}`;
@@ -117,7 +126,7 @@ export class DomotiquePage implements Page {
 
     const lights = ha.switches_lights, on = lights.filter((x) => x.state === "on").length;
     const climate = (c: HaEntity) => `<div class="dv">
-      <div class="dv-top"><b>${esc(c.name)}</b><span class="tag${c.state !== "off" ? " on" : ""}">${esc(c.state)}</span></div>
+      <div class="dv-top"><b>${esc(c.name)}</b><span class="tag${c.state !== "off" ? " on" : ""}">${esc(c.state)}</span>${pinButton("ha", c.entity_id, c.name)}</div>
       <div class="dv-val">${c.current_temp != null ? nf(c.current_temp, 1) : "—"}<small>°C${c.target_temp != null ? ` · cible ${nf(c.target_temp, 1)}°` : ""}</small></div>
       ${ctrl && c.target_temp != null ? `<div class="dv-acts">
         <button type="button" class="btn sm" data-temp="${esc(c.entity_id)}|${(c.target_temp - 0.5).toFixed(1)}">− 0,5°</button>
@@ -127,12 +136,12 @@ export class DomotiquePage implements Page {
     </div>`;
 
     const lock = (l: HaEntity) => `<div class="dv">
-      <div class="dv-top"><b>${esc(l.name)}</b><span class="tag${l.state === "locked" ? " on" : ""}">${l.state === "locked" ? "verrouillée" : esc(l.state)}</span></div>
+      <div class="dv-top"><b>${esc(l.name)}</b><span class="tag${l.state === "locked" ? " on" : ""}">${l.state === "locked" ? "verrouillée" : esc(l.state)}</span>${pinButton("ha", l.entity_id, l.name)}</div>
       ${ctrl ? `<div class="dv-acts"><button type="button" class="btn sm${l.state === "locked" ? "" : " pri"}" data-lock="${esc(l.entity_id)}|${l.state === "locked" ? "unlock" : "lock"}">${l.state === "locked" ? "Déverrouiller" : "Verrouiller"}</button></div>` : ""}
     </div>`;
 
-    const sw = (x: HaEntity) => `<button type="button" class="sw${x.state === "on" ? " on" : ""}" ${ctrl ? `data-toggle="${esc(x.domain)}|${esc(x.entity_id)}"` : "disabled"} aria-pressed="${x.state === "on"}">
-      ${ic(x.domain === "light" ? "bulb" : "plug", 15)}<span>${esc(x.name)}</span><small>${x.state === "on" ? (x.brightness_pct != null ? `${x.brightness_pct} %` : "on") : "off"}</small></button>`;
+    const sw = (x: HaEntity) => `<span class="sw-w"><button type="button" class="sw${x.state === "on" ? " on" : ""}" ${ctrl ? `data-toggle="${esc(x.domain)}|${esc(x.entity_id)}"` : "disabled"} aria-pressed="${x.state === "on"}">
+      ${ic(x.domain === "light" ? "bulb" : "plug", 15)}<span>${esc(x.name)}</span><small>${x.state === "on" ? (x.brightness_pct != null ? `${x.brightness_pct} %` : "on") : "off"}</small></button>${pinButton("ha", x.entity_id, x.name)}</span>`;
 
     const hasEntities = ha.climates.length + ha.locks.length + lights.length + ha.sensors.length > 0;
     const entitiesHtml = hasEntities ? `
@@ -141,8 +150,10 @@ export class DomotiquePage implements Page {
         <div class="zone"><div class="dt-h"><span class="cap">Lumières et prises</span><span class="cap">${on} / ${lights.length}</span></div>
           <div class="sws">${lights.map(sw).join("") || `<span class="empty">Aucune</span>`}</div></div>
         <div class="zone"><div class="dt-h"><span class="cap">Capteurs</span><span class="cap">${ha.sensors.length}</span></div>
-          <div class="rows">${ha.sensors.slice(0, 40).map((s) => `<div class="row"><span class="nm">${esc(s.name)}</span><b class="m">${esc(s.state)}${s.unit ? ` ${esc(s.unit)}` : ""}</b></div>`).join("") || `<span class="empty">Aucun</span>`}</div></div>
-      </div>` : "";
+          <div class="rows">${ha.sensors.slice(0, 40).map((s) => `<div class="row"><span class="nm">${esc(s.name)}</span><b class="m">${esc(s.state)}${s.unit ? ` ${esc(s.unit)}` : ""}</b>${pinButton("ha", s.entity_id, s.name)}</div>`).join("") || `<span class="empty">Aucun</span>`}</div></div>
+      </div>` : ha.reachable ? `<div class="lit dm-empty"><span class="cap">${ic("plug", 13)} Rien de connecté à ${esc(h?.name ?? "cette maison")}</span>
+        <b>Le moteur Home Assistant est prêt : il attend vos appareils.</b>
+        <span class="s">Ajoutez une marque ci-dessous : thermostats, températures, prises et serrures apparaîtront ici et sur la maquette, où vous pourrez les placer.</span></div>` : "";
 
     this.set("body", `
       ${entitiesHtml}
@@ -255,6 +266,8 @@ export class DomotiquePage implements Page {
 
   private onClick = async (e: Event) => {
     const t = e.target as HTMLElement;
+    const pin = t.closest<HTMLElement>("[data-place]");
+    if (pin) return this.pt?.arm(pin.dataset.place!);
     const catBtn = t.closest<HTMLButtonElement>("[data-cat]");
     if (catBtn) {
       this.cat = catBtn.dataset.cat as CatFilter;

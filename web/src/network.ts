@@ -1,6 +1,7 @@
 /* Network page: devices online and unknown ones first, throughput lanes, then devices, journal and box details. */
 import { getJSON, send } from "./api";
 import { alpha, axisLabel, mountChart, palette, tipRow, tooltip, type Chart } from "./charts";
+import { ownerBadge, pinButton, PlaceTwin } from "./place";
 import { activeHa, canManage, canManagePrimary, emit, isPrimary, loadHa, S, type Page, type Topic } from "./store";
 import type { FreeboxHost, NetPoint, TelemetrySnapshot } from "./types";
 import { ago, esc, hm, ic, nf, say } from "./ui";
@@ -25,19 +26,21 @@ export class NetworkPage implements Page {
   private filter: Filter = "active";
   private search = "";
   private timer = 0;
+  private pt: PlaceTwin | null = null;
 
   mount(root: HTMLElement): void {
     this.root = root;
     if (!isPrimary()) return this.mountSecondary();
     root.innerHTML = `
       <section class="nw">
-        <div class="nw-top">
+        <div class="en-top">
           <div class="en-hero">
             <div class="cap" data-b="hcap">Réseau</div>
             <div class="hero" data-b="hero"><span class="na">—</span></div>
             <div class="stats" data-b="stats"></div>
           </div>
-          <div data-b="alert"></div>
+          <div class="en-twin" data-b="twin"></div>
+          <div class="en-gaps" data-b="alert"></div>
         </div>
         <div class="zone nw-chart">
           <div class="hx-h"><span class="cap">Activité</span>
@@ -63,6 +66,7 @@ export class NetworkPage implements Page {
         <div class="zone nw-ports"><div class="dt-h"><span class="cap">Switch</span></div><div class="ports" data-b="ports"></div></div>
       </section>`;
     this.chart = mountChart(root.querySelector<HTMLElement>('[data-b="chart"]')!);
+    this.pt = new PlaceTwin(root.querySelector<HTMLElement>('[data-b="twin"]')!, "lan");
     root.addEventListener("click", this.onClick);
     root.querySelector<HTMLInputElement>('[data-b="search"]')!.addEventListener("input", (e) => {
       this.search = (e.target as HTMLInputElement).value.trim().toLowerCase();
@@ -77,14 +81,16 @@ export class NetworkPage implements Page {
 
   update(t: Topic): void {
     if (t === "query") this.applyQuery();
-    if (t === "snap" && isPrimary()) this.render();
+    if ((t === "snap" || t === "placements" || t === "members") && isPrimary()) this.render();
     if (t === "ha" && !isPrimary()) this.renderSecondary();
+    if (t === "homes" || t === "home") this.pt?.refresh();
   }
 
   unmount(): void {
     clearInterval(this.timer);
     this.chart?.dispose();
-    this.chart = null;
+    this.pt?.destroy();
+    this.chart = this.pt = null;
     this.root.removeEventListener("click", this.onClick);
   }
 
@@ -113,6 +119,8 @@ export class NetworkPage implements Page {
 
   private onClick = async (e: Event) => {
     const t = e.target as HTMLElement;
+    const pin = t.closest<HTMLElement>("[data-place]");
+    if (pin) return this.pt?.arm(pin.dataset.place!);
     const r = t.closest<HTMLElement>("[data-range]");
     if (r) {
       this.range = r.dataset.range as "1h" | "24h";
@@ -200,6 +208,7 @@ export class NetworkPage implements Page {
     this.renderAlert(snap, offline);
     this.renderDevices(snap);
     this.renderSide(snap);
+    this.pt?.setItems(hosts.map((h) => ({ key: h.mac, label: label(h), tone: !h.trusted ? "alert" : h.active ? "on" : "off" })));
   }
 
   private renderAlert(snap: TelemetrySnapshot, offline: boolean): void {
@@ -237,7 +246,7 @@ export class NetworkPage implements Page {
       const link = h.link_type ? `${esc(h.link_type)}${h.signal_dbm != null ? ` · ${h.signal_dbm} dBm` : ""}` : "—";
       return `<div class="tr ${st}" title="${esc(h.mac)}">
         <i class="dot"></i>
-        <span class="nm"><b>${esc(label(h))}</b><small>${esc(h.vendor || (h.is_private_mac ? "MAC privée" : ""))}</small></span>
+        <span class="nm"><span class="nm-l"><b>${esc(label(h))}</b>${ownerBadge("lan", h.mac)}${pinButton("lan", h.mac, label(h))}</span><small>${esc(h.vendor || (h.is_private_mac ? "MAC privée" : ""))}</small></span>
         <span class="m c-link">${link}</span>
         <span class="m c-ip">${esc(h.ip || "—")}</span>
         <span class="m c-act">${h.active ? "en ligne" : ago(h.last_seen, snap.ts)}</span>
@@ -266,12 +275,14 @@ export class NetworkPage implements Page {
   private mountSecondary(): void {
     this.root.innerHTML = `
       <section class="nw">
-        <div class="nw-top">
+        <div class="en-top">
           <div class="en-hero"><div class="cap" data-b="hcap">Présence</div><div class="hero" data-b="hero"><span class="na">—</span></div></div>
-          <div data-b="side"></div>
+          <div class="en-twin" data-b="twin"></div>
+          <div class="en-gaps" data-b="side"></div>
         </div>
         <div class="zone"><div class="dt-h"><span class="cap">Traceurs Home Assistant</span></div><div class="rows" data-b="trackers"></div></div>
       </section>`;
+    this.pt = new PlaceTwin(this.root.querySelector<HTMLElement>('[data-b="twin"]')!, "lan");
     this.timer = window.setInterval(() => loadHa(), 30_000);
     this.renderSecondary();
   }

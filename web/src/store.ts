@@ -1,12 +1,12 @@
 /* App state shared by the shell and the pages, with a tiny topic bus. */
 import { getJSON, homeApi } from "./api";
 import type {
-  AccessEmailsResponse, CamerasOverview, CreTariffCatalog, HaOverview, HomeMember, HomePublic, TelemetrySnapshot, WeatherData,
+  AccessEmailsResponse, CamerasOverview, CreTariffCatalog, HaOverview, HomeMember, HomePublic, Placement, TelemetrySnapshot, WeatherData,
 } from "./types";
 
 export type Section = "energy" | "network" | "cameras" | "domotique" | "settings";
 export const SECTIONS: Section[] = ["energy", "network", "cameras", "domotique", "settings"];
-export type Topic = "snap" | "sse" | "homes" | "home" | "ha" | "weather" | "members" | "cameras" | "access" | "tariffs" | "query";
+export type Topic = "snap" | "sse" | "homes" | "home" | "ha" | "weather" | "members" | "cameras" | "access" | "tariffs" | "query" | "placements";
 
 export const S = {
   section: "energy" as Section,
@@ -25,6 +25,8 @@ export const S = {
   tariffs: null as CreTariffCatalog | null,
   /** Device search handed from ⌘K to the network page. */
   netQuery: "",
+  /** Where devices sit on the plan of the active home, and who they belong to. */
+  placements: [] as Placement[],
 };
 
 const listeners = new Set<(t: Topic) => void>();
@@ -125,15 +127,25 @@ export async function loadTariffs(): Promise<void> {
   }
 }
 
+export async function loadPlacements(id = S.homeId): Promise<void> {
+  const r = await getJSON<Placement[]>(homeApi(id, "/placements"));
+  if (Array.isArray(r) && id === S.homeId) {
+    S.placements = r;
+    emit("placements");
+  }
+}
+
 export function switchHome(id: string): void {
   if (id === S.homeId) return;
   S.homeId = id;
   S.members = [];
+  S.placements = [];
   localStorage.setItem("maison_home_id", id);
   emit("home");
   loadMembers(id);
   loadHa(id);
   loadWeather(id);
+  loadPlacements(id);
 }
 
 export interface Page {

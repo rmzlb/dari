@@ -1,16 +1,34 @@
 /* Energy page: live reading next to the twin, deviations vs last year, then history, comparator and detail. */
 import { getJSON, homeApi } from "./api";
 import { Comparator } from "./compare";
-import { detailSkeleton, renderDetail, renderHeat } from "./energy-detail";
+import { detailSkeleton, renderDetail } from "./energy-detail";
 import { sunPosition, type P3 } from "./geometry";
-import { HistoryExplorer, type HoverPoint } from "./history";
-import { activeHa, activeHome, activeWeather, isPrimary, loadHa, S, type Page, type Topic } from "./store";
-import { modelFromHome, Twin } from "./twin";
-import type { Comparison, EnergySummary, HeatmapResponse, Metric, Unit } from "./types";
-import { chip, dayShort, delta, esc, fullDate, hm, ic, isoDay, kwh, nf } from "./ui";
+import { EPISODE_LABEL, HistoryExplorer, type HoverInfo } from "./history";
+import { activeHa, activeHome, activeWeather, canManage, isPrimary, loadHa, S, type Page, type Topic } from "./store";
+import { modelFromHome, Twin, type TwinConsumer } from "./twin";
+import type { Comparison, EnergySummary, LoadKey, LoadsReport, Metric, Unit } from "./types";
+import { ago, chip, dayMonth, delta, esc, eur, hm, ic, isoDay, kwh, nf } from "./ui";
 
 const UNIT_CAP: Record<Unit, string> = { day: "Jour", week: "Semaine", month: "Mois", year: "Année" };
 const NIGHT: { alt: number; dir: P3 } = { alt: -90, dir: [0, 0, 1] };
+const LOAD_LABEL: Record<LoadKey, string> = {
+  ev: "Recharge voiture", water: "Chauffe-eau", kettle: "Bouilloire", microwave: "Micro-ondes", cooking: "Plaques · four",
+  washing: "Lave-linge · vaisselle", dryer: "Sèche-linge", heater: "Radiateur", ac: "Clim", unknown: "Non identifié",
+};
+
+/** At most three probable consumers: the ongoing unusual episode, appliances on now, then the biggest of 48 h. */
+function consumers(r: LoadsReport, now: number): TwinConsumer[] {
+  const out: TwinConsumer[] = [];
+  const e = r.episode;
+  if (e) out.push({ label: e.label || EPISODE_LABEL[e.probable].replace(" probable", ""), kw: e.mean_kw, active: true, note: `+${eur(e.excess_eur)} au-dessus des habitudes depuis le ${dayMonth(e.start)}` });
+  const skip = (k: LoadKey) => !!e && e.probable === "heating" && k === "heater";
+  r.seen.filter((x) => x.active && !skip(x.key)).forEach((x) => out.push({ label: LOAD_LABEL[x.key], kw: x.kw, active: true, note: "en marche" }));
+  r.seen.filter((x) => !x.active && !skip(x.key) && x.kwh >= 0.1).forEach((x) => out.push({
+    label: LOAD_LABEL[x.key], kw: x.kw, active: false,
+    note: `${x.count} fois en 48 h · ${kwh(x.kwh)} kWh · ${eur(x.eur)} · dernier ${ago(x.last, now)}`,
+  }));
+  return out.slice(0, 3);
+}
 
 function power(w: number | null | undefined): { n: string; u: string } {
   if (w == null || !Number.isFinite(w)) return { n: "—", u: "" };
@@ -34,7 +52,7 @@ export class EnergyPage implements Page {
   private cmp: Comparator | null = null;
   private summary: EnergySummary | null = null;
   private metric: Metric = "cons";
-  private hover: HoverPoint | null = null;
+  private hover: HoverInfo | null = null;
   private timers: number[] = [];
   private primary = true;
 
@@ -67,13 +85,13 @@ export class EnergyPage implements Page {
     root.addEventListener("click", this.onClick);
     if (this.primary) {
       const id = S.homeId;
-      this.hist = new HistoryExplorer(root.querySelector<HTMLElement>('[data-b="hist"]')!, id, (h) => this.onHover(h));
+      this.hist = new HistoryExplorer(root.querySelector<HTMLElement>('[data-b="hist"]')!, id, (h) => this.onHover(h), canManage());
       this.cmp = new Comparator(root.querySelector<HTMLElement>('[data-b="cmp"]')!, id, isoDay(Date.now() / 1000), (m) => this.setMetric(m));
       this.setMetric(this.metric);
       this.loadSummary();
-      this.loadHeat();
+      this.loadLoads();
       this.timers.push(window.setInterval(() => { this.loadSummary(); this.hist?.refreshIfLive(); }, 300_000));
-      this.timers.push(window.setInterval(() => this.loadHeat(), 600_000));
+      this.timers.push(window.setInterval(() => this.loadLoads(), 60_000));
     } else {
       this.timers.push(window.setInterval(() => loadHa(), 30_000));
     }
@@ -120,12 +138,12 @@ export class EnergyPage implements Page {
     this.renderLive();
   }
 
-  private async loadHeat(): Promise<void> {
-    const h = await getJSON<HeatmapResponse>("/api/heatmap");
-    if (this.twin) renderHeat(this.root, h);
+  private async loadLoads(): Promise<void> {
+    const r = await getJSON<LoadsReport>(homeApi(S.homeId, "/energy/loads"));
+    if (r?.available && this.twin) this.twin.setConsumers(consumers(r, Date.now() / 1000));
   }
 
-  private onHover(h: HoverPoint | null): void {
+  private onHover(h: HoverInfo | null): void {
     this.hover = h;
     this.renderLive();
   }
@@ -177,24 +195,20 @@ export class EnergyPage implements Page {
     });
   }
 
-  private renderHover(h: HoverPoint): void {
-    const { p, o, step } = h, hours = Math.max(p.hours, 1e-6);
-    const mid = step === "1d" ? p.ts + 12 * 3600 : step === "1mo" ? p.ts + 15 * 86400 : p.ts + (hours * 3600) / 2;
-    const title = step === "1mo" ? new Intl.DateTimeFormat("fr-FR", { month: "long", year: "numeric", timeZone: "Europe/Paris" }).format(p.ts * 1000)
-      : step === "1d" ? fullDate(p.ts) : `${dayShort(p.ts)} · ${hm(p.ts)}`;
-    const cons = (p.cons_kwh / hours) * 1000, prod = (p.prod_kwh / hours) * 1000, net = ((p.import_kwh - p.export_kwh) / hours) * 1000;
-    const ref = o ? (o.cons_kwh / Math.max(o.hours, 1e-6)) * 1000 : null;
-    this.set("hcap", `Moyenne · ${esc(title)}`);
+  private renderHover(h: HoverInfo): void {
+    const cons = h.consKw == null ? null : h.consKw * 1000, prod = h.prodKw * 1000, net = h.netKw * 1000;
+    const ref = h.refKw == null ? null : h.refKw * 1000;
+    this.set("hcap", esc(h.title));
     this.set("hero", heroPower(cons));
     this.set("stats", [
       stat("Soleil", prod, prod >= 30 ? "sol" : ""),
       stat(net < 0 ? "Export" : "Réseau", Math.abs(net), net < -30 ? "sol" : ""),
-      `<div class="st-i"><span class="cap">Énergie</span><b>${kwh(p.cons_kwh)}<small>kWh</small></b></div>`,
-      stat("Il y a un an", ref, "ref", ref != null ? chip(delta(cons, ref, "cons")) : ""),
+      `<div class="st-i"><span class="cap">Énergie</span><b>${h.energyKwh == null ? "—" : kwh(h.energyKwh)}<small>kWh</small></b></div>`,
+      stat("Habitude", ref, "ref", ref != null && cons != null ? chip(delta(cons, ref, "cons")) : ""),
     ].join(""));
     this.twin!.setFrame({
-      consKw: cons / 1000, prodKw: prod / 1000, gridKw: net / 1000, talonKw: this.summary?.talon.now_kw ?? null,
-      refKw: ref == null ? null : ref / 1000, capKw: this.capKw(), sun: this.sunAt(mid), hasSolar: this.hasSolar(),
+      consKw: h.consKw, prodKw: h.prodKw, gridKw: h.netKw, talonKw: this.summary?.talon.now_kw ?? null,
+      refKw: h.refKw, capKw: this.capKw(), sun: this.sunAt(h.mid), hasSolar: this.hasSolar(), refLabel: "Habitude",
     });
   }
 
@@ -232,11 +246,15 @@ export class EnergyPage implements Page {
       const lit = k === best, max = Math.max(r.a, r.b, 1e-6);
       const partial = r.c.cmp.coverage > 0 && r.c.cmp.coverage < 0.9;
       const refTxt = r.b > 0.05 ? `${kwh(r.b)} kWh${partial ? " · partiel" : ""}` : "pas de données";
-      return `<button type="button" class="gp ${lit ? "lit" : "zone"}" data-gap="${r.c.unit}" aria-label="Comparer ${UNIT_CAP[r.c.unit]}">
+      const f = cons && r.c.in_progress ? r.c.forecast : null, last = r.c.b_full.cost_eur, diff = f ? f.cost_eur - last : 0;
+      const fTxt = f ? `<span class="s gp-f">≈ ${eur(f.cost_eur)} prévus${last > 0.5 ? ` · <b class="${diff > 0.5 ? "alr" : diff < -0.5 ? "ok" : ""}">${diff >= 0 ? "+" : "−"}${eur(Math.abs(diff))}</b> vs ${esc(r.c.b.start.slice(0, 4))}` : ""}</span>` : "";
+      const temps = r.c.temp_a != null && r.c.temp_b != null ? ` · ${nf(r.c.temp_a, 1)} °C en moyenne contre ${nf(r.c.temp_b, 1)} °C l’an dernier` : "";
+      return `<button type="button" class="gp ${lit ? "lit" : "zone"}" data-gap="${r.c.unit}" aria-label="Comparer ${UNIT_CAP[r.c.unit]}" title="${f ? `Fin de période estimée au rythme des 7 derniers jours : ${kwh(f.cons_kwh)} kWh` : ""}${temps}">
         <span class="gp-t"><span class="cap">${UNIT_CAP[r.c.unit]} <em>${esc(r.c.a.label)}</em></span>${chip(r.d)}</span>
         <b>${kwh(r.total)}<small>kWh</small></b>
         <span class="gp-bar${cons ? "" : " sol"}"><i style="width:${((r.a / max) * 100).toFixed(1)}%"></i>${r.b > 0.05 ? `<u style="left:${((r.b / max) * 100).toFixed(1)}%"></u>` : ""}</span>
         <span class="s">${r.c.in_progress ? "même point " : ""}${esc(r.c.b.label)} · ${refTxt}</span>
+        ${fTxt}
       </button>`;
     }).join(""));
   }
