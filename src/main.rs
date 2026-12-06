@@ -87,6 +87,7 @@ struct AppState {
     http: reqwest::Client,
     cre_tariffs: RwLock<tariffs::CreTariffCatalog>,
     ha_catalog_cache: RwLock<Option<Vec<ha::CatalogItem>>>,
+    ha_import_staging: RwLock<std::collections::HashMap<String, (i64, Vec<serde_json::Value>)>>,
 }
 
 #[derive(Deserialize)]
@@ -199,6 +200,7 @@ async fn main() {
         http,
         cre_tariffs: RwLock::new(cached_cre),
         ha_catalog_cache: RwLock::new(None),
+        ha_import_staging: RwLock::new(std::collections::HashMap::new()),
     });
 
     // Sync saved local cameras into go2rtc on startup
@@ -264,6 +266,8 @@ async fn main() {
         .route("/api/homes/{id}/ha/translations/{handler}", get(api_home_ha_translations))
         .route("/api/homes/{id}/ha/flow/{flow_id}", get(api_home_ha_flow_poll).post(api_home_ha_flow_submit).delete(api_home_ha_flow_abort))
         .route("/api/homes/{id}/ha/integrations/{entry_id}", delete(api_home_ha_delete_integration))
+        .route("/api/homes/{id}/ha/import/preview", post(api_home_ha_import_preview).layer(DefaultBodyLimit::max(64 * 1024 * 1024)))
+        .route("/api/homes/{id}/ha/import/apply", post(api_home_ha_import_apply).layer(DefaultBodyLimit::max(16 * 1024 * 1024)))
         .route("/api/homes/{id}/members", get(api_list_home_members).post(api_add_home_member))
         .route("/api/homes/{id}/members/{email}", axum::routing::put(api_update_home_member).delete(api_remove_home_member))
         .route("/api/homes/{id}/invites", post(api_create_invite))
@@ -1690,4 +1694,109 @@ async fn api_home_ha_flow_poll(
         }
         Err(msg) => Err((StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": msg})))),
     }
+}
+
+
+#[derive(Deserialize)]
+struct HaImportApplyReq {
+    import_id: Option<String>,
+    entry_ids: Option<Vec<String>>,
+    entries: Option<Vec<serde_json::Value>>,
+}
+
+async fn api_home_ha_import_preview(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if !homes::can_manage(&role) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner ou admin requis."}))));
+    }
+    let h = st.db.get_home(&id).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Maison introuvable."})))
+    })?;
+    let (_, _, is_builtin) = resolve_home_ha(&st, &h).await;
+    if !is_builtin {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "L'import direct s'applique au moteur intégré Dari (videz d'abord l'URL HA externe si besoin)."}))));
+    }
+
+    let raw_bytes = body.to_vec();
+    let parsed = tokio::task::spawn_blocking(move || ha::extract_importable_entries(&raw_bytes))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("Tâche interrompue: {e}")}))))?
+        .map_err(|msg| (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": msg}))))?;
+
+    let (entries, skipped_count) = parsed;
+    let preview = ha::build_import_preview(&entries);
+    let now = Utc::now().timestamp();
+    let import_id = format!("imp_{now}_{}", entries.len());
+
+    {
+        let mut staging = st.ha_import_staging.write().await;
+        staging.retain(|_, (ts, _)| now - *ts < 1800);
+        staging.insert(import_id.clone(), (now, entries));
+    }
+
+    Ok(Json(serde_json::json!({
+        "import_id": import_id,
+        "entries": preview,
+        "skipped_count": skipped_count,
+    })))
+}
+
+async fn api_home_ha_import_apply(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<HaImportApplyReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if !homes::can_manage(&role) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner ou admin requis."}))));
+    }
+    let h = st.db.get_home(&id).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Maison introuvable."})))
+    })?;
+    let (url, tok, is_builtin) = resolve_home_ha(&st, &h).await;
+    if !is_builtin {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "L'import s'applique uniquement au moteur intégré Dari."}))));
+    }
+
+    let candidates = if let Some(direct) = req.entries {
+        direct
+    } else if let Some(ref iid) = req.import_id {
+        let mut staging = st.ha_import_staging.write().await;
+        staging
+            .remove(iid)
+            .map(|(_, v)| v)
+            .ok_or_else(|| (StatusCode::GONE, Json(serde_json::json!({"error": "Prévisualisation expirée — rechargez le fichier."}))))?
+    } else {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "import_id ou entries requis."}))));
+    };
+
+    let selected: Option<std::collections::HashSet<String>> = req.entry_ids.map(|v| v.into_iter().collect());
+    let imported = ha::apply_builtin_import(&st.http, &url, &tok, candidates, selected.as_ref())
+        .await
+        .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": msg}))))?;
+
+    let now = Utc::now().timestamp();
+    for item in &imported {
+        let _ = st.db.upsert_home_integration(&ha::HomeIntegration {
+            entry_id: item.entry_id.clone(),
+            home_id: id.clone(),
+            domain: item.domain.clone(),
+            title: item.title.clone(),
+            created_at: now,
+        });
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "total_imported": imported.len(),
+        "imported": imported,
+    })))
 }

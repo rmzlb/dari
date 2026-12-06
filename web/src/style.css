@@ -559,3 +559,18 @@ details.zone > :not(summary) { padding: 0 16px 16px; }
 .fl-spin { width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--ln); border-top-color: var(--tx); animation: flspin 0.7s linear infinite; flex-shrink: 0; }
 @keyframes flspin { to { transform: rotate(360deg); } }
 .fl-ext { align-self: flex-start; }
+
+/* Single-infra HA migration widget in Settings -> Maison */
+.ha-mig { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px dashed var(--line); border-radius: 10px; background: var(--bg2, rgba(255,255,255,0.02)); margin-top: 8px; }
+.ha-mig-hd { display: flex; flex-direction: column; gap: 2px; }
+.ha-mig-hd b { font-size: 13px; }
+.ha-mig-hd small { font-size: 12px; color: var(--muted); line-height: 1.4; }
+.ha-file-btn { width: fit-content; cursor: pointer; }
+.ha-imp-list { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto; margin-top: 4px; }
+.ha-imp-row { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line); cursor: pointer; }
+.ha-imp-row span { display: flex; flex-direction: column; line-height: 1.25; }
+.ha-imp-row b { font-size: 12.5px; }
+.ha-imp-row small { font-size: 11px; color: var(--muted); }
+.ha-adv { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
+.ha-adv summary { cursor: pointer; font-size: 12px; color: var(--muted); user-select: none; }
+.ha-adv[open] summary { margin-bottom: 10px; color: var(--fg); }

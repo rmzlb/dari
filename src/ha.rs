@@ -876,3 +876,292 @@ pub async fn poll_flow(
         .map_err(|e| format!("Réponse HA invalide (HTTP {status}): {e}"))?;
     Ok(v)
 }
+
+
+// ─── One-Click Home Assistant Config Migration (.tar / .tar.gz / core.config_entries) ───
+
+const SKIP_IMPORT_DOMAINS: &[&str] = &[
+    "sun", "analytics", "backup", "go2rtc", "marketplace", "met",
+    "radio_browser", "shopping_list", "google_translate", "hassio",
+    "mobile_app", "onboarding", "cloud", "homeassistant",
+];
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportPreviewItem {
+    pub entry_id: String,
+    pub domain: String,
+    pub title: String,
+    pub source: String,
+    pub already_present: bool,
+    pub icon_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportedEntry {
+    pub entry_id: String,
+    pub domain: String,
+    pub title: String,
+}
+
+pub fn ha_container_name() -> String {
+    std::env::var("HA_CONTAINER_NAME").unwrap_or_else(|_| "maison-ha".to_string())
+}
+
+pub fn ha_config_dir() -> String {
+    std::env::var("HA_CONFIG_DIR").unwrap_or_else(|_| "/var/lib/maison-ha".to_string())
+}
+
+fn read_entries_from_json(bytes: &[u8]) -> Result<Vec<Value>, String> {
+    let v: Value = serde_json::from_slice(bytes)
+        .map_err(|e| format!("JSON core.config_entries invalide: {e}"))?;
+    if let Some(arr) = v.pointer("/data/entries").and_then(|x| x.as_array()) {
+        return Ok(arr.clone());
+    }
+    if let Some(arr) = v.as_array() {
+        return Ok(arr.clone());
+    }
+    Err("Format JSON non reconnu (attendu core.config_entries avec data.entries).".into())
+}
+
+fn find_in_tar<R: std::io::Read>(reader: R, depth: u8) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read;
+    if depth > 2 {
+        return Ok(None);
+    }
+    let mut archive = tar::Archive::new(reader);
+    let entries = archive.entries().map_err(|e| format!("Archive tar invalide: {e}"))?;
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let path_str = match entry.path() {
+            Ok(p) => p.to_string_lossy().replace('\\', "/"),
+            Err(_) => continue,
+        };
+        if path_str.ends_with(".storage/core.config_entries") || path_str == "core.config_entries" {
+            let mut buf = Vec::new();
+            entry.take(16 * 1024 * 1024).read_to_end(&mut buf)
+                .map_err(|e| format!("Lecture core.config_entries: {e}"))?;
+            return Ok(Some(buf));
+        }
+        // Standard HA backup wraps config inside homeassistant.tar.gz
+        if depth == 0 && (path_str.ends_with("homeassistant.tar.gz") || path_str.ends_with("homeassistant.tar")) {
+            let mut inner = Vec::new();
+            entry.take(128 * 1024 * 1024).read_to_end(&mut inner)
+                .map_err(|e| format!("Lecture {path_str}: {e}"))?;
+            if path_str.ends_with(".gz") {
+                let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(&inner));
+                if let Some(found) = find_in_tar(gz, depth + 1)? {
+                    return Ok(Some(found));
+                }
+            } else if let Some(found) = find_in_tar(std::io::Cursor::new(&inner), depth + 1)? {
+                return Ok(Some(found));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Extract user-configured HA entries from raw JSON, `.tar.gz`, or HA `.tar` backup bytes.
+pub fn extract_importable_entries(bytes: &[u8]) -> Result<(Vec<Value>, usize), String> {
+    if bytes.is_empty() {
+        return Err("Fichier vide.".into());
+    }
+    // 1. Direct JSON?
+    let trimmed = bytes.iter().position(|b| !b.is_ascii_whitespace()).map(|i| &bytes[i..]).unwrap_or(&[]);
+    let raw_json = if trimmed.starts_with(b"{") || trimmed.starts_with(b"[") {
+        bytes.to_vec()
+    } else if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        // 2. Gzipped tar (.tar.gz / homeassistant.tar.gz)
+        let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
+        find_in_tar(gz, 0)?
+            .ok_or_else(|| "Aucun fichier .storage/core.config_entries trouvé dans cette archive .tar.gz.".to_string())?
+    } else {
+        // 3. Plain tar (standard HA backup .tar)
+        find_in_tar(std::io::Cursor::new(bytes), 0)?
+            .ok_or_else(|| "Aucun fichier .storage/core.config_entries trouvé dans cette sauvegarde HA (.tar).".to_string())?
+    };
+
+    let all = read_entries_from_json(&raw_json)?;
+    let mut kept = Vec::new();
+    let mut skipped = 0usize;
+    for e in all {
+        let domain = e.get("domain").and_then(|s| s.as_str()).unwrap_or("");
+        let source = e.get("source").and_then(|s| s.as_str()).unwrap_or("");
+        let entry_id = e.get("entry_id").and_then(|s| s.as_str()).unwrap_or("");
+        let disabled = e.get("disabled_by").map(|v| !v.is_null()).unwrap_or(false);
+        if entry_id.is_empty()
+            || domain.is_empty()
+            || SKIP_IMPORT_DOMAINS.contains(&domain)
+            || source == "system"
+            || disabled
+        {
+            skipped += 1;
+            continue;
+        }
+        kept.push(e);
+    }
+    Ok((kept, skipped))
+}
+
+pub fn read_builtin_entry_ids() -> HashSet<String> {
+    let p = format!("{}/.storage/core.config_entries", ha_config_dir());
+    let Ok(bytes) = std::fs::read(&p) else { return HashSet::new(); };
+    let Ok(entries) = read_entries_from_json(&bytes) else { return HashSet::new(); };
+    entries
+        .into_iter()
+        .filter_map(|e| e.get("entry_id").and_then(|s| s.as_str()).map(String::from))
+        .collect()
+}
+
+pub fn build_import_preview(entries: &[Value]) -> Vec<ImportPreviewItem> {
+    let existing = read_builtin_entry_ids();
+    entries
+        .iter()
+        .filter_map(|e| {
+            let entry_id = e.get("entry_id")?.as_str()?.to_string();
+            let domain = e.get("domain")?.as_str()?.to_string();
+            let title = e
+                .get("title")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| domain.clone());
+            let source = e.get("source").and_then(|s| s.as_str()).unwrap_or("user").to_string();
+            let already_present = existing.contains(&entry_id);
+            Some(ImportPreviewItem {
+                icon_url: format!("https://brands.home-assistant.io/_/{domain}/icon.png"),
+                entry_id,
+                domain,
+                title,
+                source,
+                already_present,
+            })
+        })
+        .collect()
+}
+
+/// Safely merge selected config_entries into the built-in Home Assistant container:
+/// stop container (flushes memory to disk) -> backup -> merge -> docker cp -> start -> wait ready.
+pub async fn apply_builtin_import(
+    client: &reqwest::Client,
+    ha_url: &str,
+    ha_token: &str,
+    candidates: Vec<Value>,
+    selected_ids: Option<&HashSet<String>>,
+) -> Result<Vec<ImportedEntry>, String> {
+    let to_import: Vec<Value> = candidates
+        .into_iter()
+        .filter(|e| {
+            let Some(eid) = e.get("entry_id").and_then(|s| s.as_str()) else { return false; };
+            selected_ids.map(|set| set.contains(eid)).unwrap_or(true)
+        })
+        .collect();
+
+    if to_import.is_empty() {
+        return Err("Aucune intégration sélectionnée à importer.".into());
+    }
+
+    let container = ha_container_name();
+    let cfg_path = format!("{}/.storage/core.config_entries", ha_config_dir());
+
+    // 1. Gracefully stop HA container so in-memory config_entries flush cleanly to disk
+    let stop = tokio::process::Command::new("docker")
+        .args(["stop", "-t", "15", &container])
+        .output()
+        .await
+        .map_err(|e| format!("Impossible d'arrêter {container}: {e}"))?;
+    if !stop.status.success() {
+        return Err(format!("docker stop {container} a échoué: {}", String::from_utf8_lossy(&stop.stderr)));
+    }
+
+    // Helper closure-style block so we ALWAYS restart the container even on error
+    let merge_res: Result<Vec<ImportedEntry>, String> = async {
+        let cur_bytes = std::fs::read(&cfg_path)
+            .map_err(|e| format!("Lecture {cfg_path}: {e}"))?;
+        let ts = chrono::Utc::now().timestamp();
+        let bak_path = format!("/tmp/dari-ha-backup-{ts}.json");
+        let _ = std::fs::write(&bak_path, &cur_bytes);
+
+        let mut root: Value = serde_json::from_slice(&cur_bytes)
+            .map_err(|e| format!("JSON {cfg_path} invalide: {e}"))?;
+        let arr = root
+            .pointer_mut("/data/entries")
+            .and_then(|v| v.as_array_mut())
+            .ok_or_else(|| "Structure core.config_entries inattendue.".to_string())?;
+
+        let existing_ids: HashSet<String> = arr
+            .iter()
+            .filter_map(|e| e.get("entry_id").and_then(|s| s.as_str()).map(String::from))
+            .collect();
+
+        let mut imported = Vec::new();
+        for entry in to_import {
+            let eid = entry.get("entry_id").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            let domain = entry.get("domain").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            let title = entry
+                .get("title")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&domain)
+                .to_string();
+            if eid.is_empty() || domain.is_empty() {
+                continue;
+            }
+            if !existing_ids.contains(&eid) {
+                arr.push(entry);
+            }
+            imported.push(ImportedEntry { entry_id: eid, domain, title });
+        }
+
+        let merged_bytes = serde_json::to_vec_pretty(&root)
+            .map_err(|e| format!("Sérialisation JSON: {e}"))?;
+        let tmp_path = format!("/tmp/dari-ha-merged-{ts}.json");
+        std::fs::write(&tmp_path, &merged_bytes)
+            .map_err(|e| format!("Écriture temporaire: {e}"))?;
+
+        let cp = tokio::process::Command::new("docker")
+            .args(["cp", &tmp_path, &format!("{container}:/config/.storage/core.config_entries")])
+            .output()
+            .await
+            .map_err(|e| format!("docker cp: {e}"))?;
+        let _ = std::fs::remove_file(&tmp_path);
+        if !cp.status.success() {
+            return Err(format!("docker cp a échoué: {}", String::from_utf8_lossy(&cp.stderr)));
+        }
+        Ok(imported)
+    }
+    .await;
+
+    // 2. Always restart the container
+    let start = tokio::process::Command::new("docker")
+        .args(["start", &container])
+        .output()
+        .await
+        .map_err(|e| format!("docker start {container}: {e}"))?;
+    if !start.status.success() {
+        return Err(format!("docker start {container} a échoué: {}", String::from_utf8_lossy(&start.stderr)));
+    }
+
+    let imported = merge_res?;
+
+    // 3. Wait until Home Assistant HTTP API responds (up to 30s)
+    let base = clean_base(ha_url);
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if let Ok(r) = client
+            .get(format!("{base}/api/"))
+            .bearer_auth(ha_token.trim())
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+        {
+            if r.status().is_success() {
+                break;
+            }
+        }
+    }
+
+    Ok(imported)
+}

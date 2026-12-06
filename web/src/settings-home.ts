@@ -6,6 +6,21 @@ import { GENERIC_HOUSE, modelFromHome, Twin, type TwinModel } from "./twin";
 import type { Building, HomePublic, ModelLookup } from "./types";
 import { esc, ic, nf, say, val } from "./ui";
 
+interface HaImportItem {
+  entry_id: string;
+  domain: string;
+  title: string;
+  source: string;
+  already_present: boolean;
+  icon_url: string;
+}
+
+interface HaImportPreview {
+  import_id: string;
+  entries: HaImportItem[];
+  skipped_count: number;
+}
+
 const NEIGHBOR_RADIUS_M = 45;
 const MAX_NEIGHBORS = 24;
 const PROVIDERS: [string, string][] = [["trv_greenalp", "TRV · GEG / GreenAlp"], ["trv_edf", "TRV · EDF"], ["custom", "Personnalisé"]];
@@ -61,10 +76,12 @@ export class HomeSettings {
   private sel: number | null = null;
   private generic = false;
   private confirmDelete = false;
+  private importPreview: HaImportPreview | null = null;
 
   constructor(private root: HTMLElement) {
     root.addEventListener("click", this.onClick);
     root.addEventListener("keydown", this.onKey);
+    root.addEventListener("change", this.onChange);
     this.render();
   }
 
@@ -79,6 +96,7 @@ export class HomeSettings {
     this.twin = null;
     this.root.removeEventListener("click", this.onClick);
     this.root.removeEventListener("keydown", this.onKey);
+    this.root.removeEventListener("change", this.onChange);
   }
 
   render(): void {
@@ -112,12 +130,30 @@ export class HomeSettings {
             </div>` : `<div class="kv"><div><span>Nom</span><b>${esc(h.name)}</b></div><div><span>Puissance</span><b>${h.power_kva}<small>kVA</small></b></div><div><span>Rôle</span><b>${esc(h.my_role)}</b></div></div>`}
           </div>
           <div class="zone">
-            <div class="dt-h"><span class="cap">${ic("plug", 14)} Home Assistant</span><span class="cap" data-b="ha-state">${haState(h)}</span></div>
-            ${edit ? `<div class="form">
-              <label class="wide">URL<input data-f="ha-url" value="${esc(h.ha_url ?? "")}" placeholder="vide = hub intégré · http://100.x.y.z:8123" autocomplete="off" spellcheck="false" /></label>
-              <label class="wide">Jeton longue durée<input data-f="ha-tok" type="password" placeholder="${h.ha_configured ? "inchangé si vide" : "Profil HA → Sécurité → Jetons"}" autocomplete="off" /></label>
-              <div class="acts"><button type="button" class="btn pri" data-act="save-ha">Tester et connecter</button><span class="msg" data-b="ha-msg"></span></div>
-            </div>` : ""}
+            <div class="dt-h"><span class="cap">${ic("plug", 14)} Domotique · Home Assistant</span><span class="cap" data-b="ha-state">${haState(h)}</span></div>
+            <p class="s">Un seul moteur Home Assistant intégré pilote toutes vos maisons en isolation stricte.</p>
+            ${edit ? `
+              <div class="ha-mig">
+                <div class="ha-mig-hd">
+                  <b>Migrer une ancienne config Home Assistant</b>
+                  <small>Importer une sauvegarde <code>.tar</code> ou un fichier <code>core.config_entries</code> directement dans <b>${esc(h.name)}</b> (sans deuxième serveur HA).</small>
+                </div>
+                <label class="btn sm ha-file-btn">
+                  ${ic("upload", 13)} Choisir un fichier (.tar / core.config_entries)
+                  <input type="file" data-f="ha-import-file" accept=".tar,.gz,.tgz,.json,application/json,application/x-tar,application/gzip" hidden />
+                </label>
+                <span class="msg" data-b="ha-imp-msg"></span>
+                <div data-b="ha-imp-preview"></div>
+              </div>
+              <details class="ha-adv"${h.ha_url ? " open" : ""}>
+                <summary>Avancé · Serveur Home Assistant externe</summary>
+                <div class="form">
+                  <label class="wide">URL<input data-f="ha-url" value="${esc(h.ha_url ?? "")}" placeholder="vide = hub intégré" autocomplete="off" spellcheck="false" /></label>
+                  <label class="wide">Jeton longue durée<input data-f="ha-tok" type="password" placeholder="${h.ha_configured ? "inchangé si vide" : "Profil HA → Sécurité → Jetons"}" autocomplete="off" /></label>
+                  <div class="acts"><button type="button" class="btn sm" data-act="save-ha">Enregistrer</button><span class="msg" data-b="ha-msg"></span></div>
+                </div>
+              </details>
+            ` : ""}
           </div>
           ${h.my_role === "owner" && !h.is_primary ? `<div class="zone danger"><div class="dt-h"><span class="cap">Zone sensible</span></div>
             <button type="button" class="btn del" data-act="delete">${this.confirmDelete ? `Confirmer : supprimer « ${esc(h.name)} »` : "Supprimer cette maison"}</button><span class="msg" data-b="del-msg"></span></div>` : ""}
@@ -175,6 +211,7 @@ export class HomeSettings {
     } else if (act === "save-model") this.saveModel();
     else if (act === "save-home") this.saveHome();
     else if (act === "save-ha") this.saveHa();
+    else if (act === "apply-ha-import") void this.applyHaImport();
     else if (act === "delete") this.deleteHome();
   };
 
@@ -217,6 +254,71 @@ export class HomeSettings {
     await loadHomes();
     if (body.city) void loadWeather();
     say(this.root.querySelector('[data-b="home-msg"]'), "Enregistré", "ok");
+  }
+
+
+  private onChange = (e: Event) => {
+    const inp = (e.target as HTMLElement).closest<HTMLInputElement>('[data-f="ha-import-file"]');
+    if (inp?.files?.[0]) void this.previewHaImport(inp.files[0]);
+  };
+
+  private async previewHaImport(file: File): Promise<void> {
+    const h = activeHome(), msg = this.root.querySelector('[data-b="ha-imp-msg"]'), box = this.root.querySelector<HTMLElement>('[data-b="ha-imp-preview"]');
+    if (!h || !box) return;
+    say(msg, `Analyse de ${file.name}…`);
+    box.innerHTML = "";
+    try {
+      const res = await fetch(homeApi(h.id, "/ha/import/preview"), {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: file,
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.entries) {
+        return say(msg, data?.error ?? `Erreur HTTP ${res.status}`, "err");
+      }
+      this.importPreview = data as HaImportPreview;
+      const items = this.importPreview.entries;
+      if (!items.length) {
+        return say(msg, "Aucune intégration utilisateur trouvée dans ce fichier.", "err");
+      }
+      say(msg, `${items.length} intégration${items.length > 1 ? "s" : ""} prête${items.length > 1 ? "s" : ""} à migrer (${this.importPreview.skipped_count} composants système ignorés).`, "ok");
+      box.innerHTML = `
+        <div class="ha-imp-list">
+          ${items.map((it) => `
+            <label class="ha-imp-row">
+              <input type="checkbox" data-imp-id="${esc(it.entry_id)}" ${it.already_present ? "" : "checked"} />
+              <img class="dm-mini-ico" src="${esc(it.icon_url)}" alt="" onerror="this.style.display='none'" />
+              <span><b>${esc(it.title)}</b><small>${esc(it.domain)}${it.already_present ? " · déjà présent" : ""}</small></span>
+            </label>`).join("")}
+        </div>
+        <div class="acts" style="margin-top:10px">
+          <button type="button" class="btn pri sm" data-act="apply-ha-import">Importer dans ${esc(h.name)}</button>
+        </div>`;
+    } catch (e) {
+      say(msg, `Erreur lecture fichier : ${String(e)}`, "err");
+    }
+  }
+
+  private async applyHaImport(): Promise<void> {
+    const h = activeHome(), pv = this.importPreview;
+    const msg = this.root.querySelector('[data-b="ha-imp-msg"]'), box = this.root.querySelector<HTMLElement>('[data-b="ha-imp-preview"]');
+    if (!h || !pv) return;
+    const checked = Array.from(this.root.querySelectorAll<HTMLInputElement>('input[data-imp-id]:checked')).map((i) => i.dataset.impId!).filter(Boolean);
+    if (!checked.length) return say(msg, "Sélectionnez au moins une intégration.", "err");
+    const btn = this.root.querySelector<HTMLButtonElement>('[data-act="apply-ha-import"]');
+    if (btn) btn.disabled = true;
+    say(msg, `Migration de ${checked.length} intégration(s) + redémarrage du moteur HA (~10 s)…`);
+    const r = await send<{ ok: boolean; total_imported: number }>("POST", homeApi(h.id, "/ha/import/apply"), {
+      import_id: pv.import_id,
+      entry_ids: checked,
+    });
+    if (btn) btn.disabled = false;
+    if (!r.ok || !r.data?.ok) return say(msg, r.error ?? "Migration échouée", "err");
+    this.importPreview = null;
+    if (box) box.innerHTML = `<a class="btn sm pri" href="#domotique" style="margin-top:8px">Ouvrir Domotique →</a>`;
+    await loadHa(h.id);
+    say(msg, `${r.data.total_imported} intégration(s) migrée(s) et isolée(s) sur ${h.name} !`, "ok");
   }
 
   private async saveHa(): Promise<void> {
