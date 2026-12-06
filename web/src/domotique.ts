@@ -1,12 +1,22 @@
 /* Home automation page (Home Assistant): climate first, then lights, locks and sensors with direct controls. */
 import { homeApi, send } from "./api";
+import { HaFlow } from "./ha-flow";
 import { activeHa, activeHome, canManage, loadHa, S, type Page, type Topic } from "./store";
-import type { HaEntity } from "./types";
-import { esc, ic, nf, say } from "./ui";
+import type { HaEntity, HaOverview } from "./types";
+import { esc, ic, nf, say, val } from "./ui";
+
+/* Drivers offered first; any other Home Assistant integration can be typed by its domain. */
+const CATALOG: [handler: string, name: string, tag: string][] = [
+  ["melcloud", "Mitsubishi MELCloud", "Climat"], ["daikin", "Daikin", "Climat"], ["overkiz", "Atlantic · Somfy", "Climat"],
+  ["tado", "Tado°", "Climat"], ["netatmo", "Netatmo", "Climat"], ["tuya", "Tuya · SmartLife", "Prises"],
+  ["hue", "Philips Hue", "Éclairage"], ["shelly", "Shelly", "Énergie"], ["tplink", "TP-Link Tapo · Kasa", "Prises"],
+  ["nuki", "Nuki", "Serrure"], ["blink", "Amazon Blink", "Caméras"], ["reolink", "Reolink", "Caméras"],
+];
 
 export class DomotiquePage implements Page {
   private root!: HTMLElement;
   private timer = 0;
+  private flow!: HaFlow;
 
   mount(root: HTMLElement): void {
     this.root = root;
@@ -20,6 +30,7 @@ export class DomotiquePage implements Page {
         <span class="msg" data-b="msg"></span>
       </section>`;
     root.addEventListener("click", this.onClick);
+    this.flow = new HaFlow(S.homeId, () => loadHa());
     this.timer = window.setInterval(() => loadHa(), 30_000);
     loadHa();
     this.render();
@@ -31,6 +42,7 @@ export class DomotiquePage implements Page {
 
   unmount(): void {
     clearInterval(this.timer);
+    this.flow.destroy();
     this.root.removeEventListener("click", this.onClick);
   }
 
@@ -51,8 +63,9 @@ export class DomotiquePage implements Page {
     }
     const clim = ha.climates[0], lights = ha.switches_lights, on = lights.filter((x) => x.state === "on").length;
     const locked = ha.locks.filter((x) => x.state === "locked").length;
-    this.set("hcap", clim ? `${esc(clim.name)} · cible ${clim.target_temp == null ? "—" : nf(clim.target_temp, 1) + " °C"}` : `Domotique · Home Assistant ${esc(ha.version ?? "")}`);
-    this.set("hero", clim ? `${nf(clim.current_temp, 1)}<span class="u">°C</span>` : `${on}<span class="u">/ ${lights.length} allumées</span>`);
+    const source = ha.is_builtin_hub ? "hub intégré" : `Home Assistant ${esc(ha.version ?? "")}`;
+    this.set("hcap", clim ? `${esc(clim.name)} · cible ${clim.target_temp == null ? "—" : nf(clim.target_temp, 1) + " °C"}` : `Domotique · ${source}`);
+    this.set("hero", clim ? `${nf(clim.current_temp, 1)}<span class="u">°C</span>` : lights.length ? `${on}<span class="u">/ ${lights.length} allumées</span>` : '<span class="na">—</span>');
     this.set("stats", [
       `<div class="st-i"><span class="cap">Lumières</span><b>${on}<small>/ ${lights.length}</small></b></div>`,
       `<div class="st-i"><span class="cap">Serrures</span><b class="${ha.locks.length && locked < ha.locks.length ? "alr" : ""}">${locked}<small>/ ${ha.locks.length}</small></b></div>`,
@@ -83,11 +96,43 @@ export class DomotiquePage implements Page {
           <div class="sws">${lights.map(sw).join("") || `<span class="empty">Aucune</span>`}</div></div>
         <div class="zone"><div class="dt-h"><span class="cap">Capteurs</span></div>
           <div class="rows">${ha.sensors.slice(0, 40).map((s) => `<div class="row"><span class="nm">${esc(s.name)}</span><b class="m">${esc(s.state)}${s.unit ? ` ${esc(s.unit)}` : ""}</b></div>`).join("") || `<span class="empty">Aucun</span>`}</div></div>
-      </div>`);
+      </div>
+      ${this.integrations(ha, ctrl)}`);
+  }
+
+  /** Connected integrations, then (owners and admins) the drivers to add. */
+  private integrations(ha: HaOverview, ctrl: boolean): string {
+    const list = ha.integrations ?? [];
+    const rows = list.map((i) => `<div class="row"><span class="nm">${esc(i.title)}<small>${esc(i.domain)}</small></span>${ctrl ? `<button type="button" class="btn sm" data-del-integ="${esc(i.entry_id)}">Déconnecter</button>` : '<span class="tag">connecté</span>'}</div>`).join("");
+    const linked = list.length ? `<div class="zone dm-add"><div class="dt-h"><span class="cap">${ic("plug", 13)} Intégrations</span><span class="cap">${list.length}</span></div><div class="rows">${rows}</div></div>` : "";
+    if (!ctrl) return linked;
+    return `${linked}<div class="zone dm-add">
+      <div class="dt-h"><span class="cap">${ic("plus", 13)} Ajouter un équipement</span>
+        <span class="dm-other"><input data-f="domain" placeholder="autre : sonos, ring…" autocomplete="off" spellcheck="false" aria-label="Autre intégration Home Assistant" /><button type="button" class="btn sm" data-flow-custom>Connecter</button></span></div>
+      <div class="dm-cat">${CATALOG.map(([h, n, t]) => `<button type="button" class="dm-card" data-flow="${h}|${esc(n)}"><b>${esc(n)}</b><span class="tag">${t}</span></button>`).join("")}</div>
+    </div>`;
   }
 
   private onClick = async (e: Event) => {
     const t = e.target as HTMLElement;
+    const fl = t.closest<HTMLElement>("[data-flow]");
+    if (fl) {
+      const [handler, name] = fl.dataset.flow!.split("|");
+      return void this.flow.open(handler, name);
+    }
+    if (t.closest("[data-flow-custom]")) {
+      const domain = val(this.root, '[data-f="domain"]').toLowerCase();
+      if (domain) void this.flow.open(domain, domain);
+      return;
+    }
+    const del = t.closest<HTMLButtonElement>("[data-del-integ]");
+    if (del) {
+      del.disabled = true;
+      const r = await send("DELETE", homeApi(S.homeId, `/ha/integrations/${encodeURIComponent(del.dataset.delInteg!)}`));
+      del.disabled = false;
+      if (!r.ok) return say(this.root.querySelector('[data-b="msg"]'), r.error ?? "Échec", "err");
+      return void loadHa();
+    }
     const btn = t.closest<HTMLButtonElement>("[data-toggle],[data-lock],[data-temp],[data-hvac]");
     if (!btn || !canManage()) return;
     let body: { domain: string; service: string; entity_id: string; data?: Record<string, unknown> };

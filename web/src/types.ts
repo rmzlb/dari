@@ -68,9 +68,10 @@ export interface HaEntity {
   current_temp: number | null; target_temp: number | null;
   hvac_modes: string[]; brightness_pct: number | null; last_changed: string;
 }
+export interface HomeIntegration { entry_id: string; home_id: string; domain: string; title: string; created_at: number; }
 export interface HaOverview {
-  configured: boolean; reachable: boolean; ha_url: string; version: string | null;
-  total_entities: number; power_w: number | null;
+  configured: boolean; reachable: boolean; is_builtin_hub: boolean; ha_url: string; version: string | null;
+  total_entities: number; power_w: number | null; integrations: HomeIntegration[];
   climates: HaEntity[]; switches_lights: HaEntity[]; locks: HaEntity[];
   sensors: HaEntity[]; cameras: HaEntity[]; trackers: HaEntity[];
   error: string | null;

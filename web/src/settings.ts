@@ -108,14 +108,45 @@ export class SettingsPage implements Page {
         ${edit ? `<div class="addr"><input data-f="email" type="email" placeholder="prenom@domaine.fr" autocomplete="off" aria-label="Email à inviter" />
           ${sel("role", "member", [["member", "Membre"], ["admin", "Admin"], ["owner", "Owner"]])}
           <button type="button" class="btn pri" data-act="add-member">Inviter</button></div>` : ""}
-        <div class="rows">${members.map((m) => `<div class="row mem"><span class="av">${esc(m.email.slice(0, 1).toUpperCase())}</span><span class="nm">${esc(m.email)}${m.email.toLowerCase() === me ? "<small>vous</small>" : ""}</span><span class="tag">${esc(m.role)}</span>
-          ${edit && m.email.toLowerCase() !== me ? `<button type="button" class="ibtn" data-del-member="${esc(m.email)}" aria-label="Retirer ${esc(m.email)}">${ic("x", 14)}</button>` : ""}</div>`).join("") || `<span class="empty">Chargement…</span>`}</div>
+        <div class="rows">${members.map((m) => this.memberRow(m, edit && m.email.toLowerCase() !== me, m.email.toLowerCase() === me)).join("") || `<span class="empty">Chargement…</span>`}</div>
         <span class="msg" data-b="acc-msg">${S.accessError && canManagePrimary() ? esc(S.accessError) : ""}</span>
       </div>
       ${canManagePrimary() && cf ? `<details class="zone"><summary><span class="cap">${ic("lock", 14)} Cloudflare Access · ${cf.emails.length} email${cf.emails.length > 1 ? "s" : ""}</span>${ic("chevD", 15)}</summary>
         <div class="rows">${cf.emails.map((e) => `<div class="row"><span class="nm">${esc(e)}${memberEmails.has(e.toLowerCase()) ? "" : "<small>hors de cette maison</small>"}</span>
           ${e.toLowerCase() !== me ? `<button type="button" class="ibtn" data-del-cf="${esc(e)}" aria-label="Révoquer ${esc(e)}">${ic("x", 14)}</button>` : ""}</div>`).join("")}</div></details>` : ""}
     </div>`;
+  }
+
+  /** Owners and admins edit the email and role in place; your own row stays read-only. */
+  private memberRow(m: HomeMember, editable: boolean, isMe: boolean): string {
+    const av = `<span class="av">${esc(m.email.slice(0, 1).toUpperCase())}</span>`;
+    if (!editable) return `<div class="row mem">${av}<span class="nm">${esc(m.email)}${isMe ? "<small>vous</small>" : ""}</span><span class="tag">${esc(m.role)}</span></div>`;
+    const roles = [["member", "Membre"], ["admin", "Admin"], ["owner", "Owner"]].map(([v, l]) => `<option value="${v}" ${m.role === v ? "selected" : ""}>${l}</option>`).join("");
+    return `<div class="row mem" data-mem="${esc(m.email)}">${av}
+      <input class="mem-em" data-mem-email type="email" value="${esc(m.email)}" autocomplete="off" spellcheck="false" aria-label="Email de ${esc(m.email)}" />
+      <select data-mem-role aria-label="Rôle de ${esc(m.email)}">${roles}</select>
+      <button type="button" class="ibtn" data-del-member="${esc(m.email)}" aria-label="Retirer ${esc(m.email)}">${ic("x", 14)}</button></div>`;
+  }
+
+  private async saveMember(row: HTMLElement, field: HTMLInputElement | HTMLSelectElement): Promise<void> {
+    const h = activeHome(), old = row.dataset.mem!, isEmail = field.matches("[data-mem-email]");
+    const value = field.value.trim().toLowerCase(), msg = () => this.root.querySelector('[data-b="acc-msg"]');
+    if (!h || (isEmail && value === old.toLowerCase())) return;
+    if (isEmail && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(value)) {
+      field.value = old;
+      return say(msg(), "Email invalide", "err");
+    }
+    field.disabled = true;
+    const r = await send<HomeMember[]>("PUT", homeApi(h.id, `/members/${encodeURIComponent(old)}`), isEmail ? { new_email: value } : { role: value });
+    field.disabled = false;
+    if (!r.ok || !Array.isArray(r.data)) {
+      if (isEmail) field.value = old;
+      return say(msg(), r.error ?? "Échec", "err");
+    }
+    S.members = r.data;
+    if (isEmail && canManagePrimary()) await loadAccess();
+    emit("members");
+    say(msg(), "Membre mis à jour", "ok");
   }
 
   /* ── Tarifs et alertes ─────────────────────────────────────────── */
@@ -269,7 +300,9 @@ export class SettingsPage implements Page {
     const t = e.target as HTMLInputElement;
     if (t.dataset.f === "csv" && t.files?.[0]) return void this.uploadCsv(t.files[0]);
     const row = t.closest<HTMLElement>(".row.dev");
-    if (row && (t.matches("[data-dev-trust]") || t.matches("[data-dev-name]"))) void this.saveDevice(row);
+    if (row && (t.matches("[data-dev-trust]") || t.matches("[data-dev-name]"))) return void this.saveDevice(row);
+    const mem = t.closest<HTMLElement>(".row.mem[data-mem]");
+    if (mem && t.matches("[data-mem-email], [data-mem-role]")) void this.saveMember(mem, t);
   };
 
   private onClick = async (e: Event) => {

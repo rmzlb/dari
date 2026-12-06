@@ -1,7 +1,7 @@
 /* Settings · Maison: identity, address → real building model (IGN BD TOPO) with live twin preview, Home Assistant link. */
 import { homeApi, send } from "./api";
 import { area, centroid, sunPosition, type P2 } from "./geometry";
-import { activeHome, canManage, loadHa, loadHomes, S, switchHome } from "./store";
+import { activeHome, canManage, loadHa, loadHomes, loadWeather, S, switchHome } from "./store";
 import { GENERIC_HOUSE, modelFromHome, Twin, type TwinModel } from "./twin";
 import type { Building, HomePublic, ModelLookup } from "./types";
 import { esc, ic, nf, say, val } from "./ui";
@@ -91,8 +91,9 @@ export class HomeSettings {
             <div class="dt-h"><span class="cap">Maison</span></div>
             ${edit ? `<div class="form">
               <label>Nom<input data-f="name" value="${esc(h.name)}" /></label>
+              <label>Ville<input data-f="city" value="${esc(h.city)}" placeholder="météo locale" /></label>
               <label>Puissance<select data-f="kva">${KVA.map((k) => `<option value="${k}"${k === h.power_kva ? " selected" : ""}>${k} kVA</option>`).join("")}</select></label>
-              <label class="wide">Fournisseur<select data-f="prov">${PROVIDERS.map(([v, l]) => `<option value="${v}"${v === h.tariff_provider ? " selected" : ""}>${l}</option>`).join("")}</select></label>
+              <label>Fournisseur<select data-f="prov">${PROVIDERS.map(([v, l]) => `<option value="${v}"${v === h.tariff_provider ? " selected" : ""}>${l}</option>`).join("")}</select></label>
               <div class="acts"><button type="button" class="btn pri" data-act="save-home">Enregistrer</button><span class="msg" data-b="home-msg"></span></div>
             </div>` : `<div class="kv"><div><span>Nom</span><b>${esc(h.name)}</b></div><div><span>Puissance</span><b>${h.power_kva}<small>kVA</small></b></div><div><span>Rôle</span><b>${esc(h.my_role)}</b></div></div>`}
           </div>
@@ -195,9 +196,12 @@ export class HomeSettings {
     if (!h) return;
     const name = val(this.root, '[data-f="name"]');
     if (!name) return say(msg, "Nom requis", "err");
-    const r = await send("PUT", homeApi(h.id), { name, power_kva: Number(val(this.root, '[data-f="kva"]')), tariff_provider: val(this.root, '[data-f="prov"]') });
+    const city = val(this.root, '[data-f="city"]');
+    const body = { name, power_kva: Number(val(this.root, '[data-f="kva"]')), tariff_provider: val(this.root, '[data-f="prov"]'), ...(city && city !== h.city ? { city } : {}) };
+    const r = await send("PUT", homeApi(h.id), body);
     if (!r.ok) return say(msg, r.error ?? "Échec", "err");
     await loadHomes();
+    if (body.city) void loadWeather();
     say(this.root.querySelector('[data-b="home-msg"]'), "Enregistré", "ok");
   }
 

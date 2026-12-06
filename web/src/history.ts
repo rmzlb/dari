@@ -25,7 +25,14 @@ function autoStep(from: number, to: number, now: number): Step {
 
 const isBars = (s: Step) => s === "1d" || s === "1mo";
 const halfStep = (s: Step) => (s === "1d" ? DAY / 2 : s === "1mo" ? 15 * DAY : 0);
-const perHour = (p: SeriesPoint, k: "cons_kwh" | "prod_kwh") => p[k] / Math.max(p.hours, 1e-6);
+type Key = "cons_kwh" | "prod_kwh" | "cost_eur" | "saved_eur";
+type Unit = "kwh" | "eur";
+const perHour = (p: SeriesPoint, k: Key) => p[k] / Math.max(p.hours, 1e-6);
+/* Series keys and labels per unit: energy flows, or what the grid cost and what the sun saved (HP/HC hour by hour). */
+const KEYS: Record<Unit, { a: Key; b: Key; la: string; lb: string }> = {
+  kwh: { a: "cons_kwh", b: "prod_kwh", la: "Conso", lb: "Production" },
+  eur: { a: "cost_eur", b: "saved_eur", la: "Coût réseau", lb: "Économisé" },
+};
 
 export class HistoryExplorer {
   private detail: { chart: Chart; dispose: () => void };
@@ -37,6 +44,7 @@ export class HistoryExplorer {
   private overlay: Series | null = null;
   private overlayOn = true;
   private metric: Metric = "cons";
+  private unit: Unit = "kwh";
   private timer = 0;
   private ctrl: AbortController | null = null;
   private navReady = false;
@@ -58,10 +66,11 @@ export class HistoryExplorer {
         </div>
       </div>
       <div class="legend">
-        <span><i style="background:var(--ink)"></i>Conso</span>
-        <span><i style="background:var(--sol)"></i>Production</span>
+        <span><i style="background:var(--ink)"></i><span data-b="la">Conso</span></span>
+        <span><i style="background:var(--sol)"></i><span data-b="lb">Production</span></span>
         <button type="button" class="lg-toggle" data-overlay aria-pressed="true"><i class="dash"></i>Il y a un an</button>
         <span class="hx-unit" data-b="unit"></span>
+        <span class="seg sm" role="group" aria-label="Unité"><button type="button" data-unit="kwh" aria-pressed="true">kWh</button><button type="button" data-unit="eur" aria-pressed="false">€</button></span>
       </div>
       <div class="hx-chart"><div class="chart" data-b="detail"></div></div>
       <div class="hx-navc"><div class="chart" data-b="nav"></div></div>
@@ -112,6 +121,15 @@ export class HistoryExplorer {
       const span = this.to - this.from, dir = Number(sh.dataset.shift);
       const to = Math.min(this.now(), Math.max(this.dataStart + span, this.to + dir * span));
       return this.setWindow(to - span, to);
+    }
+    const un = t.closest<HTMLElement>("[data-unit]");
+    if (un) {
+      this.unit = un.dataset.unit as Unit;
+      this.root.querySelectorAll<HTMLElement>("[data-unit]").forEach((b) => b.setAttribute("aria-pressed", String(b === un)));
+      const k = KEYS[this.unit];
+      this.root.querySelector('[data-b="la"]')!.textContent = k.la;
+      this.root.querySelector('[data-b="lb"]')!.textContent = k.lb;
+      return void this.load();
     }
     const ov = t.closest<HTMLElement>("[data-overlay]");
     if (ov) {
@@ -180,7 +198,7 @@ export class HistoryExplorer {
   private async load(): Promise<void> {
     this.ctrl?.abort();
     const ctrl = (this.ctrl = new AbortController());
-    const step = autoStep(this.from, this.to, this.now());
+    const step = this.stepFor();
     const [main, ov] = await Promise.all([
       getJSON<Series>(this.url(this.from, this.to, step), ctrl.signal),
       getJSON<Series>(this.url(this.from - YEAR_SHIFT, this.to - YEAR_SHIFT, step), ctrl.signal),
@@ -190,6 +208,14 @@ export class HistoryExplorer {
     this.overlay = ov?.available && ov.points.length ? ov : null;
     this.render();
     this.renderFlows();
+  }
+
+  /** Money reads per day: euros never go below the hour, and switch to days past a two-day window. */
+  private stepFor(): Step {
+    const s = autoStep(this.from, this.to, this.now());
+    if (this.unit !== "eur") return s;
+    if (s === "5m") return "1h";
+    return s === "1h" && this.to - this.from > 2 * DAY ? "1d" : s;
   }
 
   private async loadNavigator(): Promise<void> {
@@ -233,8 +259,9 @@ export class HistoryExplorer {
     if (!s) return;
     /* Daily and monthly buckets are energy (kWh); they are drawn as bars only while they stay readable. */
     const c = palette(), energy = isBars(s.step), bars = energy && s.points.length <= 70, half = halfStep(s.step), step = STEP_SEC[s.step];
-    const value = (p: SeriesPoint, k: "cons_kwh" | "prod_kwh") => (energy ? p[k] : perHour(p, k));
-    const series = (src: SeriesPoint[], k: "cons_kwh" | "prod_kwh", shift = 0) => {
+    const eurMode = this.unit === "eur", K = KEYS[this.unit];
+    const value = (p: SeriesPoint, k: Key) => (energy ? p[k] : perHour(p, k));
+    const series = (src: SeriesPoint[], k: Key, shift = 0) => {
       const out: (number | null)[][] = [];
       src.forEach((p, i) => {
         const prev = src[i - 1];
@@ -243,14 +270,15 @@ export class HistoryExplorer {
       });
       return out;
     };
-    const unit = energy ? (s.step === "1d" ? "kWh / jour" : "kWh / mois") : "kW moyen";
+    const per = s.step === "1d" ? " / jour" : " / mois";
+    const unit = eurMode ? (energy ? `€${per}` : "€ / h") : energy ? `kWh${per}` : "kW moyen";
     const unitEl = this.root.querySelector('[data-b="unit"]');
     if (unitEl) unitEl.textContent = unit;
-    const metricKey = this.metric === "cons" ? "cons_kwh" : "prod_kwh";
+    const metricKey = this.metric === "cons" ? K.a : K.b;
     const ovColor = this.metric === "cons" ? c.ink3 : alpha(c.sol, 0.85);
     const ovData = this.overlayOn && this.overlay ? series(this.overlay.points, metricKey, YEAR_SHIFT) : [];
     const short = this.to - this.from <= 2 * DAY;
-    const dec = energy ? 1 : 2, u = energy ? "kWh" : "kW";
+    const dec = eurMode || !energy ? 2 : 1, u = eurMode ? "€" : energy ? "kWh" : "kW";
     const fmtV = (v: number | null | undefined) => (v == null ? "—" : `${nf(v, dec)} ${u}`);
     this.detail.chart.setOption({
       animation: false,
@@ -261,21 +289,21 @@ export class HistoryExplorer {
         const ts = arr[0].value[0] / 1000 - half;
         const title = s.step === "1mo" ? new Intl.DateTimeFormat("fr-FR", { month: "long", year: "numeric", timeZone: "Europe/Paris" }).format(ts * 1000) : energy ? fullDate(ts) : `${dayShort(ts)} · ${hm(ts)}`;
         const get = (id: string) => arr.find((p) => p.seriesId === id)?.value[1];
-        return `<div class="tt-t">${esc(title)}</div>${tipRow(c.ink, fmtV(get("cons")), "Conso")}${tipRow(c.sol, fmtV(get("prod")), "Production")}${ovData.length ? tipRow(ovColor, fmtV(get("ov")), "Il y a un an", true) : ""}`;
+        return `<div class="tt-t">${esc(title)}</div>${tipRow(c.ink, fmtV(get("cons")), K.la)}${tipRow(c.sol, fmtV(get("prod")), K.lb)}${ovData.length ? tipRow(ovColor, fmtV(get("ov")), "Il y a un an", true) : ""}`;
       }, bars ? "shadow" : "line"),
       xAxis: {
         type: "time", min: this.from * 1000, max: this.to * 1000,
         axisLine: { lineStyle: { color: c.line } }, axisTick: { show: false }, splitLine: { show: false },
         axisLabel: axisLabel(c, { hideOverlap: true, formatter: (v: number) => (short ? hm(v / 1000) : s.step === "1mo" ? new Intl.DateTimeFormat("fr-FR", { month: "short", year: "2-digit", timeZone: "Europe/Paris" }).format(v) : dayMonth(v / 1000)) }),
       },
-      yAxis: { type: "value", splitNumber: 3, axisLine: { show: false }, splitLine: { lineStyle: { color: c.line } }, axisLabel: axisLabel(c, { formatter: (v: number) => nf(v, v % 1 ? 1 : 0) }) },
+      yAxis: { type: "value", splitNumber: 3, axisLine: { show: false }, splitLine: { lineStyle: { color: c.line } }, axisLabel: axisLabel(c, { formatter: (v: number) => nf(v, v % 1 ? (Math.abs(v) < 1 ? 2 : 1) : 0) }) },
       series: [
         bars
-          ? { id: "cons", name: "Conso", type: "bar", data: series(s.points, "cons_kwh"), itemStyle: { color: alpha(c.ink, 0.85), borderRadius: [3, 3, 0, 0] }, barMaxWidth: 12, barGap: "20%" }
-          : { id: "cons", name: "Conso", type: "line", data: series(s.points, "cons_kwh"), showSymbol: false, connectNulls: false, lineStyle: { width: 2, color: c.ink }, itemStyle: { color: c.ink }, areaStyle: { color: alpha(c.ink, 0.07) } },
+          ? { id: "cons", name: K.la, type: "bar", data: series(s.points, K.a), itemStyle: { color: alpha(c.ink, 0.85), borderRadius: [3, 3, 0, 0] }, barMaxWidth: 12, barGap: "20%" }
+          : { id: "cons", name: K.la, type: "line", data: series(s.points, K.a), showSymbol: false, connectNulls: false, lineStyle: { width: 2, color: c.ink }, itemStyle: { color: c.ink }, areaStyle: { color: alpha(c.ink, 0.07) } },
         bars
-          ? { id: "prod", name: "Production", type: "bar", data: series(s.points, "prod_kwh"), itemStyle: { color: c.sol, borderRadius: [3, 3, 0, 0] }, barMaxWidth: 12 }
-          : { id: "prod", name: "Production", type: "line", data: series(s.points, "prod_kwh"), showSymbol: false, connectNulls: false, lineStyle: { width: 2, color: c.sol }, itemStyle: { color: c.sol }, areaStyle: { color: alpha(c.sol, 0.16) } },
+          ? { id: "prod", name: K.lb, type: "bar", data: series(s.points, K.b), itemStyle: { color: c.sol, borderRadius: [3, 3, 0, 0] }, barMaxWidth: 12 }
+          : { id: "prod", name: K.lb, type: "line", data: series(s.points, K.b), showSymbol: false, connectNulls: false, lineStyle: { width: 2, color: c.sol }, itemStyle: { color: c.sol }, areaStyle: { color: alpha(c.sol, 0.16) } },
         { id: "ov", name: "Il y a un an", type: "line", data: ovData, step: bars ? "middle" : false, showSymbol: false, connectNulls: false, lineStyle: { width: 1.5, type: "dashed", color: ovColor }, itemStyle: { color: ovColor }, z: 1 },
       ],
     }, { notMerge: true });

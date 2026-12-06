@@ -4,6 +4,9 @@ import { activeHa, activeHome, activeWeather, canManagePrimary, emit, isPrimary,
 import type { AnomalyRecord, HomePublic } from "./types";
 import { esc, hm, ic, nf, say, val } from "./ui";
 
+/* Dari emblem: two interlaced squares (eight-point star) around the hearth. */
+const DARI_MARK = `<svg width="22" height="22" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect x="6.2" y="6.2" width="19.6" height="19.6" rx="3.2" stroke="currentColor" stroke-width="1.9"/><rect x="6.2" y="6.2" width="19.6" height="19.6" rx="3.2" transform="rotate(45 16 16)" stroke="currentColor" stroke-width="1.9"/><circle cx="16" cy="16" r="2.6" fill="var(--sol)"/></svg>`;
+
 export const SECTION_LABEL: Record<Section, string> = { energy: "Énergie", network: "Réseau", cameras: "Caméras", domotique: "Domotique", settings: "Réglages" };
 const SECTION_ICON: Record<Section, string> = { energy: "zap", network: "wifi", cameras: "cam", domotique: "bulb", settings: "sliders" };
 const NET_KINDS = ["new_mac", "freebox_cpu", "freebox_upload", "freebox_offline"];
@@ -21,7 +24,7 @@ export class Shell {
     root.innerHTML = `
       <header class="bar">
         <div class="brand">
-          <button type="button" class="home-btn" data-act="homes" aria-haspopup="menu" aria-expanded="false"><span class="mk">${ic("home", 15)}</span><b data-b="home-name">Maison</b>${ic("chevD", 14)}</button>
+          <button type="button" class="home-btn" data-act="homes" aria-haspopup="menu" aria-expanded="false"><span class="mk" title="Dari">${DARI_MARK}</span><b data-b="home-name">Maison</b>${ic("chevD", 14)}</button>
           <div class="menu" data-b="home-menu" role="menu" hidden></div>
           <span class="st" data-b="live"><i></i><span class="tx">Connexion</span></span>
         </div>

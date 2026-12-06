@@ -1,10 +1,12 @@
 /* Cameras page: live streams first (local go2rtc relay and Home Assistant cameras), setup tucked below. */
 import { homeApi, send } from "./api";
+import { HaFlow } from "./ha-flow";
 import { activeHa, canManage, canManagePrimary, isPrimary, loadCameras, loadHa, S, type Page, type Topic } from "./store";
 import type { CameraPublic, HaEntity, LanScanResponse } from "./types";
 import { esc, ic, say, val } from "./ui";
 
 type Mode = "mp4" | "mjpeg" | "snap";
+const CAM_DRIVERS: [handler: string, name: string][] = [["blink", "Blink"], ["reolink", "Reolink"], ["tplink", "Tapo"]];
 
 export class CamerasPage implements Page {
   private root!: HTMLElement;
@@ -12,6 +14,7 @@ export class CamerasPage implements Page {
   private timers: number[] = [];
   private scan: LanScanResponse | null = null;
   private drawn = "";
+  private flow!: HaFlow;
 
   mount(root: HTMLElement): void {
     this.root = root;
@@ -36,6 +39,7 @@ export class CamerasPage implements Page {
         </details>` : ""}
       </section>`;
     root.addEventListener("click", this.onClick);
+    this.flow = new HaFlow(S.homeId, () => loadHa());
     this.timers.push(window.setInterval(() => this.refreshSnapshots(), 10_000));
     if (!isPrimary()) this.timers.push(window.setInterval(() => loadHa(), 60_000));
     this.render();
@@ -48,6 +52,7 @@ export class CamerasPage implements Page {
   unmount(): void {
     this.timers.forEach(clearInterval);
     this.timers = [];
+    this.flow.destroy();
     this.root.removeEventListener("click", this.onClick);
     this.root.querySelectorAll("video").forEach((v) => { v.pause(); v.removeAttribute("src"); v.load(); });
   }
@@ -71,8 +76,9 @@ export class CamerasPage implements Page {
     const total = local.length + ha.length;
     this.set("hcap", isPrimary() ? `Caméras · relais local ${relay ? "actif" : '<span class="alr">arrêté</span>'}` : "Caméras · Home Assistant");
     this.set("hero", `${total}<span class="u">flux</span>`);
-    const haCfg = activeHa()?.configured;
-    this.set("side", !haCfg && canManage() ? `<a class="cta" href="#settings/maison">${ic("plug", 15)}<span>Connecter Home Assistant</span></a>` : "");
+    const hub = activeHa(), ctrl = canManage();
+    const add = `<div class="zone ca-add"><span class="cap">${ic("plus", 13)} Ajouter via Home Assistant</span><span class="acts">${CAM_DRIVERS.map(([h, n]) => `<button type="button" class="btn sm" data-flow="${h}|${n}">${n}</button>`).join("")}</span></div>`;
+    this.set("side", !ctrl ? "" : !hub?.configured ? `<a class="cta" href="#settings/maison">${ic("plug", 15)}<span>Connecter Home Assistant</span></a>` : hub.reachable ? add : "");
     /* Re-render the grid only when the set of streams changes, so playing videos are not restarted. */
     const key = JSON.stringify([local.map((c) => [c.id, this.modes[c.id] ?? "mp4"]), ha.map((c) => c.entity_id), canManagePrimary()]);
     if (key === this.drawn) return;
@@ -112,6 +118,11 @@ export class CamerasPage implements Page {
 
   private onClick = async (e: Event) => {
     const t = e.target as HTMLElement;
+    const fl = t.closest<HTMLElement>("[data-flow]");
+    if (fl) {
+      const [handler, name] = fl.dataset.flow!.split("|");
+      return void this.flow.open(handler, name);
+    }
     const m = t.closest<HTMLElement>("[data-mode]");
     if (m) {
       const [id, mode] = m.dataset.mode!.split(":");
