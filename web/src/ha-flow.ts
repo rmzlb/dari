@@ -76,10 +76,20 @@ function renderHaText(raw: string, placeholders?: Record<string, string> | null)
       s = s.split(`{${k}}`).join(String(v ?? ""));
     }
   }
-  const escaped = esc(s);
+  let idx = 0;
+  const escaped = esc(s)
+    .split("\n")
+    .map((line) => {
+      const m = line.match(/^\s*\d+\.\s+(.*)$/);
+      if (m) { idx += 1; return `<b>${idx}.</b> ${m[1]}`; }
+      if (line.trim() === "") idx = 0;
+      return line;
+    })
+    .join("\n");
   return escaped
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener" class="fl-link">$1 ↗</a>')
     .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+    .replace(/\*([^*\n]+)\*/g, "<em>$1</em>")
     .replace(/`([^`]+)`/g, "<code>$1</code>")
     .replace(/\n/g, "<br/>");
 }
