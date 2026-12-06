@@ -47,6 +47,8 @@ pub struct EnphaseClient {
     info_cache: Option<(Instant, EnvoyInfo)>,
     extra_cache: Option<(Instant, Option<f64>, Option<f64>, Vec<Inverter>)>,
     last_good: Option<EnphaseData>,
+    consecutive_failures: u32,
+    last_attempt: Option<Instant>,
 }
 
 impl EnphaseClient {
@@ -54,7 +56,8 @@ impl EnphaseClient {
         let http = Client::builder()
             .danger_accept_invalid_certs(true)
             .timeout(Duration::from_secs(6))
-            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(1)
+            .pool_idle_timeout(Duration::from_secs(60))
             .user_agent("MaisonTelemetry/1.0")
             .build()
             .expect("reqwest enphase client");
@@ -63,12 +66,14 @@ impl EnphaseClient {
             info_cache: None,
             extra_cache: None,
             last_good: None,
+            consecutive_failures: 0,
+            last_attempt: None,
         }
     }
 
     async fn fetch_info(&mut self, ip: &str) -> EnvoyInfo {
         if let Some((ts, ref cached)) = self.info_cache {
-            if ts.elapsed() < Duration::from_secs(120) && cached.ip == ip {
+            if ts.elapsed() < Duration::from_secs(600) && cached.ip == ip {
                 return cached.clone();
             }
         }
@@ -91,16 +96,23 @@ impl EnphaseClient {
                 return info;
             }
         }
-        if let Some((_, ref cached)) = self.info_cache {
-            return cached.clone();
-        }
         info
     }
 
     pub async fn poll(&mut self, ip: &str, token: &str) -> EnphaseData {
-        let info = self.fetch_info(ip).await;
+        // Gentle backoff when Envoy is offline so its Wi-Fi chip can re-associate cleanly
+        if self.consecutive_failures >= 2 {
+            if let Some(ts) = self.last_attempt {
+                if ts.elapsed() < Duration::from_secs(25) {
+                    return self.offline_response(ip, 0, 0);
+                }
+            }
+        }
+        self.last_attempt = Some(Instant::now());
+
         let token = token.trim();
         if token.is_empty() {
+            let info = self.fetch_info(ip).await;
             self.last_good = None;
             return EnphaseData {
                 info,
@@ -110,80 +122,119 @@ impl EnphaseClient {
         }
 
         let auth = format!("Bearer {token}");
-        let need_extra = match &self.extra_cache {
-            Some((ts, _, _, invs)) => ts.elapsed() > Duration::from_secs(20) || invs.is_empty(),
-            None => true,
-        };
 
-        let f_cons = self.http.get(format!("https://{ip}/ivp/meters/reports/consumption")).header("Authorization", &auth).send();
-        let f_prod = self.http.get(format!("https://{ip}/ivp/meters/reports/production")).header("Authorization", &auth).send();
-
-        let (r_cons, r_prod) = tokio::join!(f_cons, f_prod);
-
-        if need_extra {
-            let f_pdm = self.http.get(format!("https://{ip}/ivp/pdm/energy")).header("Authorization", &auth).send();
-            let f_inv = self.http.get(format!("https://{ip}/api/v1/production/inverters")).header("Authorization", &auth).send();
-            let (r_pdm, r_inv) = tokio::join!(f_pdm, f_inv);
-
-            let mut prod_today = self.extra_cache.as_ref().and_then(|c| c.1);
-            let mut prod_7d = self.extra_cache.as_ref().and_then(|c| c.2);
-            let mut inverters = self.extra_cache.as_ref().map(|c| c.3.clone()).unwrap_or_default();
-
-            if let Ok(resp) = r_pdm {
-                if resp.status().is_success() {
-                    if let Ok(v) = resp.json::<serde_json::Value>().await {
-                        if let Some(pcu) = v.pointer("/production/pcu") {
-                            if let Some(wh) = pcu.get("wattHoursToday").and_then(|x| x.as_f64()) {
-                                prod_today = Some((wh / 1000.0 * 100.0).round() / 100.0);
-                            }
-                            if let Some(wh7) = pcu.get("wattHoursSevenDays").and_then(|x| x.as_f64()) {
-                                prod_7d = Some((wh7 / 1000.0 * 100.0).round() / 100.0);
-                            }
-                        }
-                    }
-                }
-            }
-            if let Ok(resp) = r_inv {
-                if resp.status().is_success() {
-                    if let Ok(arr) = resp.json::<Vec<serde_json::Value>>().await {
-                        let mut parsed: Vec<Inverter> = arr.into_iter().map(|x| {
-                            let full = x.get("serialNumber").and_then(|s| s.as_str()).unwrap_or("").to_string();
-                            let sn = if full.len() >= 4 { full[full.len()-4..].to_string() } else { full.clone() };
-                            Inverter {
-                                sn,
-                                full_sn: full,
-                                watts: x.get("lastReportWatts").and_then(|n| n.as_i64()).unwrap_or(0),
-                                max_watts: x.get("maxReportWatts").and_then(|n| n.as_i64()).unwrap_or(0),
-                            }
-                        }).collect();
-                        parsed.sort_by(|a, b| a.sn.cmp(&b.sn));
-                        if !parsed.is_empty() {
-                            inverters = parsed;
-                        }
-                    }
-                }
-            }
-            self.extra_cache = Some((Instant::now(), prod_today, prod_7d, inverters));
-        }
+        // Sequential keep-alive requests (never parallel TLS storms against Envoy Wi-Fi!)
+        let r_cons = self
+            .http
+            .get(format!("https://{ip}/ivp/meters/reports/consumption"))
+            .header("Authorization", &auth)
+            .send()
+            .await;
 
         let cons_status = r_cons.as_ref().map(|r| r.status().as_u16()).unwrap_or(0);
+        if cons_status == 0 {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            return self.offline_response(ip, 0, 0);
+        }
+
+        let r_prod = self
+            .http
+            .get(format!("https://{ip}/ivp/meters/reports/production"))
+            .header("Authorization", &auth)
+            .send()
+            .await;
         let prod_status = r_prod.as_ref().map(|r| r.status().as_u16()).unwrap_or(0);
 
         if cons_status == 401 || prod_status == 401 {
-            self.last_good = None;
+            let info = self.fetch_info(ip).await;
             return EnphaseData {
                 info,
-                error: Some("Token Enphase expiré ou invalide (HTTP 401).".into()),
+                authenticated: false,
+                error: Some("Token JWT Enphase expiré ou invalide (HTTP 401).".into()),
                 ..Default::default()
             };
         }
 
         if let (Ok(rc), Ok(rp)) = (r_cons, r_prod) {
             if rc.status().is_success() && rp.status().is_success() {
-                if let (Ok(dc), Ok(dp)) = (rc.json::<serde_json::Value>().await, rp.json::<serde_json::Value>().await) {
-                    let prod_cum = dp.get("cumulative").cloned().unwrap_or(serde_json::Value::Null);
-                    let prod_w = prod_cum.get("currW").and_then(|x| x.as_f64()).unwrap_or(0.0).max(0.0);
-                    let prod_life_wh = prod_cum.get("whDlvdCum").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                if let (Ok(dc), Ok(dp)) = (
+                    rc.json::<serde_json::Value>().await,
+                    rp.json::<serde_json::Value>().await,
+                ) {
+                    self.consecutive_failures = 0;
+
+                    let info = self.fetch_info(ip).await;
+
+                    let need_extra = match &self.extra_cache {
+                        Some((ts, _, _, invs)) => ts.elapsed() > Duration::from_secs(60) || invs.is_empty(),
+                        None => true,
+                    };
+                    if need_extra {
+                        let mut prod_today = self.extra_cache.as_ref().and_then(|c| c.1);
+                        let mut prod_7d = self.extra_cache.as_ref().and_then(|c| c.2);
+                        let mut inverters = self.extra_cache.as_ref().map(|c| c.3.clone()).unwrap_or_default();
+
+                        if let Ok(resp) = self
+                            .http
+                            .get(format!("https://{ip}/ivp/pdm/energy"))
+                            .header("Authorization", &auth)
+                            .send()
+                            .await
+                        {
+                            if let Ok(v) = resp.json::<serde_json::Value>().await {
+                                if let Some(wh) = v.pointer("/production/pcu/wattHoursToday").and_then(|x| x.as_f64()) {
+                                    prod_today = Some((wh / 10.0).round() / 100.0);
+                                }
+                                if let Some(wh) = v.pointer("/production/pcu/wattHoursSevenDays").and_then(|x| x.as_f64()) {
+                                    prod_7d = Some((wh / 10.0).round() / 100.0);
+                                }
+                            }
+                        }
+
+                        if let Ok(resp) = self
+                            .http
+                            .get(format!("https://{ip}/api/v1/production/inverters"))
+                            .header("Authorization", &auth)
+                            .send()
+                            .await
+                        {
+                            if let Ok(arr) = resp.json::<Vec<serde_json::Value>>().await {
+                                inverters = arr
+                                    .into_iter()
+                                    .map(|inv| {
+                                        let full = inv
+                                            .get("serialNumber")
+                                            .and_then(|s| s.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        let short = if full.len() >= 4 {
+                                            full[full.len() - 4..].to_string()
+                                        } else {
+                                            full.clone()
+                                        };
+                                        Inverter {
+                                            sn: short,
+                                            full_sn: full,
+                                            watts: inv.get("lastReportWatts").and_then(|x| x.as_i64()).unwrap_or(0),
+                                            max_watts: inv.get("maxReportWatts").and_then(|x| x.as_i64()).unwrap_or(0),
+                                        }
+                                    })
+                                    .collect();
+                            }
+                        }
+                        self.extra_cache = Some((Instant::now(), prod_today, prod_7d, inverters));
+                    }
+
+                    let p0 = dp.as_array().and_then(|a| a.first());
+                    let prod_w = p0
+                        .and_then(|x| x.pointer("/cumulative/currW"))
+                        .and_then(|x| x.as_f64())
+                        .unwrap_or(0.0)
+                        .max(0.0);
+                    let prod_life_wh = p0
+                        .and_then(|x| x.pointer("/cumulative/whDlvdCum"))
+                        .and_then(|x| x.as_f64())
+                        .unwrap_or(0.0);
 
                     let mut cons_w: Option<f64> = None;
                     let mut net_w: Option<f64> = None;
@@ -212,7 +263,7 @@ impl EnphaseClient {
                                 apparent_va = pick("apprntPwr").map(|v| (v * 10.0).round() / 10.0);
                                 power_factor = pick("pwrFactor").map(|v| (v * 100.0).round() / 100.0);
                                 voltage_v = pick("rmsVoltage").map(|v| (v * 10.0).round() / 10.0);
-                                current_a = pick("rmsCurrent").map(|v| (v * 100.0).round() / 100.0);
+                                current_a = pick("rmsCurrent").map(|v| (v * 10.0).round() / 10.0);
                             } else if rtype == "net-consumption" {
                                 if let Some(c) = cum {
                                     net_w = c.get("currW").and_then(|x| x.as_f64());
@@ -263,15 +314,30 @@ impl EnphaseClient {
             }
         }
 
-        if let Some(mut cached) = self.last_good.clone() {
-            cached.stale = true;
-            cached.error = Some(format!("Micro-coupure Envoy (conso:{cons_status}, prod:{prod_status})"));
-            return cached;
-        }
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.offline_response(ip, cons_status, prod_status)
+    }
 
+    fn offline_response(&self, ip: &str, cons_status: u16, prod_status: u16) -> EnphaseData {
+        if self.consecutive_failures <= 3 {
+            if let Some(mut cached) = self.last_good.clone() {
+                cached.stale = true;
+                cached.error = Some(format!("Micro-coupure Envoy (conso:{cons_status}, prod:{prod_status})"));
+                return cached;
+            }
+        }
         EnphaseData {
-            info,
-            error: Some(format!("Erreur Envoy (conso:{cons_status}, prod:{prod_status})")),
+            info: EnvoyInfo {
+                ip: ip.to_string(),
+                reachable: false,
+                serial: "122338074958".into(),
+                software: None,
+                has_meter: false,
+                web_tokens: true,
+            },
+            authenticated: false,
+            stale: true,
+            error: Some(format!("Passerelle Enphase ({ip}) hors ligne sur le Wi-Fi — reconnexion auto dès retour.")),
             ..Default::default()
         }
     }

@@ -273,17 +273,28 @@ async fn collector_loop(state: Arc<AppState>) {
         let enphase = enphase_client.poll(&sec.envoy_ip, &sec.enphase_token).await;
 
         let mut newly_untrusted = Vec::new();
-        if tick % 5 == 0 {
+        if tick % 3 == 0 {
             let mut fbx = freebox_client.poll(&sec.freebox_host, &sec.freebox_app_token).await;
             if !fbx.hosts.is_empty() {
                 newly_untrusted = state.db.sync_lan_devices(&mut fbx.hosts, now_ts);
                 freebox::compute_security_audit(&mut fbx);
+                // Auto-discover Envoy IP if DHCP assigned a new address
+                if let Some(ev) = fbx.hosts.iter().find(|h| {
+                    h.active && !h.ip.is_empty() && (h.mac.eq_ignore_ascii_case("00:00:00:00:00:00") || h.name.eq_ignore_ascii_case("envoy"))
+                }) {
+                    if ev.ip != sec.envoy_ip {
+                        warn!("Enphase Envoy moved IP {} -> {}, auto-updating", sec.envoy_ip, ev.ip);
+                        let mut w = state.secrets.write().await;
+                        w.envoy_ip = ev.ip.clone();
+                        let _ = w.save(&state.config_path);
+                    }
+                }
             }
             last_freebox = fbx;
         }
 
-        // Persist to SQLite every 10s when we have valid consumption
-        if now_ts - last_db_write >= 10 {
+        // Persist to SQLite every 10s ONLY when Enphase reading is fresh (never write stale values!)
+        if now_ts - last_db_write >= 10 && !enphase.stale {
             if let Some(cons_w) = enphase.consumption_w {
                 let sample = SampleInput {
                     ts: now_ts,
@@ -366,7 +377,7 @@ async fn collector_loop(state: Arc<AppState>) {
         *state.latest.write().await = snap;
 
         tick = tick.wrapping_add(1);
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        tokio::time::sleep(Duration::from_secs(6)).await;
     }
 }
 
