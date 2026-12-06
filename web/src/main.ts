@@ -124,7 +124,7 @@ interface TelemetrySnapshot {
   cre_tariffs?: CreTariffCatalog | null;
   user_email?: string | null;
 }
-interface HistoryPoint { ts: number; label: string; cons_kw: number; cons_max_kw: number; prod_kw: number; net_kw: number; baseline_kw: number | null; baseline_hi_kw: number | null; }
+interface HistoryPoint { ts: number; label: string; cons_kw: number; cons_max_kw: number; prod_kw: number; net_kw: number; baseline_kw: number | null; baseline_hi_kw: number | null; cost_eur?: number; saved_eur?: number; }
 interface HistoryResponse {
   range: string; unit: string; kind: string; points: HistoryPoint[];
   total_cons_kwh: number; total_prod_kwh: number; total_cost_eur: number; solar_saved_eur: number;
@@ -223,6 +223,7 @@ type Section = "energy" | "network" | "cameras" | "domotique" | "settings";
 const S = {
   section: "energy" as Section,
   energyMode: "simple" as "simple" | "cons",
+  energyUnit: "power" as "power" | "eur",
   tf: "24h" as "1h" | "24h" | "7d" | "30d" | "1y",
   netTf: "24h" as "1h" | "24h",
   lanFilter: "active" as "active" | "all" | "wifi" | "eth" | "priv" | "untrusted",
@@ -480,6 +481,7 @@ function renderTopbar() {
       <div class="tb-title">${ic("zap", 15)}<span>Énergie &amp; Habitudes</span><small>Enphase · 9 micro-onduleurs</small></div>
       <div class="tb-r">
         ${renderWeatherPill()}
+        <div class="seg"><button data-eunit="power" aria-pressed="${S.energyUnit === "power"}">kWh</button><button data-eunit="eur" aria-pressed="${S.energyUnit === "eur"}">Coût €</button></div>
         <div class="seg"><button data-emode="simple" aria-pressed="${S.energyMode === "simple"}">Simple</button><button data-emode="cons" aria-pressed="${S.energyMode === "cons"}">Consolidé</button></div>
         <div class="seg">${(["1h", "24h", "7d", "30d", "1y"] as const).map((k) => `<button data-tf="${k}" aria-pressed="${S.tf === k}">${k === "1y" ? "TOUT" : k.toUpperCase().replace("D", "J")}</button>`).join("")}</div>
       </div>`;
@@ -1450,18 +1452,36 @@ function renderSettingsPage(snap: TelemetrySnapshot): string {
     body = `
       <div class="lin-hd">
         <div>
-          <h2>Accès &amp; Membres — ${esc(hName)}</h2>
-          <p>Gérez qui peut accéder à <strong>${esc(hName)}</strong> et son rôle. Chaque email ajouté est automatiquement autorisé dans Cloudflare Access OTP.</p>
+          <h2>Maison &amp; Membres — ${esc(hName)}</h2>
+          <p>Modifiez le nom, l'adresse (ville météo AROME), les emails et les rôles d'accès de <strong>${esc(hName)}</strong>.</p>
         </div>
         <span class="pill ok">${esc(h?.my_role || "owner")} · OTP 30 j</span>
       </div>
 
+      ${canManage && h ? `
+      <div class="lin-subcap"><span>Identité &amp; Adresse de la maison</span></div>
+      <div class="lin-group">
+        <div class="lin-row">
+          <div class="lin-k"><strong>Nom de la maison</strong><span>Affiché dans le sélecteur en haut à gauche.</span></div>
+          <div class="lin-v"><input id="edit-home-name" type="text" value="${esc(h.name)}" /></div>
+        </div>
+        <div class="lin-row">
+          <div class="lin-k"><strong>Adresse / Ville (météo locale)</strong><span>Géocodage automatique Météo-France AROME (${nf(h.lat, 3)}, ${nf(h.lon, 3)}).</span></div>
+          <div class="lin-v">
+            <input id="edit-home-city" type="text" value="${esc(h.city)}" placeholder="ex: Grenoble, Meylan, Lyon…" />
+            <button class="btn pri sm" id="save-home-meta">Enregistrer</button>
+          </div>
+        </div>
+      </div>
+      <div class="lin-msg-line" id="home-meta-msg"></div>` : ""}
+
       ${canManage ? `
+      <div class="lin-subcap"><span>Inviter un membre dans ${esc(hName)}</span></div>
       <div class="lin-group">
         <div class="lin-row">
           <div class="lin-k">
-            <strong>Inviter un membre dans ${esc(hName)}</strong>
-            <span>Synchronisé automatiquement avec Cloudflare Zero Trust.</span>
+            <strong>Nouvel utilisateur</strong>
+            <span>Synchronisé automatiquement avec Cloudflare Access OTP.</span>
           </div>
           <div class="lin-v lin-add">
             <input id="hm-add-email" type="email" placeholder="prenom@domaine.fr" autocomplete="off" />
@@ -1478,8 +1498,8 @@ function renderSettingsPage(snap: TelemetrySnapshot): string {
       <div class="lin-msg-line" id="cf-msg">${S.accessError ? `<span style="color:var(--al)">${esc(S.accessError)}</span>` : ""}</div>
 
       <div class="lin-subcap">
-        <span>Membres de ${esc(hName)} (${members.length})</span>
-        <span style="font-weight:400;text-transform:none">Cloudflare Access : ${cfCount} email(s) actifs</span>
+        <span>Membres de ${esc(hName)} (${members.length}) — cliquez sur un email ou rôle pour modifier</span>
+        <span style="font-weight:400;text-transform:none">Cloudflare : ${cfCount} email(s)</span>
       </div>
 
       <div class="lin-group">
@@ -1487,16 +1507,25 @@ function renderSettingsPage(snap: TelemetrySnapshot): string {
           ? members.map((m) => {
               const isMe = curUser && m.email.toLowerCase() === curUser;
               const init = m.email.slice(0, 1).toUpperCase();
-              return `<div class="lin-row lin-member">
-                <div class="lin-user">
+              return `<div class="lin-row lin-member" data-member-row="${esc(m.email)}">
+                <div class="lin-user" style="flex:1">
                   <span class="lin-av">${esc(init)}</span>
-                  <div>
-                    <strong class="mono">${esc(m.email)}</strong>
-                    <span>${isMe ? "Session active · protégé" : `Accès à ${esc(hName)} uniquement`}</span>
+                  <div style="flex:1;min-width:0">
+                    ${canManage && !isMe
+                      ? `<input class="lin-inline-inp mono" data-mem-email="${esc(m.email)}" type="email" value="${esc(m.email)}" />`
+                      : `<strong class="mono">${esc(m.email)}</strong>`}
+                    <span>${isMe ? "Session active · protégé" : `Accès à ${esc(hName)}`}</span>
                   </div>
                 </div>
-                <div class="lin-v">
-                  <span class="pill ${m.role === "owner" ? "ok" : ""}">${esc(m.role)}</span>
+                <div class="lin-v" style="gap:6px">
+                  ${canManage
+                    ? `<select class="mem-role-sel" data-mem-role="${esc(m.email)}" style="min-width:104px;padding:4px 8px">
+                        <option value="owner" ${m.role === "owner" ? "selected" : ""}>Owner</option>
+                        <option value="admin" ${m.role === "admin" ? "selected" : ""}>Admin</option>
+                        <option value="member" ${m.role === "member" ? "selected" : ""}>Membre</option>
+                      </select>`
+                    : `<span class="pill ${m.role === "owner" ? "ok" : ""}">${esc(m.role)}</span>`}
+                  ${canManage && !isMe ? `<button class="btn sm" data-mem-save="${esc(m.email)}">OK</button>` : ""}
                   ${!isMe && canManage ? `<button class="btn sm ghost-del" data-hm-del="${esc(hId)}|${esc(m.email)}">Retirer</button>` : ""}
                 </div>
               </div>`;
@@ -1788,6 +1817,80 @@ function bindSettingsEvents() {
     });
   });
 
+  // Edit Home Name & City/Address (auto re-geocodes Météo-France AROME!)
+  document.getElementById("save-home-meta")?.addEventListener("click", async () => {
+    const h = activeHome();
+    if (!h) return;
+    const name = (document.getElementById("edit-home-name") as HTMLInputElement)?.value.trim();
+    const city = (document.getElementById("edit-home-city") as HTMLInputElement)?.value.trim();
+    const msg = document.getElementById("home-meta-msg");
+    if (msg) msg.textContent = "Mise à jour + géocodage météo…";
+    const r = await fetch(`/api/homes/${encodeURIComponent(h.id)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, city }),
+    });
+    if (r.ok) {
+      await fetchHomes();
+      await fetchHomeWeather(h.id);
+      render(true);
+      const m2 = document.getElementById("home-meta-msg");
+      if (m2) m2.innerHTML = `<span style="color:var(--ok)">Maison &amp; météo locale mises à jour.</span>`;
+    } else if (msg) {
+      const err = await r.json().catch(() => ({}));
+      msg.innerHTML = `<span style="color:var(--al)">${esc(err.error || "Erreur")}</span>`;
+    }
+  });
+
+  // Inline edit member role (auto-save on select change) & email (OK / Enter)
+  const updateMember = async (oldEmail: string, newEmail?: string, role?: string, feedbackBtn?: HTMLButtonElement) => {
+    const hid = activeHome()?.id || "bulle";
+    const msg = document.getElementById("cf-msg");
+    const r = await fetch(`/api/homes/${encodeURIComponent(hid)}/members/${encodeURIComponent(oldEmail)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ new_email: newEmail, role }),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (r.ok && Array.isArray(data)) {
+      S.homeMembers = data;
+      if (feedbackBtn) { feedbackBtn.textContent = "✓"; setTimeout(() => { feedbackBtn.textContent = "OK"; }, 1200); }
+      if (newEmail && newEmail !== oldEmail) {
+        await fetchAccessEmails();
+        render(true);
+      }
+      if (msg) msg.innerHTML = `<span style="color:var(--ok)">Membre mis à jour.</span>`;
+    } else if (msg) {
+      msg.innerHTML = `<span style="color:var(--al)">${esc(data.error || "Erreur mise à jour")}</span>`;
+      await fetchHomeMembers(hid);
+      render(true);
+    }
+  };
+  document.querySelectorAll<HTMLSelectElement>("[data-mem-role]").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      updateMember(sel.dataset.memRole!, undefined, sel.value);
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-mem-save]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const oldEmail = btn.dataset.memSave!;
+      const row = btn.closest("[data-member-row]")!;
+      const inp = row.querySelector<HTMLInputElement>("[data-mem-email]");
+      const sel = row.querySelector<HTMLSelectElement>("[data-mem-role]");
+      updateMember(oldEmail, inp?.value.trim(), sel?.value, btn);
+    });
+  });
+  document.querySelectorAll<HTMLInputElement>("[data-mem-email]").forEach((inp) => {
+    inp.addEventListener("keydown", (e) => {
+      if ((e as KeyboardEvent).key === "Enter") {
+        const oldEmail = inp.dataset.memEmail!;
+        const row = inp.closest("[data-member-row]")!;
+        const sel = row.querySelector<HTMLSelectElement>("[data-mem-role]");
+        updateMember(oldEmail, inp.value.trim(), sel?.value);
+      }
+    });
+  });
+
   // Home Members + RBAC + auto Cloudflare Access sync
   const doAddMember = async () => {
     const h = activeHome();
@@ -2052,55 +2155,93 @@ function mountEnergyChart() {
     el.innerHTML = '<div class="off">Collecte SQLite en cours…</div>';
     return;
   }
-  const key = `energy:${S.energyMode}:${S.tf}`;
+  const isEur = S.energyUnit === "eur";
+  const key = `energy:${S.energyMode}:${S.tf}:${S.energyUnit}`;
   if (chart && (chartDomKey !== key || chart.getDom() !== el)) { chart.dispose(); chart = null; }
   if (!chart) { el.innerHTML = ""; chart = echarts.init(el, undefined, { renderer: "canvas" }); chartDomKey = key; }
 
-  const c = { cons: cssv("--cons"), sol: cssv("--sol"), pk: cssv("--pk"), ln: cssv("--ln"), tx: cssv("--tx"), tx3: cssv("--tx3"), pn: cssv("--pn"), pn2: cssv("--pn2"), f: cssv("--f"), fm: cssv("--fm") };
-  const bar = hist.kind === "bar", simple = S.energyMode === "simple", dec = hist.unit === "kWh" ? 1 : 2;
-  const pts = hist.points, x = pts.map((p) => p.label), consData = pts.map((p) => p.cons_kw), solData = pts.map((p) => p.prod_kw), baseData = pts.map((p) => p.baseline_kw);
-  const hasBase = !bar && baseData.some((v) => v != null);
-  let peakIdx = 0; pts.forEach((p, i) => { if (p.cons_kw > pts[peakIdx].cons_kw) peakIdx = i; });
-  const every = Math.max(1, Math.floor(pts.length / 6));
+  const c = { cons: cssv("--cons"), sol: cssv("--sol"), grd: cssv("--grd"), ok: cssv("--ok"), pk: cssv("--pk"), ln: cssv("--ln"), tx: cssv("--tx"), tx3: cssv("--tx3"), pn: cssv("--pn"), pn2: cssv("--pn2"), f: cssv("--f"), fm: cssv("--fm") };
+  const bar = hist.kind === "bar" || isEur;
+  const simple = S.energyMode === "simple";
+  const dec = isEur ? (S.tf === "1y" ? 0 : 2) : (hist.unit === "kWh" ? 1 : 2);
+  const unitLbl = isEur ? "€" : hist.unit;
+
+  const pts = hist.points;
+  const x = pts.map((p) => p.label);
+  const primaryData = isEur ? pts.map((p) => p.cost_eur ?? 0) : pts.map((p) => p.cons_kw);
+  const secondaryData = isEur ? pts.map((p) => p.saved_eur ?? 0) : pts.map((p) => p.prod_kw);
+  const baseData = pts.map((p) => p.baseline_kw);
+  const hasBase = !isEur && !bar && baseData.some((v) => v != null);
+
+  let peakIdx = 0;
+  primaryData.forEach((v, i) => { if (v > primaryData[peakIdx]) peakIdx = i; });
+  const every = Math.max(1, Math.floor(pts.length / 7));
+
+  const primaryColor = isEur ? c.grd : c.cons;
+  const secondaryColor = isEur ? c.ok : c.sol;
 
   const seriesList: echarts.SeriesOption[] = [
     {
-      name: "Conso", type: bar ? "bar" : "line", data: consData, showSymbol: pts.length <= 2,
-      step: !simple && !bar ? "end" : false, smooth: !bar && simple ? 0.18 : false,
-      lineStyle: { width: simple ? 1.75 : 1.5, color: c.cons },
-      itemStyle: { color: bar ? hexA(c.cons, 0.78) : c.cons, borderRadius: [2, 2, 0, 0] },
-      areaStyle: bar ? undefined : { color: hexA(c.cons, simple ? 0.07 : 0.045) },
-      barMaxWidth: simple ? 14 : 10,
-      markPoint: pts.length > 3 ? {
+      name: isEur ? "Coût EDF (€)" : "Conso",
+      type: bar ? "bar" : "line",
+      data: primaryData,
+      showSymbol: pts.length <= 2,
+      step: !simple && !bar ? "end" : false,
+      smooth: !bar && simple ? 0.18 : false,
+      lineStyle: { width: simple ? 1.75 : 1.5, color: primaryColor },
+      itemStyle: { color: bar ? hexA(primaryColor, 0.82) : primaryColor, borderRadius: [3, 3, 0, 0] },
+      areaStyle: bar ? undefined : { color: hexA(primaryColor, simple ? 0.07 : 0.045) },
+      barMaxWidth: simple ? 18 : 12,
+      markPoint: pts.length > 2 && primaryData[peakIdx] > 0 ? {
         symbol: "circle", symbolSize: 7, silent: true,
-        data: [{ name: "Pic", coord: [peakIdx, pts[peakIdx].cons_kw], value: nf(pts[peakIdx].cons_kw, dec), itemStyle: { color: c.pk, borderColor: c.pn, borderWidth: 2 } }],
+        data: [{ name: "Pic", coord: [peakIdx, primaryData[peakIdx]], value: isEur ? `${nf(primaryData[peakIdx], dec)} €` : nf(primaryData[peakIdx], dec), itemStyle: { color: c.pk, borderColor: c.pn, borderWidth: 2 } }],
         label: { show: true, position: "top", distance: 5, color: c.tx, fontSize: 10, fontFamily: c.fm },
       } : undefined,
     },
     {
-      name: "Solaire", type: bar ? "bar" : "line", data: solData, showSymbol: false, smooth: !bar ? 0.2 : false,
-      lineStyle: { width: 1.5, color: c.sol }, itemStyle: { color: c.sol, borderRadius: [2, 2, 0, 0] },
-      areaStyle: bar ? undefined : { color: hexA(c.sol, simple ? 0.16 : 0.1) }, barMaxWidth: simple ? 14 : 10,
+      name: isEur ? "Économie solaire (€)" : "Solaire",
+      type: bar ? "bar" : "line",
+      data: secondaryData,
+      showSymbol: false,
+      smooth: !bar ? 0.2 : false,
+      lineStyle: { width: 1.5, color: secondaryColor },
+      itemStyle: { color: secondaryColor, borderRadius: [3, 3, 0, 0] },
+      areaStyle: bar ? undefined : { color: hexA(secondaryColor, simple ? 0.16 : 0.1) },
+      barMaxWidth: simple ? 18 : 12,
     },
   ];
-  if (hasBase) seriesList.push({ name: "Habitude", type: "line", data: baseData, showSymbol: false, lineStyle: { width: 1.2, type: "dashed", color: c.tx3 }, itemStyle: { color: c.tx3 } });
+  if (hasBase) {
+    seriesList.push({ name: "Habitude", type: "line", data: baseData, showSymbol: false, lineStyle: { width: 1.2, type: "dashed", color: c.tx3 }, itemStyle: { color: c.tx3 } });
+  }
 
   chart.setOption({
     animation: false,
-    grid: simple ? { top: 22, right: 10, bottom: 22, left: 36 } : { top: 18, right: 8, bottom: 20, left: 32 },
+    grid: simple ? { top: 24, right: 12, bottom: 22, left: 46 } : { top: 20, right: 10, bottom: 20, left: 40 },
     tooltip: {
-      trigger: "axis", backgroundColor: c.pn2, borderColor: c.ln, borderWidth: 1, padding: [6, 8],
+      trigger: "axis", backgroundColor: c.pn2, borderColor: c.ln, borderWidth: 1, padding: [8, 10],
       textStyle: { color: c.tx, fontSize: 11, fontFamily: c.f },
       axisPointer: { type: bar ? "shadow" : "line", lineStyle: { color: c.tx3, width: 1 } },
       formatter: (ps: unknown) => {
-        const arr = ps as { axisValue: string; value: number | null; seriesName: string; color: string }[];
+        const arr = ps as { dataIndex: number; axisValue: string; value: number | null; seriesName: string; color: string }[];
         if (!arr?.length) return "";
-        return `<div style="color:${c.tx3};margin-bottom:3px">${esc(arr[0].axisValue)}</div>`
-          + arr.map((p) => `<div style="display:flex;align-items:center;gap:8px"><i style="display:inline-block;width:10px;height:2px;background:${p.color}"></i><b>${p.value == null ? "—" : nf(p.value, dec) + " " + hist.unit}</b><span style="color:${c.tx3}">${esc(p.seriesName)}</span></div>`).join("");
+        const pt = pts[arr[0].dataIndex];
+        const rows = arr.map((p) => `<div style="display:flex;align-items:center;gap:8px"><i style="display:inline-block;width:10px;height:2px;background:${p.color}"></i><b>${p.value == null ? "—" : nf(p.value, dec) + " " + unitLbl}</b><span style="color:${c.tx3}">${esc(p.seriesName)}</span></div>`).join("");
+        const extra = pt ? (isEur
+          ? `<div style="margin-top:4px;padding-top:4px;border-top:1px solid ${c.ln};color:${c.tx3};font-size:10.5px">Conso ${nf(pt.cons_kw, 1)} ${hist.unit} · Solaire ${nf(pt.prod_kw, 1)} ${hist.unit}</div>`
+          : `<div style="margin-top:4px;padding-top:4px;border-top:1px solid ${c.ln};color:${c.tx3};font-size:10.5px">Coût EDF <b>${nf(pt.cost_eur ?? 0, 2)} €</b> · Économisé <b style="color:${c.ok}">${nf(pt.saved_eur ?? 0, 2)} €</b></div>`) : "";
+        return `<div style="color:${c.tx3};margin-bottom:4px;font-weight:500">${esc(arr[0].axisValue)}</div>${rows}${extra}`;
       },
     },
     xAxis: { type: "category", data: x, boundaryGap: bar, axisLine: { lineStyle: { color: c.ln } }, axisTick: { show: false }, axisLabel: { color: c.tx3, fontSize: 10, fontFamily: c.fm, interval: (i: number) => i % every === 0, hideOverlap: true } },
-    yAxis: { type: "value", splitNumber: 4, max: bar ? undefined : (v: { max: number }) => Math.max(1, Math.ceil(v.max * 1.15)), axisLine: { show: false }, splitLine: { lineStyle: { color: c.ln } }, name: simple ? hist.unit : "", nameTextStyle: { color: c.tx3, fontSize: 10, fontFamily: c.fm, align: "right" }, axisLabel: { color: c.tx3, fontSize: 10, fontFamily: c.fm, formatter: (v: number) => nf(v, v % 1 ? 1 : 0) } },
+    yAxis: {
+      type: "value", splitNumber: 4,
+      max: bar ? undefined : (v: { max: number }) => Math.max(1, Math.ceil(v.max * 1.15)),
+      axisLine: { show: false },
+      splitLine: { lineStyle: { color: c.ln } },
+      name: simple ? unitLbl : "",
+      nameTextStyle: { color: c.tx3, fontSize: 10, fontFamily: c.fm, align: "right" },
+      axisLabel: { color: c.tx3, fontSize: 10, fontFamily: c.fm, formatter: (v: number) => isEur ? `${nf(v, v < 10 && v % 1 ? 1 : 0)} €` : nf(v, v % 1 ? 1 : 0) },
+    },
     series: seriesList,
   }, true);
 }
@@ -2305,6 +2446,16 @@ document.querySelectorAll<HTMLElement>("[data-ic]").forEach((el) => { el.outerHT
 document.querySelector(".sb")!.addEventListener("click", (e) => { const n = (e.target as HTMLElement).closest<HTMLElement>("[data-nav]"); if (n) go(n.dataset.nav as Section); });
 document.getElementById("topbar")!.addEventListener("click", (e) => {
   const t = e.target as HTMLElement;
+  const eu = t.closest<HTMLElement>("[data-eunit]");
+  if (eu) {
+    S.energyUnit = eu.dataset.eunit as "power" | "eur";
+    if (S.energyUnit === "eur" && S.tf === "1h") {
+      S.tf = "30d";
+      refreshAllHistory();
+    }
+    render(true);
+    return;
+  }
   const em = t.closest<HTMLElement>("[data-emode]"); if (em) { S.energyMode = em.dataset.emode as "simple" | "cons"; render(true); return; }
   const tf = t.closest<HTMLElement>("[data-tf]"); if (tf) { S.tf = tf.dataset.tf as typeof S.tf; refreshAllHistory(); return; }
   const ntf = t.closest<HTMLElement>("[data-ntf]"); if (ntf) { S.netTf = ntf.dataset.ntf as "1h" | "24h"; refreshAllHistory(); return; }

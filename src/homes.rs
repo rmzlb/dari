@@ -61,6 +61,12 @@ pub struct HomeUpdateReq {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct HomeMemberUpdateReq {
+    pub new_email: Option<String>,
+    pub role: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct HomeMemberReq {
     pub email: String,
     pub role: Option<String>,

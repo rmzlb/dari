@@ -49,6 +49,8 @@ pub struct HistoryPoint {
     pub net_kw: f64,
     pub baseline_kw: Option<f64>,
     pub baseline_hi_kw: Option<f64>,
+    pub cost_eur: f64,
+    pub saved_eur: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -638,6 +640,8 @@ impl Db {
                                 net_kw: (nw / 1000.0 * 1000.0).round() / 1000.0,
                                 baseline_kw: bl,
                                 baseline_hi_kw: bl_hi,
+                                cost_eur: ((nw / 1000.0).max(0.0) * step_hours * settings.current_price_for_hour(h).0 * 1000.0).round() / 1000.0,
+                                saved_eur: (((cw / 1000.0).max(0.0).min((pw / 1000.0).max(0.0))) * step_hours * settings.current_price_for_hour(h).0 * 1000.0).round() / 1000.0,
                             });
                         }
                     }
@@ -669,66 +673,104 @@ impl Db {
                                 net_kw: (nw / 1000.0 * 100.0).round() / 100.0,
                                 baseline_kw: bl,
                                 baseline_hi_kw: bl_hi,
+                                cost_eur: ((nw / 1000.0).max(0.0) * step_hours * settings.current_price_for_hour(h).0 * 1000.0).round() / 1000.0,
+                                saved_eur: (((cw / 1000.0).max(0.0).min((pw / 1000.0).max(0.0))) * step_hours * settings.current_price_for_hour(h).0 * 1000.0).round() / 1000.0,
                             });
                         }
                     }
                 }
             }
             "30d" => {
+                use std::collections::BTreeMap;
+                struct DayAgg { ts: i64, ckwh: f64, cmax: f64, pkwh: f64, nkwh: f64, cost: f64, saved: f64 }
+                let mut by_day: BTreeMap<String, DayAgg> = BTreeMap::new();
                 if let Ok(mut stmt) = c.prepare(
-                    "SELECT MIN(bucket_ts), date_paris, SUM(cons_sum / n) / 1000.0, MAX(cons_max) / 1000.0, SUM(prod_sum / n) / 1000.0, SUM(net_sum / n) / 1000.0
-                     FROM rollups_1h WHERE bucket_ts >= ?1 GROUP BY date_paris ORDER BY date_paris ASC",
+                    "SELECT bucket_ts, date_paris, hour_paris, cons_sum / n, cons_max, prod_sum / n, net_sum / n
+                     FROM rollups_1h WHERE bucket_ts >= ?1 ORDER BY bucket_ts ASC",
                 ) {
                     if let Ok(rows) = stmt.query_map(params![now - 30 * 86400], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?, r.get::<_, f64>(4)?, r.get::<_, f64>(5)?))
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u8, r.get::<_, f64>(3)?, r.get::<_, f64>(4)?, r.get::<_, f64>(5)?, r.get::<_, f64>(6)?))
                     }) {
-                        for (ts, _date_s, ckwh, cmax, pkwh, nkwh) in rows.flatten() {
-                            let dt = Utc.timestamp_opt(ts, 0).single().unwrap_or_else(Utc::now).with_timezone(&Paris);
-                            let dname = dow_fr[dt.weekday().num_days_from_sunday() as usize];
-                            points.push(HistoryPoint {
-                                ts,
-                                label: format!("{dname} {}", dt.day()),
-                                cons_kw: (ckwh * 10.0).round() / 10.0,
-                                cons_max_kw: (cmax * 100.0).round() / 100.0,
-                                prod_kw: (pkwh * 100.0).round() / 100.0,
-                                net_kw: (nkwh * 10.0).round() / 10.0,
-                                baseline_kw: None,
-                                baseline_hi_kw: None,
-                            });
+                        for (ts, ds_day, h, cw, cmax, pw, nw) in rows.flatten() {
+                            let ck = (cw / 1000.0).max(0.0);
+                            let pk = (pw / 1000.0).max(0.0);
+                            let nk = nw / 1000.0;
+                            let (pr, _) = settings.current_price_for_hour(h);
+                            let e = by_day.entry(ds_day).or_insert(DayAgg { ts, ckwh: 0.0, cmax: 0.0, pkwh: 0.0, nkwh: 0.0, cost: 0.0, saved: 0.0 });
+                            e.ckwh += ck;
+                            if cmax / 1000.0 > e.cmax { e.cmax = cmax / 1000.0; }
+                            e.pkwh += pk;
+                            e.nkwh += nk;
+                            e.cost += nk.max(0.0) * pr;
+                            e.saved += ck.min(pk) * pr;
                         }
                     }
                 }
+                for (_ds_day, a) in by_day {
+                    let dt = Utc.timestamp_opt(a.ts, 0).single().unwrap_or_else(Utc::now).with_timezone(&Paris);
+                    let dname = dow_fr[dt.weekday().num_days_from_sunday() as usize];
+                    points.push(HistoryPoint {
+                        ts: a.ts,
+                        label: format!("{dname} {}", dt.day()),
+                        cons_kw: (a.ckwh * 10.0).round() / 10.0,
+                        cons_max_kw: (a.cmax * 100.0).round() / 100.0,
+                        prod_kw: (a.pkwh * 10.0).round() / 10.0,
+                        net_kw: (a.nkwh * 10.0).round() / 10.0,
+                        baseline_kw: None,
+                        baseline_hi_kw: None,
+                        cost_eur: (a.cost * 100.0).round() / 100.0,
+                        saved_eur: (a.saved * 100.0).round() / 100.0,
+                    });
+                }
             }
             "1y" => {
+                use std::collections::BTreeMap;
                 let mon_fr = ["", "Jan", "Fév", "Mar", "Avr", "Mai", "Jun", "Jul", "Aoû", "Sep", "Oct", "Nov", "Déc"];
+                struct MonAgg { ts: i64, ckwh: f64, cmax: f64, pkwh: f64, nkwh: f64, cost: f64, saved: f64 }
+                let mut by_mon: BTreeMap<String, MonAgg> = BTreeMap::new();
                 if let Ok(mut stmt) = c.prepare(
-                    "SELECT MIN(bucket_ts), substr(date_paris, 1, 7) AS ym, SUM(cons_sum / n) / 1000.0, MAX(cons_max) / 1000.0, SUM(prod_sum / n) / 1000.0, SUM(net_sum / n) / 1000.0
-                     FROM rollups_1h GROUP BY ym ORDER BY ym ASC",
+                    "SELECT bucket_ts, substr(date_paris, 1, 7), hour_paris, cons_sum / n, cons_max, prod_sum / n, net_sum / n
+                     FROM rollups_1h ORDER BY bucket_ts ASC",
                 ) {
                     if let Ok(rows) = stmt.query_map([], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?, r.get::<_, f64>(4)?, r.get::<_, f64>(5)?))
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u8, r.get::<_, f64>(3)?, r.get::<_, f64>(4)?, r.get::<_, f64>(5)?, r.get::<_, f64>(6)?))
                     }) {
-                        for (ts, ym, ckwh, cmax, pkwh, nkwh) in rows.flatten() {
-                            let parts: Vec<&str> = ym.split('-').collect();
-                            let lbl = if parts.len() == 2 {
-                                let m = parts[1].parse::<usize>().unwrap_or(0);
-                                let y2 = &parts[0][parts[0].len().saturating_sub(2)..];
-                                format!("{} {}", mon_fr.get(m).copied().unwrap_or(parts[1]), y2)
-                            } else {
-                                ym
-                            };
-                            points.push(HistoryPoint {
-                                ts,
-                                label: lbl,
-                                cons_kw: (ckwh * 10.0).round() / 10.0,
-                                cons_max_kw: (cmax * 100.0).round() / 100.0,
-                                prod_kw: (pkwh * 10.0).round() / 10.0,
-                                net_kw: (nkwh * 10.0).round() / 10.0,
-                                baseline_kw: None,
-                                baseline_hi_kw: None,
-                            });
+                        for (ts, ym, h, cw, cmax, pw, nw) in rows.flatten() {
+                            let ck = (cw / 1000.0).max(0.0);
+                            let pk = (pw / 1000.0).max(0.0);
+                            let nk = nw / 1000.0;
+                            let (pr, _) = settings.current_price_for_hour(h);
+                            let e = by_mon.entry(ym).or_insert(MonAgg { ts, ckwh: 0.0, cmax: 0.0, pkwh: 0.0, nkwh: 0.0, cost: 0.0, saved: 0.0 });
+                            e.ckwh += ck;
+                            if cmax / 1000.0 > e.cmax { e.cmax = cmax / 1000.0; }
+                            e.pkwh += pk;
+                            e.nkwh += nk;
+                            e.cost += nk.max(0.0) * pr;
+                            e.saved += ck.min(pk) * pr;
                         }
                     }
+                }
+                for (ym, a) in by_mon {
+                    let parts: Vec<&str> = ym.split('-').collect();
+                    let lbl = if parts.len() == 2 {
+                        let m = parts[1].parse::<usize>().unwrap_or(0);
+                        let y2 = &parts[0][parts[0].len().saturating_sub(2)..];
+                        format!("{} {}", mon_fr.get(m).copied().unwrap_or(parts[1]), y2)
+                    } else {
+                        ym
+                    };
+                    points.push(HistoryPoint {
+                        ts: a.ts,
+                        label: lbl,
+                        cons_kw: (a.ckwh * 10.0).round() / 10.0,
+                        cons_max_kw: (a.cmax * 100.0).round() / 100.0,
+                        prod_kw: (a.pkwh * 10.0).round() / 10.0,
+                        net_kw: (a.nkwh * 10.0).round() / 10.0,
+                        baseline_kw: None,
+                        baseline_hi_kw: None,
+                        cost_eur: (a.cost * 100.0).round() / 100.0,
+                        saved_eur: (a.saved * 100.0).round() / 100.0,
+                    });
                 }
             }
             _ => {
@@ -759,6 +801,8 @@ impl Db {
                                 net_kw: (nw / 1000.0 * 100.0).round() / 100.0,
                                 baseline_kw: bl,
                                 baseline_hi_kw: bl_hi,
+                                cost_eur: ((nw / 1000.0).max(0.0) * step_hours * settings.current_price_for_hour(h).0 * 1000.0).round() / 1000.0,
+                                saved_eur: (((cw / 1000.0).max(0.0).min((pw / 1000.0).max(0.0))) * step_hours * settings.current_price_for_hour(h).0 * 1000.0).round() / 1000.0,
                             });
                         }
                     }
@@ -782,6 +826,8 @@ impl Db {
                                     net_kw: (nw / 1000.0 * 100.0).round() / 100.0,
                                     baseline_kw: None,
                                     baseline_hi_kw: None,
+                                        cost_eur: 0.0,
+                                        saved_eur: 0.0,
                                 });
                             }
                         }
@@ -1375,6 +1421,40 @@ impl Db {
             "DELETE FROM home_integrations WHERE home_id = ?1 AND entry_id = ?2",
             params![home_id, entry_id],
         )?;
+        Ok(())
+    }
+
+    pub fn update_home_member(&self, home_id: &str, old_email: &str, new_email: Option<&str>, new_role: Option<&str>) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        let old_norm = old_email.trim().to_lowercase();
+        let existing: Option<String> = c
+            .query_row(
+                "SELECT role FROM home_members WHERE home_id = ?1 AND lower(email) = ?2",
+                params![home_id, old_norm],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let cur_role = existing.unwrap_or_else(|| "member".into());
+        let final_role = new_role.unwrap_or(&cur_role);
+        let final_email = new_email
+            .map(|e| e.trim().to_lowercase())
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| old_norm.clone());
+
+        if final_email != old_norm {
+            let now = Utc::now().timestamp();
+            c.execute("DELETE FROM home_members WHERE home_id = ?1 AND lower(email) = ?2", params![home_id, old_norm])?;
+            c.execute(
+                "INSERT INTO home_members (home_id, email, role, added_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(home_id, email) DO UPDATE SET role = excluded.role",
+                params![home_id, final_email, final_role, now],
+            )?;
+        } else {
+            c.execute(
+                "UPDATE home_members SET role = ?1 WHERE home_id = ?2 AND lower(email) = ?3",
+                params![final_role, home_id, old_norm],
+            )?;
+        }
         Ok(())
     }
 }

@@ -242,7 +242,7 @@ async fn main() {
         .route("/api/homes/{id}/ha/flow/{flow_id}", post(api_home_ha_flow_submit).delete(api_home_ha_flow_abort))
         .route("/api/homes/{id}/ha/integrations/{entry_id}", delete(api_home_ha_delete_integration))
         .route("/api/homes/{id}/members", get(api_list_home_members).post(api_add_home_member))
-        .route("/api/homes/{id}/members/{email}", delete(api_remove_home_member))
+        .route("/api/homes/{id}/members/{email}", axum::routing::put(api_update_home_member).delete(api_remove_home_member))
         .route("/api/tariffs/cre", get(api_get_cre_tariffs))
         .route("/api/tariffs/sync", post(api_sync_cre_tariffs))
         .route("/api/cameras", get(api_list_cameras).post(api_create_camera))
@@ -1193,4 +1193,50 @@ async fn api_home_ha_delete_integration(
     let _ = ha::delete_entry(&st.http, &url, &tok, &entry_id).await;
     let _ = st.db.delete_home_integration(&id, &entry_id);
     Ok(StatusCode::NO_CONTENT)
+}
+
+
+async fn api_update_home_member(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, old_email)): Path<(String, String)>,
+    Json(req): Json<homes::HomeMemberUpdateReq>,
+) -> Result<Json<Vec<homes::HomeMember>>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let my_role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if !homes::can_manage(&my_role) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner ou admin requis."}))));
+    }
+    let clean_new = match req.new_email {
+        Some(ref e) if !e.trim().is_empty() => {
+            let em = e.trim().to_lowercase();
+            if !em.contains('@') || !em.contains('.') {
+                return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Nouvelle adresse email invalide."}))));
+            }
+            Some(em)
+        }
+        _ => None,
+    };
+    let clean_role = req.role.as_deref().map(|r| homes::normalize_role(Some(r)));
+    if cur.as_deref() == Some(old_email.trim().to_lowercase().as_str()) {
+        if let Some(ref nr) = clean_role {
+            if nr != "owner" {
+                let owners = st.db.list_home_members(&id).iter().filter(|m| m.role == "owner").count();
+                if owners <= 1 {
+                    return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Impossible de rétrograder le dernier Owner."}))));
+                }
+            }
+        }
+    }
+    st.db
+        .update_home_member(&id, &old_email, clean_new.as_deref(), clean_role.as_deref())
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")}))))?;
+
+    if let Some(ref em) = clean_new {
+        if em != &old_email.trim().to_lowercase() {
+            let sec = st.secrets.read().await.clone();
+            let _ = access::add_email(&st.http, &sec, em, cur).await;
+        }
+    }
+    Ok(Json(st.db.list_home_members(&id)))
 }
