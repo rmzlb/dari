@@ -39,6 +39,7 @@ export class SettingsPage implements Page {
 
   update(t: Topic): void {
     if (t === "homes" || t === "home") return this.renderTab();
+    if (t === "ha" && this.tab === "maison") this.home?.refreshHa();
     if (t === "members" && this.tab === "acces") this.renderTab();
     if (t === "access" && this.tab === "acces") this.renderTab();
   }

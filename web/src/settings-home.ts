@@ -47,6 +47,14 @@ function planSVG(lk: ModelLookup, sel: number | null): string {
   </svg>`;
 }
 
+/** The built-in hub serves every home that has no Home Assistant of its own. */
+function haState(h: HomePublic): string {
+  const ha = S.ha[h.id];
+  if (!ha) return h.ha_configured ? "…" : "non connecté";
+  if (ha.reachable) return ha.is_builtin_hub ? "hub intégré" : `connecté · ${esc(ha.version ?? "")}`;
+  return ha.configured ? "injoignable" : "non connecté";
+}
+
 export class HomeSettings {
   private twin: Twin | null = null;
   private lookup: ModelLookup | null = null;
@@ -58,6 +66,12 @@ export class HomeSettings {
     root.addEventListener("click", this.onClick);
     root.addEventListener("keydown", this.onKey);
     this.render();
+  }
+
+  /** Home Assistant status arrives after the first paint; update it without redrawing the lookup. */
+  refreshHa(): void {
+    const h = activeHome(), el = this.root.querySelector('[data-b="ha-state"]');
+    if (h && el) el.innerHTML = haState(h);
   }
 
   destroy(): void {
@@ -98,9 +112,9 @@ export class HomeSettings {
             </div>` : `<div class="kv"><div><span>Nom</span><b>${esc(h.name)}</b></div><div><span>Puissance</span><b>${h.power_kva}<small>kVA</small></b></div><div><span>Rôle</span><b>${esc(h.my_role)}</b></div></div>`}
           </div>
           <div class="zone">
-            <div class="dt-h"><span class="cap">${ic("plug", 14)} Home Assistant</span><span class="cap">${S.ha[h.id]?.reachable ? `connecté · ${esc(S.ha[h.id]?.version ?? "")}` : h.ha_configured ? "injoignable" : "non connecté"}</span></div>
+            <div class="dt-h"><span class="cap">${ic("plug", 14)} Home Assistant</span><span class="cap" data-b="ha-state">${haState(h)}</span></div>
             ${edit ? `<div class="form">
-              <label class="wide">URL<input data-f="ha-url" value="${esc(h.ha_url ?? "")}" placeholder="http://100.x.y.z:8123" autocomplete="off" spellcheck="false" /></label>
+              <label class="wide">URL<input data-f="ha-url" value="${esc(h.ha_url ?? "")}" placeholder="vide = hub intégré · http://100.x.y.z:8123" autocomplete="off" spellcheck="false" /></label>
               <label class="wide">Jeton longue durée<input data-f="ha-tok" type="password" placeholder="${h.ha_configured ? "inchangé si vide" : "Profil HA → Sécurité → Jetons"}" autocomplete="off" /></label>
               <div class="acts"><button type="button" class="btn pri" data-act="save-ha">Tester et connecter</button><span class="msg" data-b="ha-msg"></span></div>
             </div>` : ""}
@@ -209,8 +223,8 @@ export class HomeSettings {
     const h = activeHome(), msg = this.root.querySelector('[data-b="ha-msg"]');
     if (!h) return;
     const ha_url = val(this.root, '[data-f="ha-url"]'), ha_token = val(this.root, '[data-f="ha-tok"]');
-    if (!ha_url) return say(msg, "URL requise", "err");
-    say(msg, "Test de connexion…");
+    if (!ha_url && !h.ha_url) return say(msg, "URL requise", "err");
+    say(msg, ha_url ? "Test de connexion…" : "Retour au hub intégré…");
     const r = await send<{ ok: boolean; message: string }>("PUT", homeApi(h.id, "/ha"), { ha_url, ha_token: ha_token || undefined });
     if (!r.ok || !r.data?.ok) return say(msg, r.data?.message ?? r.error ?? "Connexion échouée", "err");
     await Promise.all([loadHomes(), loadHa(h.id)]);
