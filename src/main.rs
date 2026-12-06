@@ -86,6 +86,7 @@ struct AppState {
     tx: broadcast::Sender<String>,
     http: reqwest::Client,
     cre_tariffs: RwLock<tariffs::CreTariffCatalog>,
+    ha_catalog_cache: RwLock<Option<Vec<ha::CatalogItem>>>,
 }
 
 #[derive(Deserialize)]
@@ -197,6 +198,7 @@ async fn main() {
         tx,
         http,
         cre_tariffs: RwLock::new(cached_cre),
+        ha_catalog_cache: RwLock::new(None),
     });
 
     // Sync saved local cameras into go2rtc on startup
@@ -258,7 +260,9 @@ async fn main() {
         .route("/api/homes/{id}/ha/service", post(api_home_ha_service))
         .route("/api/homes/{id}/ha/camera/{entity_id}", get(api_home_ha_camera))
         .route("/api/homes/{id}/ha/flow/start", post(api_home_ha_flow_start))
-        .route("/api/homes/{id}/ha/flow/{flow_id}", post(api_home_ha_flow_submit).delete(api_home_ha_flow_abort))
+        .route("/api/homes/{id}/ha/catalog", get(api_home_ha_catalog))
+        .route("/api/homes/{id}/ha/translations/{handler}", get(api_home_ha_translations))
+        .route("/api/homes/{id}/ha/flow/{flow_id}", get(api_home_ha_flow_poll).post(api_home_ha_flow_submit).delete(api_home_ha_flow_abort))
         .route("/api/homes/{id}/ha/integrations/{entry_id}", delete(api_home_ha_delete_integration))
         .route("/api/homes/{id}/members", get(api_list_home_members).post(api_add_home_member))
         .route("/api/homes/{id}/members/{email}", axum::routing::put(api_update_home_member).delete(api_remove_home_member))
@@ -1608,4 +1612,82 @@ async fn api_accept_invite(
         "home_id": inv.home_id,
         "home_name": inv.home_name,
     })))
+}
+
+
+async fn api_home_ha_catalog(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<ha::CatalogItem>>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    if st.db.get_member_role(&id, cur.as_deref()).is_none() {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Accès refusé."}))));
+    }
+    let h = st.db.get_home(&id).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Maison introuvable."})))
+    })?;
+    let (url, tok, is_builtin) = resolve_home_ha(&st, &h).await;
+    if is_builtin {
+        if let Some(cached) = st.ha_catalog_cache.read().await.clone() {
+            return Ok(Json(cached));
+        }
+    }
+    match ha::fetch_catalog(&url, &tok).await {
+        Ok(list) => {
+            if is_builtin {
+                *st.ha_catalog_cache.write().await = Some(list.clone());
+            }
+            Ok(Json(list))
+        }
+        Err(msg) => Err((StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": msg})))),
+    }
+}
+
+async fn api_home_ha_translations(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, handler)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let cur = current_user_email(&headers);
+    if st.db.get_member_role(&id, cur.as_deref()).is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let h = st.db.get_home(&id).ok_or(StatusCode::NOT_FOUND)?;
+    let (url, tok, _) = resolve_home_ha(&st, &h).await;
+    Ok(Json(ha::fetch_flow_translations(&url, &tok, &handler).await))
+}
+
+async fn api_home_ha_flow_poll(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, flow_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    if st.db.get_member_role(&id, cur.as_deref()).is_none() {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Accès refusé."}))));
+    }
+    let h = st.db.get_home(&id).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Maison introuvable."})))
+    })?;
+    let (url, tok, _) = resolve_home_ha(&st, &h).await;
+    match ha::poll_flow(&st.http, &url, &tok, &flow_id).await {
+        Ok(v) => {
+            if v.get("type").and_then(|s| s.as_str()) == Some("create_entry") {
+                if let Some(entry_id) = v.pointer("/result/entry_id").and_then(|s| s.as_str()) {
+                    let domain = v.pointer("/result/domain").or_else(|| v.get("handler")).and_then(|s| s.as_str()).unwrap_or("integration").to_string();
+                    let title = v.pointer("/result/title").or_else(|| v.get("title")).and_then(|s| s.as_str()).unwrap_or(&domain).to_string();
+                    let _ = st.db.upsert_home_integration(&ha::HomeIntegration {
+                        entry_id: entry_id.to_string(),
+                        home_id: id,
+                        domain,
+                        title,
+                        created_at: Utc::now().timestamp(),
+                    });
+                }
+            }
+            Ok(Json(v))
+        }
+        Err(msg) => Err((StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": msg})))),
+    }
 }

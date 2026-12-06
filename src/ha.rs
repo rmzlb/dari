@@ -603,3 +603,217 @@ pub async fn proxy_camera_snapshot(
         .body(Body::from(bytes))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogItem {
+    pub domain: String,
+    pub handler: String,
+    pub name: String,
+    pub categories: Vec<String>,
+    pub iot_class: String,
+    pub is_local: bool,
+    pub icon_url: String,
+}
+
+fn ws_url_from_http(base: &str) -> String {
+    let b = clean_base(base);
+    if let Some(rest) = b.strip_prefix("https://") {
+        format!("wss://{rest}/api/websocket")
+    } else if let Some(rest) = b.strip_prefix("http://") {
+        format!("ws://{rest}/api/websocket")
+    } else {
+        format!("ws://{b}/api/websocket")
+    }
+}
+
+async fn ha_ws_rpc(base: &str, token: &str, mut cmd: Value) -> Result<Value, String> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+    let url = ws_url_from_http(base);
+    let (mut ws, _) = tokio::time::timeout(Duration::from_secs(8), connect_async(&url))
+        .await
+        .map_err(|_| "Timeout connexion WebSocket HA".to_string())?
+        .map_err(|e| format!("Erreur WebSocket HA: {e}"))?;
+
+    // Expect auth_required
+    let _ = ws.next().await;
+
+    // Authenticate
+    ws.send(Message::Text(json!({ "type": "auth", "access_token": token.trim() }).to_string().into()))
+        .await
+        .map_err(|e| format!("WS auth send: {e}"))?;
+
+    let auth_msg = tokio::time::timeout(Duration::from_secs(6), ws.next())
+        .await
+        .map_err(|_| "Timeout auth WS HA".to_string())?
+        .ok_or_else(|| "WS fermé pendant auth".to_string())?
+        .map_err(|e| format!("WS auth recv: {e}"))?;
+
+    let auth_v: Value = serde_json::from_str(&auth_msg.to_string()).unwrap_or(Value::Null);
+    if auth_v.get("type").and_then(|s| s.as_str()) != Some("auth_ok") {
+        return Err("Authentification WebSocket HA refusée".into());
+    }
+
+    cmd["id"] = json!(1);
+    ws.send(Message::Text(cmd.to_string().into()))
+        .await
+        .map_err(|e| format!("WS cmd send: {e}"))?;
+
+    while let Some(msg) = tokio::time::timeout(Duration::from_secs(12), ws.next())
+        .await
+        .map_err(|_| "Timeout réponse WS HA".to_string())?
+    {
+        let m = msg.map_err(|e| format!("WS recv: {e}"))?;
+        if let Message::Text(txt) = m {
+            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                if v.get("id").and_then(|x| x.as_i64()) == Some(1) {
+                    let _ = ws.close(None).await;
+                    if v.get("success").and_then(|b| b.as_bool()) == Some(true) {
+                        return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+                    }
+                    let err = v
+                        .pointer("/error/message")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("Erreur RPC HA");
+                    return Err(err.to_string());
+                }
+            }
+        }
+    }
+    Err("WS fermé sans réponse".into())
+}
+
+pub async fn fetch_catalog(base: &str, token: &str) -> Result<Vec<CatalogItem>, String> {
+    let res = ha_ws_rpc(base, token, json!({ "type": "integration/descriptions" })).await?;
+    let mut items = Vec::new();
+    let mut flow_domains: HashSet<String> = HashSet::new();
+
+    // First pass: collect real config_flow domains from core & custom
+    for bucket in ["core", "custom"] {
+        if let Some(map) = res.pointer(&format!("/{bucket}/integration")).and_then(|v| v.as_object()) {
+            for (domain, info) in map {
+                if info.get("config_flow").and_then(|b| b.as_bool()) == Some(true) {
+                    flow_domains.insert(domain.clone());
+                }
+            }
+        }
+    }
+
+    // Second pass: include every config_flow integration AND every virtual brand whose `supported_by` has a config_flow!
+    for bucket in ["core", "custom"] {
+        if let Some(map) = res.pointer(&format!("/{bucket}/integration")).and_then(|v| v.as_object()) {
+            for (domain, info) in map {
+                let is_flow = info.get("config_flow").and_then(|b| b.as_bool()) == Some(true);
+                let supported_by = info.get("supported_by").and_then(|s| s.as_str()).map(String::from);
+                let handler = if is_flow {
+                    domain.clone()
+                } else if let Some(ref sup) = supported_by {
+                    if flow_domains.contains(sup) {
+                        sup.clone()
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                };
+
+                let name = info
+                    .get("name")
+                    .and_then(|s| s.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| {
+                        let mut c = domain.replace('_', " ");
+                        if let Some(first) = c.get_mut(0..1) { first.make_ascii_uppercase(); }
+                        c
+                    });
+                let categories: Vec<String> = info
+                    .get("categories")
+                    .and_then(|a| a.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let iot_class = info
+                    .get("iot_class")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let is_local = iot_class.starts_with("local");
+
+                items.push(CatalogItem {
+                    icon_url: format!("https://brands.home-assistant.io/_/{domain}/icon.png"),
+                    domain: domain.clone(),
+                    handler,
+                    name,
+                    categories,
+                    iot_class,
+                    is_local,
+                });
+            }
+        }
+    }
+
+    items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    items.dedup_by(|a, b| a.domain == b.domain);
+    Ok(items)
+}
+
+pub async fn fetch_flow_translations(base: &str, token: &str, handler: &str) -> Value {
+    let clean: String = handler
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if clean.is_empty() {
+        return json!({});
+    }
+    // Fetch EN as fallback then overlay FR so every single step/field/error is translated!
+    let mut merged = serde_json::Map::new();
+    for lang in ["en", "fr"] {
+        if let Ok(res) = ha_ws_rpc(
+            base,
+            token,
+            json!({
+                "type": "frontend/get_translations",
+                "language": lang,
+                "category": "config",
+                "integration": [clean],
+            }),
+        )
+        .await
+        {
+            if let Some(obj) = res.get("resources").and_then(|v| v.as_object()) {
+                let prefix = format!("component.{clean}.config.");
+                for (k, v) in obj {
+                    if let Some(short) = k.strip_prefix(&prefix) {
+                        merged.insert(short.to_string(), v.clone());
+                    }
+                }
+            }
+        }
+    }
+    Value::Object(merged)
+}
+
+pub async fn poll_flow(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    flow_id: &str,
+) -> Result<Value, String> {
+    let base = clean_base(url);
+    let tok = token.trim();
+    let resp = client
+        .get(format!("{base}/api/config/config_entries/flow/{flow_id}"))
+        .bearer_auth(tok)
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+        .map_err(|e| format!("Erreur poll HA: {e}"))?;
+    let status = resp.status();
+    let v: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Réponse HA invalide (HTTP {status}): {e}"))?;
+    Ok(v)
+}

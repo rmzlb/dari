@@ -1,129 +1,288 @@
-/* Home automation page (Home Assistant): climate first, then lights, locks and sensors with direct controls. */
-import { homeApi, send } from "./api";
+/* Domotique: live control + 1,200+ searchable Home Assistant brands with official French wizards. */
+import { getJSON, homeApi, send } from "./api";
 import { HaFlow } from "./ha-flow";
 import { activeHa, activeHome, canManage, loadHa, S, type Page, type Topic } from "./store";
 import type { HaEntity, HaOverview } from "./types";
-import { esc, ic, nf, say, val } from "./ui";
+import { esc, ic, nf, say } from "./ui";
 
-/* Drivers offered first; any other Home Assistant integration can be typed by its domain. */
-const CATALOG: [handler: string, name: string, tag: string][] = [
-  ["melcloud", "Mitsubishi MELCloud", "Climat"], ["daikin", "Daikin", "Climat"], ["overkiz", "Atlantic · Somfy", "Climat"],
-  ["tado", "Tado°", "Climat"], ["netatmo", "Netatmo", "Climat"], ["tuya", "Tuya · SmartLife", "Prises"],
-  ["hue", "Philips Hue", "Éclairage"], ["shelly", "Shelly", "Énergie"], ["tplink", "TP-Link Tapo · Kasa", "Prises"],
-  ["nuki", "Nuki", "Serrure"], ["blink", "Amazon Blink", "Caméras"], ["reolink", "Reolink", "Caméras"],
+interface CatalogItem {
+  domain: string;
+  handler: string;
+  name: string;
+  categories: string[];
+  iot_class: string;
+  is_local: boolean;
+  icon_url: string;
+}
+
+const POPULAR_DOMAINS = [
+  "blink", "nest", "daikin", "melcloud", "overkiz", "atlantic", "tuya", "smartlife",
+  "tplink", "hue", "nuki", "shelly", "reolink", "netatmo", "tado", "sonos",
+  "apple_tv", "devialet", "somfy", "sensibo", "switchbot", "ring", "eufy", "zigbee",
 ];
+
+type CatFilter = "popular" | "climate" | "camera" | "lighting" | "energy" | "security" | "media" | "all";
+const CATS: [CatFilter, string][] = [
+  ["popular", "Populaires"],
+  ["climate", "Climat"],
+  ["camera", "Caméras"],
+  ["lighting", "Éclairage"],
+  ["energy", "Énergie"],
+  ["security", "Sécurité"],
+  ["media", "Audio & TV"],
+  ["all", "Toutes"],
+];
+
+const fold = (s: string) => s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+
+function matchesCat(it: CatalogItem, cat: CatFilter): boolean {
+  if (cat === "all") return true;
+  if (cat === "popular") return POPULAR_DOMAINS.includes(it.domain) || POPULAR_DOMAINS.includes(it.handler);
+  const joined = `${it.categories.join(" ")} ${it.domain} ${it.name}`.toLowerCase();
+  if (cat === "climate") return /climate|hvac|thermostat|heating|air_condition|daikin|melcloud|overkiz|netatmo|tado|sensibo|nest/.test(joined);
+  if (cat === "camera") return /camera|doorbell|blink|reolink|ring|unifi|onvif|ezviz|imou|eufy/.test(joined);
+  if (cat === "lighting") return /light|hue|lifx|nanoleaf|wiz|yeelight|ikea|tradfri|lutron/.test(joined);
+  if (cat === "energy") return /energy|power|meter|solar|plug|switch|shelly|tplink|tuya|enphase|linky/.test(joined);
+  if (cat === "security") return /security|alarm|lock|nuki|yale|august|somfy|aqara|switchbot/.test(joined);
+  if (cat === "media") return /media|audio|speaker|tv|sonos|devialet|apple_tv|spotify|chromecast|lg|samsung/.test(joined);
+  return true;
+}
 
 export class DomotiquePage implements Page {
   private root!: HTMLElement;
-  private timer = 0;
   private flow!: HaFlow;
+  private catalog: CatalogItem[] = [];
+  private catalogLoaded = false;
+  private cat: CatFilter = "popular";
+  private query = "";
 
   mount(root: HTMLElement): void {
     this.root = root;
-    root.innerHTML = `
-      <section class="dm">
-        <div class="nw-top">
-          <div class="en-hero"><div class="cap" data-b="hcap">Domotique</div><div class="hero" data-b="hero"><span class="na">—</span></div><div class="stats" data-b="stats"></div></div>
-          <div data-b="side"></div>
+    this.flow = new HaFlow(S.homeId, () => { void loadHa(); });
+    const h = activeHome();
+    root.innerHTML = `<div class="page">
+      <div class="dm-hd">
+        <div>
+          <h1 class="dm-h1">Domotique · ${esc(h?.name ?? "Maison")}</h1>
+          <p class="dm-lead" data-b="sub">Chargement du moteur Home Assistant…</p>
         </div>
-        <div data-b="body"></div>
-        <span class="msg" data-b="msg"></span>
-      </section>`;
+        <div class="dm-hd-acts">
+          <a class="btn sm" href="#settings/maison">${ic("server", 13)} Lier un HA existant (ex. teddy)</a>
+          <button type="button" class="btn sm" data-act="refresh">${ic("refresh", 13)} Actualiser</button>
+        </div>
+      </div>
+      <span class="msg" data-b="msg"></span>
+      <div data-b="body"></div>
+    </div>`;
     root.addEventListener("click", this.onClick);
-    this.flow = new HaFlow(S.homeId, () => loadHa());
-    this.timer = window.setInterval(() => loadHa(), 30_000);
-    loadHa();
+    root.addEventListener("input", this.onInput);
+    void loadHa();
+    void this.fetchCatalog();
     this.render();
   }
 
   update(t: Topic): void {
-    if (t === "ha" || t === "home" || t === "homes") this.render();
+    if (t === "ha" || t === "homes") this.render();
   }
 
   unmount(): void {
-    clearInterval(this.timer);
-    this.flow.destroy();
     this.root.removeEventListener("click", this.onClick);
+    this.root.removeEventListener("input", this.onInput);
+    this.flow.destroy();
   }
 
-  private set(k: string, html: string): void {
-    const el = this.root.querySelector(`[data-b="${k}"]`);
+  private set(key: string, html: string): void {
+    const el = this.root.querySelector(`[data-b="${key}"]`);
     if (el) el.innerHTML = html;
   }
 
+  private async fetchCatalog(): Promise<void> {
+    const list = await getJSON<CatalogItem[]>(homeApi(S.homeId, "/ha/catalog"));
+    if (Array.isArray(list)) {
+      this.catalog = list;
+      this.catalogLoaded = true;
+      this.renderCatalogGrid();
+    }
+  }
+
   private render(): void {
-    const ha = activeHa(), home = activeHome(), ctrl = canManage();
-    if (!ha?.configured || !ha.reachable) {
-      this.set("hcap", `Domotique · ${esc(home?.name ?? "")}`);
-      this.set("hero", '<span class="na">—</span>');
-      this.set("stats", "");
-      this.set("side", ha?.configured ? `<div class="lit nw-alert"><span class="cap">${ic("alert", 14)} Home Assistant injoignable</span><span class="s">${esc(ha.error ?? "")}</span></div>` : "");
-      this.set("body", ctrl ? `<a class="cta" href="#settings/maison">${ic("plug", 15)}<span>${ha?.configured ? "Vérifier la connexion" : "Connecter Home Assistant"}</span></a>` : `<span class="empty">Home Assistant non connecté</span>`);
+    const ha = activeHa(), ctrl = canManage(), h = activeHome();
+    if (!ha) {
+      this.set("sub", "Connexion au moteur domotique intégré…");
       return;
     }
-    const clim = ha.climates[0], lights = ha.switches_lights, on = lights.filter((x) => x.state === "on").length;
-    const locked = ha.locks.filter((x) => x.state === "locked").length;
-    const source = ha.is_builtin_hub ? "hub intégré" : `Home Assistant ${esc(ha.version ?? "")}`;
-    this.set("hcap", clim ? `${esc(clim.name)} · cible ${clim.target_temp == null ? "—" : nf(clim.target_temp, 1) + " °C"}` : `Domotique · ${source}`);
-    this.set("hero", clim ? `${nf(clim.current_temp, 1)}<span class="u">°C</span>` : lights.length ? `${on}<span class="u">/ ${lights.length} allumées</span>` : '<span class="na">—</span>');
-    this.set("stats", [
-      `<div class="st-i"><span class="cap">Lumières</span><b>${on}<small>/ ${lights.length}</small></b></div>`,
-      `<div class="st-i"><span class="cap">Serrures</span><b class="${ha.locks.length && locked < ha.locks.length ? "alr" : ""}">${locked}<small>/ ${ha.locks.length}</small></b></div>`,
-      `<div class="st-i"><span class="cap">Capteurs</span><b>${ha.sensors.length}</b></div>`,
-      `<div class="st-i"><span class="cap">Puissance</span><b>${ha.power_w == null ? "—" : nf(ha.power_w)}<small>W</small></b></div>`,
-    ].join(""));
-    this.set("side", "");
-    const climate = (c: HaEntity) => `<div class="zone dv">
-      <span class="cap">${ic("thermo", 13)} ${esc(c.name)}</span>
-      <b class="big">${nf(c.current_temp, 1)}<small>°C</small></b>
-      <span class="s">${esc(c.state)} · cible ${c.target_temp == null ? "—" : nf(c.target_temp, 1) + " °C"}</span>
-      ${ctrl && c.target_temp != null ? `<span class="acts">
-        <button type="button" class="btn sm" data-temp="${esc(c.entity_id)}|${(c.target_temp - 0.5).toFixed(1)}" aria-label="Baisser">−</button>
-        <button type="button" class="btn sm" data-temp="${esc(c.entity_id)}|${(c.target_temp + 0.5).toFixed(1)}" aria-label="Monter">+</button>
-        <button type="button" class="btn sm" data-hvac="${esc(c.entity_id)}|${c.state === "off" ? "heat" : "off"}">${c.state === "off" ? "Allumer" : "Éteindre"}</button></span>` : ""}
+    const modeLbl = ha.is_builtin_hub
+      ? `Moteur intégré HA ${ha.version ?? ""} sur haros · isolé sur ${h?.name ?? "cette maison"}`
+      : `Home Assistant externe (${ha.ha_url}) · ${ha.version ?? ""}`;
+    this.set("sub", ha.reachable ? `${modeLbl} · ${ha.total_entities} entité${ha.total_entities > 1 ? "s" : ""}` : (ha.error ?? "Moteur injoignable"));
+
+    const lights = ha.switches_lights, on = lights.filter((x) => x.state === "on").length;
+    const climate = (c: HaEntity) => `<div class="dv">
+      <div class="dv-top"><b>${esc(c.name)}</b><span class="tag${c.state !== "off" ? " on" : ""}">${esc(c.state)}</span></div>
+      <div class="dv-val">${c.current_temp != null ? nf(c.current_temp, 1) : "—"}<small>°C${c.target_temp != null ? ` · cible ${nf(c.target_temp, 1)}°` : ""}</small></div>
+      ${ctrl && c.target_temp != null ? `<div class="dv-acts">
+        <button type="button" class="btn sm" data-temp="${esc(c.entity_id)}|${(c.target_temp - 0.5).toFixed(1)}">− 0,5°</button>
+        <button type="button" class="btn sm" data-temp="${esc(c.entity_id)}|${(c.target_temp + 0.5).toFixed(1)}">+ 0,5°</button>
+        <button type="button" class="btn sm" data-hvac="${esc(c.entity_id)}|${c.state === "off" ? "heat" : "off"}">${c.state === "off" ? "Allumer" : "Éteindre"}</button>
+      </div>` : ""}
     </div>`;
-    const lock = (l: HaEntity) => `<div class="zone dv${l.state === "locked" ? "" : " warn"}">
-      <span class="cap">${ic("lock", 13)} ${esc(l.name)}</span>
-      <b>${l.state === "locked" ? "Verrouillée" : esc(l.state)}</b>
-      ${ctrl ? `<span class="acts"><button type="button" class="btn sm${l.state === "locked" ? "" : " pri"}" data-lock="${esc(l.entity_id)}|${l.state === "locked" ? "unlock" : "lock"}">${l.state === "locked" ? "Déverrouiller" : "Verrouiller"}</button></span>` : ""}
+
+    const lock = (l: HaEntity) => `<div class="dv">
+      <div class="dv-top"><b>${esc(l.name)}</b><span class="tag${l.state === "locked" ? " on" : ""}">${l.state === "locked" ? "verrouillée" : esc(l.state)}</span></div>
+      ${ctrl ? `<div class="dv-acts"><button type="button" class="btn sm${l.state === "locked" ? "" : " pri"}" data-lock="${esc(l.entity_id)}|${l.state === "locked" ? "unlock" : "lock"}">${l.state === "locked" ? "Déverrouiller" : "Verrouiller"}</button></div>` : ""}
     </div>`;
+
     const sw = (x: HaEntity) => `<button type="button" class="sw${x.state === "on" ? " on" : ""}" ${ctrl ? `data-toggle="${esc(x.domain)}|${esc(x.entity_id)}"` : "disabled"} aria-pressed="${x.state === "on"}">
       ${ic(x.domain === "light" ? "bulb" : "plug", 15)}<span>${esc(x.name)}</span><small>${x.state === "on" ? (x.brightness_pct != null ? `${x.brightness_pct} %` : "on") : "off"}</small></button>`;
-    this.set("body", `
+
+    const hasEntities = ha.climates.length + ha.locks.length + lights.length + ha.sensors.length > 0;
+    const entitiesHtml = hasEntities ? `
       ${ha.climates.length || ha.locks.length ? `<div class="dv-grid">${ha.climates.map(climate).join("")}${ha.locks.map(lock).join("")}</div>` : ""}
       <div class="dm-grid">
         <div class="zone"><div class="dt-h"><span class="cap">Lumières et prises</span><span class="cap">${on} / ${lights.length}</span></div>
           <div class="sws">${lights.map(sw).join("") || `<span class="empty">Aucune</span>`}</div></div>
-        <div class="zone"><div class="dt-h"><span class="cap">Capteurs</span></div>
+        <div class="zone"><div class="dt-h"><span class="cap">Capteurs</span><span class="cap">${ha.sensors.length}</span></div>
           <div class="rows">${ha.sensors.slice(0, 40).map((s) => `<div class="row"><span class="nm">${esc(s.name)}</span><b class="m">${esc(s.state)}${s.unit ? ` ${esc(s.unit)}` : ""}</b></div>`).join("") || `<span class="empty">Aucun</span>`}</div></div>
-      </div>
-      ${this.integrations(ha, ctrl)}`);
+      </div>` : "";
+
+    this.set("body", `
+      ${entitiesHtml}
+      ${this.integrationsSection(ha, ctrl)}
+    `);
+    this.renderCatalogGrid();
   }
 
-  /** Connected integrations, then (owners and admins) the drivers to add. */
-  private integrations(ha: HaOverview, ctrl: boolean): string {
+  private integrationsSection(ha: HaOverview, ctrl: boolean): string {
     const list = ha.integrations ?? [];
-    const rows = list.map((i) => `<div class="row"><span class="nm">${esc(i.title)}<small>${esc(i.domain)}</small></span>${ctrl ? `<button type="button" class="btn sm" data-del-integ="${esc(i.entry_id)}">Déconnecter</button>` : '<span class="tag">connecté</span>'}</div>`).join("");
-    const linked = list.length ? `<div class="zone dm-add"><div class="dt-h"><span class="cap">${ic("plug", 13)} Intégrations</span><span class="cap">${list.length}</span></div><div class="rows">${rows}</div></div>` : "";
+    const h = activeHome();
+    const linked = list.length ? `
+      <div class="zone dm-add">
+        <div class="dt-h"><span class="cap">${ic("plug", 13)} Intégrations connectées sur ${esc(h?.name ?? "")}</span><span class="cap">${list.length}</span></div>
+        <div class="rows">${list.map((i) => `
+          <div class="row">
+            <span class="nm dm-row-brand">
+              <img class="dm-mini-ico" src="https://brands.home-assistant.io/_/${encodeURIComponent(i.domain)}/icon.png" alt="" onerror="this.style.display='none'" />
+              <span><b>${esc(i.title)}</b><small>${esc(i.domain)}</small></span>
+            </span>
+            ${ctrl ? `<button type="button" class="btn sm" data-del-integ="${esc(i.entry_id)}">Déconnecter</button>` : '<span class="tag">connecté</span>'}
+          </div>`).join("")}</div>
+      </div>` : "";
+
     if (!ctrl) return linked;
-    return `${linked}<div class="zone dm-add">
-      <div class="dt-h"><span class="cap">${ic("plus", 13)} Ajouter un équipement</span>
-        <span class="dm-other"><input data-f="domain" placeholder="autre : sonos, ring…" autocomplete="off" spellcheck="false" aria-label="Autre intégration Home Assistant" /><button type="button" class="btn sm" data-flow-custom>Connecter</button></span></div>
-      <div class="dm-cat">${CATALOG.map(([h, n, t]) => `<button type="button" class="dm-card" data-flow="${h}|${esc(n)}"><b>${esc(n)}</b><span class="tag">${t}</span></button>`).join("")}</div>
-    </div>`;
+
+    const existingHaHint = !h?.is_primary && ha.is_builtin_hub && list.length === 0 ? `
+      <div class="dm-banner">
+        <div>
+          <b>Vous avez déjà un Home Assistant configuré pour ${esc(h?.name ?? "cette maison")} (ex. mini-PC <code>teddy</code>) ?</b>
+          <p>Pas besoin de tout reconfigurer un par un : branchez son URL et son jeton dans <b>Réglages → Maison</b> pour retrouver tous vos appareils Hue, Nuki, clims et capteurs instantanément.</p>
+        </div>
+        <a class="btn sm pri" href="#settings/maison">Lier mon HA existant →</a>
+      </div>` : "";
+
+    return `${linked}${existingHaHint}
+      <div class="zone dm-add">
+        <div class="dm-store-hd">
+          <div>
+            <span class="cap">${ic("plus", 13)} Ajouter une marque ou un appareil</span>
+            <small class="dm-store-sub" data-b="cat-count">${this.catalogLoaded ? `${this.catalog.length} marques compatibles · assistants officiels en français` : "Chargement du catalogue complet Home Assistant…"}</small>
+          </div>
+          <div class="dm-search-wrap">
+            ${ic("search", 14)}
+            <input class="dm-search" data-f="cat-q" type="search" value="${esc(this.query)}" placeholder="Rechercher : Blink, Atlantic, Hue, Nuki, Daikin, Tuya, Tapo…" autocomplete="off" spellcheck="false" />
+          </div>
+        </div>
+        <div class="dm-pills" data-b="cat-pills">
+          ${CATS.map(([k, lbl]) => `<button type="button" class="dm-pill${this.cat === k ? " on" : ""}" data-cat="${k}">${lbl}</button>`).join("")}
+        </div>
+        <div class="dm-store-grid" data-b="cat-grid"></div>
+      </div>`;
   }
+
+  private renderCatalogGrid(): void {
+    const grid = this.root.querySelector<HTMLElement>('[data-b="cat-grid"]');
+    if (!grid) return;
+    const cnt = this.root.querySelector<HTMLElement>('[data-b="cat-count"]');
+    if (cnt && this.catalogLoaded) {
+      cnt.textContent = `${this.catalog.length} marques compatibles · assistants officiels en français`;
+    }
+    if (!this.catalogLoaded) {
+      grid.innerHTML = '<span class="empty">Chargement des 1 200+ marques Home Assistant…</span>';
+      return;
+    }
+
+    const q = fold(this.query.trim());
+    let filtered = this.catalog.filter((it) => {
+      if (q) {
+        return fold(`${it.name} ${it.domain} ${it.handler} ${it.categories.join(" ")}`).includes(q);
+      }
+      return matchesCat(it, this.cat);
+    });
+
+    if (q) {
+      // Rank exact / prefix matches first
+      filtered.sort((a, b) => {
+        const an = fold(a.name), bn = fold(b.name);
+        const as = an.startsWith(q) || a.domain.startsWith(q) ? 0 : 1;
+        const bs = bn.startsWith(q) || b.domain.startsWith(q) ? 0 : 1;
+        return as - bs || an.localeCompare(bn);
+      });
+    } else if (this.cat === "popular") {
+      filtered.sort((a, b) => {
+        const ai = POPULAR_DOMAINS.indexOf(a.domain);
+        const bi = POPULAR_DOMAINS.indexOf(b.domain);
+        return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
+      });
+    }
+
+    const shown = filtered.slice(0, q ? 48 : 36);
+    if (!shown.length) {
+      grid.innerHTML = `<span class="empty">Aucune marque trouvée pour « ${esc(this.query)} ». Essayez un autre nom (ex. Tuya, Overkiz, Hue, Blink).</span>`;
+      return;
+    }
+
+    grid.innerHTML = shown.map((it) => `
+      <button type="button" class="dm-brand" data-flow="${esc(it.handler)}|${esc(it.name)}|${esc(it.domain)}">
+        <span class="dm-b-ico">
+          <img src="${esc(it.icon_url)}" alt="" loading="lazy" onerror="this.style.display='none'" />
+          <span>${esc(it.name.slice(0, 1).toUpperCase())}</span>
+        </span>
+        <span class="dm-b-txt">
+          <b>${esc(it.name)}</b>
+          <small>${it.domain !== it.handler ? `via ${esc(it.handler)}` : esc(it.domain)}</small>
+        </span>
+        <span class="tag${it.is_local ? " on" : ""}">${it.is_local ? "Local" : "Cloud"}</span>
+      </button>`).join("")
+      + (filtered.length > shown.length ? `<div class="dm-more">+ ${filtered.length - shown.length} autres marques — affinez votre recherche ci-dessus.</div>` : "");
+  }
+
+  private onInput = (e: Event) => {
+    const t = e.target as HTMLInputElement;
+    if (t.matches('[data-f="cat-q"]')) {
+      this.query = t.value;
+      this.renderCatalogGrid();
+    }
+  };
 
   private onClick = async (e: Event) => {
     const t = e.target as HTMLElement;
+    const catBtn = t.closest<HTMLButtonElement>("[data-cat]");
+    if (catBtn) {
+      this.cat = catBtn.dataset.cat as CatFilter;
+      this.query = "";
+      const inp = this.root.querySelector<HTMLInputElement>('[data-f="cat-q"]');
+      if (inp) inp.value = "";
+      this.root.querySelectorAll<HTMLButtonElement>("[data-cat]").forEach((b) => b.classList.toggle("on", b.dataset.cat === this.cat));
+      this.renderCatalogGrid();
+      return;
+    }
+    if (t.closest('[data-act="refresh"]')) {
+      void loadHa();
+      return;
+    }
     const fl = t.closest<HTMLElement>("[data-flow]");
     if (fl) {
-      const [handler, name] = fl.dataset.flow!.split("|");
-      return void this.flow.open(handler, name);
-    }
-    if (t.closest("[data-flow-custom]")) {
-      const domain = val(this.root, '[data-f="domain"]').toLowerCase();
-      if (domain) void this.flow.open(domain, domain);
-      return;
+      const [handler, name, domain] = fl.dataset.flow!.split("|");
+      return void this.flow.open(handler, name, domain || handler);
     }
     const del = t.closest<HTMLButtonElement>("[data-del-integ]");
     if (del) {
