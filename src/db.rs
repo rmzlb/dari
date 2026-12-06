@@ -860,8 +860,13 @@ impl Db {
             let (price, _) = settings.current_price_for_hour(dt.hour() as u8);
             total_cons_kwh += ckwh;
             total_prod_kwh += pkwh;
-            total_cost_eur += nkwh * price;
-            solar_saved_eur += pkwh.min(ckwh) * price;
+            if range == "30d" || range == "1y" {
+                total_cost_eur += p.cost_eur;
+                solar_saved_eur += p.saved_eur;
+            } else {
+                total_cost_eur += nkwh * price;
+                solar_saved_eur += pkwh.min(ckwh) * price;
+            }
 
             if p.cons_kw > peak_val {
                 peak_val = p.cons_kw;
