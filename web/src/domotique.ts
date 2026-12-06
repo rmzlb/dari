@@ -160,7 +160,7 @@ export class DomotiquePage implements Page {
         <div class="rows">${list.map((i) => `
           <div class="row">
             <span class="nm dm-row-brand">
-              <img class="dm-mini-ico" src="https://brands.home-assistant.io/_/${encodeURIComponent(i.domain)}/icon.png" alt="" onerror="this.style.display='none'" />
+              <img class="dm-mini-ico" src="https://brands.home-assistant.io/_/${encodeURIComponent(i.domain)}/icon.png" alt="" onload="if(this.nextElementSibling)this.nextElementSibling.style.display='none'" onerror="this.style.display='none'" />
               <span><b>${esc(i.title)}</b><small>${esc(i.domain)}</small></span>
             </span>
             ${ctrl ? `<button type="button" class="btn sm" data-del-integ="${esc(i.entry_id)}">Déconnecter</button>` : '<span class="tag">connecté</span>'}
