@@ -4,8 +4,10 @@ mod config;
 mod db;
 mod enphase;
 mod enphase_csv;
+mod energy;
 mod cameras;
 mod freebox;
+mod geo;
 mod ha;
 mod homes;
 mod linky;
@@ -16,7 +18,7 @@ use anomaly::{AnomalyEngine, HabitStatus};
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
-    response::{sse::{Event, KeepAlive, Sse}, Response},
+    response::{sse::{Event, KeepAlive, Sse}, IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
@@ -215,7 +217,9 @@ async fn main() {
     let dist_dir = std::env::var("MAISON_DIST_DIR").unwrap_or_else(|_| "dist".into());
     let index_file = format!("{dist_dir}/index.html");
 
-    let app = Router::new()
+    // Telemetry, LAN, cameras and global settings belong to the primary home (Bulle):
+    // reading needs a Bulle membership, any change needs the owner or admin role.
+    let primary = Router::new()
         .route("/api/overview", get(api_overview))
         .route("/api/stream", get(api_stream))
         .route("/api/history", get(api_history))
@@ -229,8 +233,23 @@ async fn main() {
         .route("/api/config/enphase", post(api_set_enphase_token))
         .route("/api/import/myelectricaldata", post(api_import_linky))
         .route("/api/import/enphase-csv", post(api_import_enphase_csv).layer(DefaultBodyLimit::max(10 * 1024 * 1024)))
+        .route("/api/tariffs/sync", post(api_sync_cre_tariffs))
+        .route("/api/cameras", get(api_list_cameras).post(api_create_camera))
+        .route("/api/cameras/scan", post(api_scan_lan_cameras))
+        .route("/api/cameras/{id}", delete(api_delete_camera))
+        .route("/api/cameras/{id}/snapshot", get(api_camera_snapshot))
+        .route("/api/cameras/{id}/mp4", get(api_camera_mp4))
+        .route("/api/cameras/{id}/mjpeg", get(api_camera_mjpeg))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), primary_member_guard));
+    // The Cloudflare Access policy gates the whole app: only Bulle owners and admins manage it.
+    let access_admin = Router::new()
         .route("/api/access/emails", get(api_list_access_emails).post(api_add_access_email))
         .route("/api/access/emails/{email}", delete(api_delete_access_email))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), primary_admin_guard));
+
+    let app = Router::new()
+        .merge(primary)
+        .merge(access_admin)
         .route("/api/homes", get(api_list_homes).post(api_create_home))
         .route("/api/homes/{id}", axum::routing::put(api_update_home).delete(api_delete_home))
         .route("/api/homes/{id}/weather", get(api_home_weather))
@@ -243,16 +262,15 @@ async fn main() {
         .route("/api/homes/{id}/ha/integrations/{entry_id}", delete(api_home_ha_delete_integration))
         .route("/api/homes/{id}/members", get(api_list_home_members).post(api_add_home_member))
         .route("/api/homes/{id}/members/{email}", axum::routing::put(api_update_home_member).delete(api_remove_home_member))
+        .route("/api/homes/{id}/model", axum::routing::put(api_save_home_model))
+        .route("/api/homes/{id}/model/lookup", post(api_lookup_home_model))
+        .route("/api/homes/{id}/energy/summary", get(api_energy_summary))
+        .route("/api/homes/{id}/energy/series", get(api_energy_series))
+        .route("/api/homes/{id}/energy/compare", get(api_energy_compare))
         .route("/api/tariffs/cre", get(api_get_cre_tariffs))
-        .route("/api/tariffs/sync", post(api_sync_cre_tariffs))
-        .route("/api/cameras", get(api_list_cameras).post(api_create_camera))
-        .route("/api/cameras/scan", post(api_scan_lan_cameras))
-        .route("/api/cameras/{id}", delete(api_delete_camera))
-        .route("/api/cameras/{id}/snapshot", get(api_camera_snapshot))
-        .route("/api/cameras/{id}/mp4", get(api_camera_mp4))
-        .route("/api/cameras/{id}/mjpeg", get(api_camera_mjpeg))
         .route("/api/health", get(|| async { Json(serde_json::json!({"ok": true})) }))
         .fallback_service(ServeDir::new(&dist_dir).fallback(ServeFile::new(&index_file)))
+        .layer(axum::middleware::from_fn(static_cache_headers))
         .layer(CompressionLayer::new())
         .with_state(state);
 
@@ -793,10 +811,23 @@ async fn api_create_home(
         return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Nom de la maison requis."}))));
     }
     let city_in = req.city.unwrap_or_else(|| "Grenoble".into()).trim().to_string();
-    let (city_final, lat, lon) = match weather::geocode_city(&st.http, &city_in).await {
+    let (mut city_final, mut lat, mut lon) = match weather::geocode_city(&st.http, &city_in).await {
         Some(g) => (g.name, g.lat, g.lon),
         None => (city_in, 45.1885, 5.7245),
     };
+    let mut address = req.address.unwrap_or_default().trim().to_string();
+    let mut model = None;
+    if !address.is_empty() {
+        if let Ok(found) = geo::lookup(&st.http, &address).await {
+            address = found.point.label.clone();
+            lat = found.point.lat;
+            lon = found.point.lon;
+            if !found.point.city.is_empty() {
+                city_final = found.point.city.clone();
+            }
+            model = found.suggested.map(|i| geo::model_from(&found.buildings[i], &found.buildings));
+        }
+    }
     let mut id = homes::make_home_slug(&name);
     if st.db.get_home(&id).is_some() {
         id = format!("{}-{}", id, Utc::now().timestamp() % 10000);
@@ -814,6 +845,8 @@ async fn api_create_home(
         ha_url: req.ha_url.unwrap_or_default().trim().to_string(),
         ha_token: req.ha_token.unwrap_or_default().trim().to_string(),
         created_at: Utc::now().timestamp(),
+        address,
+        model,
     };
     st.db.upsert_home(&rec).map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")})))
@@ -893,8 +926,12 @@ async fn api_delete_home(
 
 async fn api_home_weather(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<weather::WeatherData>, StatusCode> {
+    if st.db.get_member_role(&id, current_user_email(&headers).as_deref()).is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let h = st.db.get_home(&id).ok_or(StatusCode::NOT_FOUND)?;
     weather::fetch_weather(&st.http, &h.city, h.lat, h.lon)
         .await
@@ -1239,4 +1276,227 @@ async fn api_update_home_member(
         }
     }
     Ok(Json(st.db.list_home_members(&id)))
+}
+
+
+/// Hashed bundles never change; the HTML shell is revalidated so a deploy shows up on the next load.
+async fn static_cache_headers(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let path = req.uri().path().to_owned();
+    let mut res = next.run(req).await;
+    if path.starts_with("/api/") {
+        return res;
+    }
+    let is_html = res
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/html"));
+    let immutable = path.starts_with("/assets/") && res.status() == StatusCode::OK && !is_html;
+    let policy = if immutable { "public, max-age=31536000, immutable" } else { "no-cache" };
+    res.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static(policy));
+    res
+}
+
+/* ── Energy history (per home; telemetry only exists for the primary home) ── */
+
+#[derive(Deserialize)]
+struct EnergySeriesQuery {
+    from: Option<i64>,
+    to: Option<i64>,
+    step: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct EnergyCompareQuery {
+    unit: Option<String>,
+    a: Option<String>,
+    #[serde(rename = "ref")]
+    reference: Option<String>,
+    b: Option<String>,
+}
+
+type ApiError = (StatusCode, Json<serde_json::Value>);
+
+fn api_err(code: StatusCode, msg: &str) -> ApiError {
+    (code, Json(serde_json::json!({ "error": msg })))
+}
+
+/// Ok(true) when the caller is a member of a home that owns energy telemetry.
+fn energy_access(st: &AppState, headers: &HeaderMap, id: &str) -> Result<bool, ApiError> {
+    let cur = current_user_email(headers);
+    if st.db.get_member_role(id, cur.as_deref()).is_none() {
+        return Err(api_err(StatusCode::FORBIDDEN, "Accès refusé à cette maison."));
+    }
+    if st.db.get_home(id).is_none() {
+        return Err(api_err(StatusCode::NOT_FOUND, "Maison introuvable."));
+    }
+    Ok(id == "bulle")
+}
+
+/* ── Building model from the home address ── */
+
+#[derive(Deserialize)]
+struct ModelLookupReq {
+    address: String,
+}
+
+#[derive(Deserialize)]
+struct ModelSaveReq {
+    address: String,
+    #[serde(default)]
+    city: String,
+    lat: f64,
+    lon: f64,
+    building: Option<geo::Building>,
+    #[serde(default)]
+    buildings: Vec<geo::Building>,
+}
+
+fn manage_guard(st: &AppState, headers: &HeaderMap, id: &str) -> Result<homes::HomeRecord, ApiError> {
+    let role = st.db.get_member_role(id, current_user_email(headers).as_deref()).unwrap_or_default();
+    if !homes::can_manage(&role) {
+        return Err(api_err(StatusCode::FORBIDDEN, "Rôle owner ou admin requis."));
+    }
+    st.db.get_home(id).ok_or_else(|| api_err(StatusCode::NOT_FOUND, "Maison introuvable."))
+}
+
+async fn api_lookup_home_model(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ModelLookupReq>,
+) -> Result<Json<geo::Lookup>, ApiError> {
+    manage_guard(&st, &headers, &id)?;
+    geo::lookup(&st.http, &req.address).await.map(Json).map_err(|e| api_err(StatusCode::BAD_GATEWAY, &e))
+}
+
+async fn api_save_home_model(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ModelSaveReq>,
+) -> Result<Json<homes::HomeRecord>, ApiError> {
+    let mut h = manage_guard(&st, &headers, &id)?;
+    let in_range = (-90.0..=90.0).contains(&req.lat) && (-180.0..=180.0).contains(&req.lon);
+    if !in_range || req.address.trim().is_empty() || req.buildings.len() > 80 {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Adresse ou position invalide."));
+    }
+    for b in req.building.iter().chain(req.buildings.iter()) {
+        geo::validate(b).map_err(|e| api_err(StatusCode::BAD_REQUEST, &e))?;
+    }
+    h.address = req.address.trim().to_string();
+    h.lat = req.lat;
+    h.lon = req.lon;
+    if !req.city.trim().is_empty() {
+        h.city = req.city.trim().to_string();
+    }
+    h.model = req.building.as_ref().map(|b| geo::model_from(b, &req.buildings));
+    st.db
+        .upsert_home(&h)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("SQLite: {e}")))?;
+    Ok(Json(h))
+}
+
+fn primary_role(st: &AppState, headers: &HeaderMap) -> Result<String, ApiError> {
+    st.db
+        .get_member_role("bulle", current_user_email(headers).as_deref())
+        .ok_or_else(|| api_err(StatusCode::FORBIDDEN, "Accès réservé aux membres de Bulle."))
+}
+
+async fn primary_member_guard(
+    State(st): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<Response, ApiError> {
+    let role = primary_role(&st, req.headers())?;
+    let read_only = matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
+    if !read_only && !homes::can_manage(&role) {
+        return Err(api_err(StatusCode::FORBIDDEN, "Rôle owner ou admin requis."));
+    }
+    Ok(next.run(req).await)
+}
+
+async fn primary_admin_guard(
+    State(st): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<Response, ApiError> {
+    if !homes::can_manage(&primary_role(&st, req.headers())?) {
+        return Err(api_err(StatusCode::FORBIDDEN, "Rôle owner ou admin requis."));
+    }
+    Ok(next.run(req).await)
+}
+
+fn energy_unavailable() -> Response {
+    Json(serde_json::json!({ "available": false })).into_response()
+}
+
+fn parse_day(s: &str) -> Result<chrono::NaiveDate, ApiError> {
+    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| api_err(StatusCode::BAD_REQUEST, "Date attendue au format AAAA-MM-JJ."))
+}
+
+async fn api_energy_summary(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    if !energy_access(&st, &headers, &id)? {
+        return Ok(energy_unavailable());
+    }
+    let set = st.settings.read().await.clone();
+    Ok(Json(energy::summary(&st.db, &set, Utc::now().timestamp())).into_response())
+}
+
+async fn api_energy_series(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<EnergySeriesQuery>,
+) -> Result<Response, ApiError> {
+    if !energy_access(&st, &headers, &id)? {
+        return Ok(energy_unavailable());
+    }
+    let now = Utc::now().timestamp();
+    let to = q.to.unwrap_or(now);
+    let from = q.from.unwrap_or(to - 86400);
+    if from >= to || to - from > 6 * 366 * 86400 {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Fenêtre de temps invalide."));
+    }
+    let step = match q.step.as_deref() {
+        None | Some("auto") => None,
+        Some(s) => Some(energy::Step::parse(s).ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "Pas inconnu (5m, 1h, 1d, 1mo, auto)."))?),
+    };
+    let set = st.settings.read().await.clone();
+    Ok(Json(energy::series(&st.db, &set, from, to, step, now)).into_response())
+}
+
+async fn api_energy_compare(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<EnergyCompareQuery>,
+) -> Result<Response, ApiError> {
+    if !energy_access(&st, &headers, &id)? {
+        return Ok(energy_unavailable());
+    }
+    let now = Utc::now().timestamp();
+    let unit = energy::Unit::parse(q.unit.as_deref().unwrap_or("month"))
+        .ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "Unité inconnue (day, week, month, year)."))?;
+    let a_day = match q.a.as_deref() {
+        Some(s) => parse_day(s)?,
+        None => energy::today_paris(now),
+    };
+    let a_start = energy::period_start(unit, a_day);
+    let reference = q.reference.as_deref().unwrap_or("yoy");
+    let b_start = match reference {
+        "yoy" => energy::reference_start(unit, a_start, energy::RefKind::Yoy),
+        "prev" => energy::reference_start(unit, a_start, energy::RefKind::Prev),
+        "custom" => {
+            let b = q.b.as_deref().ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "Paramètre b requis."))?;
+            energy::period_start(unit, parse_day(b)?)
+        }
+        _ => return Err(api_err(StatusCode::BAD_REQUEST, "Référence inconnue (yoy, prev, custom).")),
+    };
+    let set = st.settings.read().await.clone();
+    Ok(Json(energy::comparison(&st.db, &set, unit, reference, a_start, b_start, now)).into_response())
 }

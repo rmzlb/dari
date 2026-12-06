@@ -16,6 +16,10 @@ pub struct HomeRecord {
     #[serde(default, skip_serializing)]
     pub ha_token: String,
     pub created_at: i64,
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub model: Option<crate::geo::HomeModel>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +44,8 @@ pub struct HomePublic {
 pub struct HomeCreateReq {
     pub name: String,
     pub city: Option<String>,
+    #[serde(default)]
+    pub address: Option<String>,
     pub tariff_provider: Option<String>,
     pub power_kva: Option<u32>,
     pub enphase_ip: Option<String>,

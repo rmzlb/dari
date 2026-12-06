@@ -149,6 +149,16 @@ pub struct NetworkHistoryPoint {
 }
 
 #[derive(Debug, Clone)]
+pub struct EnergyRow {
+    pub ts: i64,
+    pub date: String,
+    pub hour: u8,
+    pub cons_w: f64,
+    pub prod_w: f64,
+    pub max_w: f64,
+}
+
+#[derive(Debug, Clone)]
 pub struct SampleInput {
     pub ts: i64,
     pub cons_w: f64,
@@ -298,6 +308,8 @@ impl Db {
         )?;
         let _ = conn.execute("ALTER TABLE homes ADD COLUMN ha_url TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE homes ADD COLUMN ha_token TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE homes ADD COLUMN address TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE homes ADD COLUMN model TEXT NOT NULL DEFAULT ''", []);
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -594,6 +606,55 @@ impl Db {
         )
         .ok()
         .flatten()
+    }
+
+    /// Hourly buckets in [from_ts, to_ts), mean power in W (Paris date/hour as stored).
+    pub fn hourly_rows(&self, from_ts: i64, to_ts: i64) -> Vec<EnergyRow> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = match c.prepare(
+            "SELECT bucket_ts, date_paris, hour_paris, cons_sum / n, prod_sum / n, cons_max
+             FROM rollups_1h WHERE bucket_ts >= ?1 AND bucket_ts < ?2 AND n > 0 ORDER BY bucket_ts ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map(params![from_ts, to_ts], |r| {
+            Ok(EnergyRow {
+                ts: r.get(0)?,
+                date: r.get(1)?,
+                hour: r.get::<_, i64>(2)? as u8,
+                cons_w: r.get(3)?,
+                prod_w: r.get(4)?,
+                max_w: r.get(5)?,
+            })
+        })
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+    }
+
+    /// 5-minute buckets in [from_ts, to_ts) (retained 35 days), mean power in W.
+    pub fn rows_5m(&self, from_ts: i64, to_ts: i64) -> Vec<(i64, f64, f64, f64)> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = match c.prepare(
+            "SELECT bucket_ts, cons_sum / n, prod_sum / n, cons_max
+             FROM rollups_5m WHERE bucket_ts >= ?1 AND bucket_ts < ?2 AND n > 0 ORDER BY bucket_ts ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map(params![from_ts, to_ts], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    }
+
+    /// First and last hourly bucket holding energy data.
+    pub fn energy_bounds(&self) -> Option<(i64, i64)> {
+        let c = self.conn.lock().unwrap();
+        c.query_row("SELECT MIN(bucket_ts), MAX(bucket_ts) FROM rollups_1h WHERE n > 0", [], |r| {
+            Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
+        })
+        .ok()
+        .and_then(|(a, b)| Some((a?, b?)))
     }
 
     pub fn query_history(&self, range: &str, settings: &AppSettings) -> HistoryResponse {
@@ -1222,7 +1283,7 @@ impl Db {
     pub fn list_homes_for_user(&self, email: Option<&str>) -> Vec<(HomeRecord, String, usize)> {
         let c = self.conn.lock().unwrap();
         let mut stmt = match c.prepare(
-            "SELECT id, name, city, lat, lon, tariff_provider, power_kva, enphase_ip, freebox_host, ha_url, ha_token, created_at FROM homes ORDER BY CASE WHEN id='bulle' THEN 0 ELSE 1 END, created_at ASC",
+            "SELECT id, name, city, lat, lon, tariff_provider, power_kva, enphase_ip, freebox_host, ha_url, ha_token, created_at, address, model FROM homes ORDER BY CASE WHEN id='bulle' THEN 0 ELSE 1 END, created_at ASC",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
@@ -1242,6 +1303,8 @@ impl Db {
                     ha_url: r.get(9)?,
                     ha_token: r.get(10)?,
                     created_at: r.get(11)?,
+                    address: r.get(12)?,
+                    model: serde_json::from_str(&r.get::<_, String>(13)?).ok(),
                 })
             })
             .ok()
@@ -1280,7 +1343,7 @@ impl Db {
     pub fn get_home(&self, id: &str) -> Option<HomeRecord> {
         let c = self.conn.lock().unwrap();
         c.query_row(
-            "SELECT id, name, city, lat, lon, tariff_provider, power_kva, enphase_ip, freebox_host, ha_url, ha_token, created_at FROM homes WHERE id = ?1",
+            "SELECT id, name, city, lat, lon, tariff_provider, power_kva, enphase_ip, freebox_host, ha_url, ha_token, created_at, address, model FROM homes WHERE id = ?1",
             params![id],
             |r| {
                 Ok(HomeRecord {
@@ -1296,6 +1359,8 @@ impl Db {
                     ha_url: r.get(9)?,
                     ha_token: r.get(10)?,
                     created_at: r.get(11)?,
+                    address: r.get(12)?,
+                    model: serde_json::from_str(&r.get::<_, String>(13)?).ok(),
                 })
             },
         )
@@ -1306,8 +1371,8 @@ impl Db {
     pub fn upsert_home(&self, h: &HomeRecord) -> rusqlite::Result<()> {
         let c = self.conn.lock().unwrap();
         c.execute(
-            "INSERT INTO homes (id, name, city, lat, lon, tariff_provider, power_kva, enphase_ip, freebox_host, ha_url, ha_token, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "INSERT INTO homes (id, name, city, lat, lon, tariff_provider, power_kva, enphase_ip, freebox_host, ha_url, ha_token, created_at, address, model)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET
                name = excluded.name,
                city = excluded.city,
@@ -1318,8 +1383,14 @@ impl Db {
                enphase_ip = excluded.enphase_ip,
                freebox_host = excluded.freebox_host,
                ha_url = excluded.ha_url,
-               ha_token = excluded.ha_token",
-            params![h.id, h.name, h.city, h.lat, h.lon, h.tariff_provider, h.power_kva as i64, h.enphase_ip, h.freebox_host, h.ha_url, h.ha_token, h.created_at],
+               ha_token = excluded.ha_token,
+               address = excluded.address,
+               model = excluded.model",
+            params![
+                h.id, h.name, h.city, h.lat, h.lon, h.tariff_provider, h.power_kva as i64, h.enphase_ip, h.freebox_host, h.ha_url, h.ha_token, h.created_at,
+                h.address,
+                h.model.as_ref().and_then(|m| serde_json::to_string(m).ok()).unwrap_or_default()
+            ],
         )?;
         Ok(())
     }
