@@ -340,7 +340,7 @@ function renderHomeMenu() {
   const cur = activeHome();
   const list = S.homes.length ? S.homes : [{ id: "bulle", name: "Bulle", city: "Grenoble", my_role: "owner", members_count: 6, is_primary: true } as HomePublic];
   menu.innerHTML = `
-    <div class="org-pop-hd">Mes maisons</div>
+    <div class="org-pop-hd">Dari · Mes maisons</div>
     ${list.map((h) => `
       <button class="org-opt ${cur?.id === h.id ? "on" : ""}" data-pick-home="${esc(h.id)}" type="button">
         <span class="org-dot ${h.is_primary ? "ok" : ""}"></span>

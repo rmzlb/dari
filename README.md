@@ -1,9 +1,14 @@
-# Maison Telemetry
+<p align="left">
+  <img src="./assets/dari-banner.svg" alt="Dari — Ma Maison" width="280" />
+</p>
 
-Self-hosted, ultra-lightweight home energy, network security, local camera & weather telemetry platform — built in **100% Rust (`Axum` + `SQLite WAL` + SSE)** + **Bun / Vite / TypeScript / ECharts**, with a **Braun ET66 × Linear** interface.
+# Dari (داري — *Ma Maison*)
+
+Self-hosted, ultra-lightweight multi-home energy, network security, local camera & domotics platform — built in **100% Rust (`Axum` + `SQLite WAL` + SSE)** + **Bun / Vite / TypeScript / ECharts**, with a **Braun ET66 × Linear × Ora-ïto** design language and an emblem inspired by 15th-century Nasrid/Alhambra geometric proportion (*Rub el Hizb* courtyard geometry).
 
 ## Highlights
-- **Multi-Homes (Organizations) & RBAC (`owner` / `admin` / `member`)** — Linear-style home switcher, isolated members per home, optional Cloudflare Zero Trust Access OTP sync.
+- **Multi-Homes (Organizations) & RBAC (`owner` / `admin` / `member`)** — Linear-style home switcher, strict per-home data isolation, optional Cloudflare Zero Trust Access OTP sync.
+- **Zero-Touch Built-in Home Assistant Hub (2,500+ Drivers)** — Connect Blink, Nest, Daikin, MELCloud, Overkiz/Atlantic, Tuya, Philips Hue, Nuki, Shelly, Tapo, Reolink directly inside Dari's native UI via Config Flow (no separate HA account or token copy-paste), isolated per home.
 - **Real-Time Solar & Energy (Enphase IQ Gateway / Envoy D8)** — Community-safe `sessionId` cookie auth + single `/ivp/meters/readings` polling (adaptive 12s live / 60s idle), 30-day seasonal habit baseline & smoothed anti-spam anomaly detection.
 - **Historical Backfill** — Drag-and-drop **Enphase Enlighten 15-min CSV** importer + **Enedis Linky (MyElectricalData)** API importer, with `1H / 24H / 7J / 30J / TOUT` charts and 7d×24h heatmap.
 - **Automatic Open Data Electricity Tariffs (France)** — Live sync from official **CRE / data.gouv.fr** TRV grids (`GEG / GreenAlp / EDF`, Base & HP/HC, 3–36 kVA).

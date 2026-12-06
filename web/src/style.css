@@ -700,3 +700,8 @@ table.dt tr:hover td { background: var(--pn2); color: var(--tx); }
 .cat-sub { font-size: 11px; color: var(--tx3); margin-top: 4px; line-height: 1.35; }
 .cat-inp { background: var(--bg); border: 1px solid var(--ln); border-radius: 6px; color: var(--tx); font-size: 11.5px; padding: 4px 8px; width: 220px; }
 .cat-inp:focus { outline: none; border-color: var(--grd); }
+
+/* ── Dari Emblem (15th-Century Nasrid Geometry × Ora-ïto Simplexité) ── */
+.dari-mark { background: linear-gradient(145deg, #1a1b1e, #111213) !important; border: 1px solid rgba(232, 148, 58, 0.28) !important; color: #f0ece4 !important; width: 32px !important; height: 32px !important; border-radius: 9px !important; box-shadow: inset 0 1px 0 rgba(255,255,255,0.06); flex-shrink: 0; }
+.dari-mark svg { transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1); }
+.sb-org-btn:hover .dari-mark svg { transform: rotate(45deg); }
