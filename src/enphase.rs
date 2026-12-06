@@ -55,7 +55,7 @@ impl EnphaseClient {
     pub fn new() -> Self {
         let http = Client::builder()
             .danger_accept_invalid_certs(true)
-            .timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(10))
             .pool_max_idle_per_host(1)
             .pool_idle_timeout(Duration::from_secs(60))
             .user_agent("MaisonTelemetry/1.0")
@@ -225,7 +225,7 @@ impl EnphaseClient {
                         self.extra_cache = Some((Instant::now(), prod_today, prod_7d, inverters));
                     }
 
-                    let p0 = dp.as_array().and_then(|a| a.first());
+                    let p0 = dp.as_array().and_then(|a| a.first()).or(Some(&dp));
                     let prod_w = p0
                         .and_then(|x| x.pointer("/cumulative/currW"))
                         .and_then(|x| x.as_f64())
