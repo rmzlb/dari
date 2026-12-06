@@ -1,3 +1,4 @@
+mod access;
 mod anomaly;
 mod config;
 mod db;
@@ -210,6 +211,8 @@ async fn main() {
         .route("/api/devices/{mac}", post(api_update_device))
         .route("/api/config/enphase", post(api_set_enphase_token))
         .route("/api/import/myelectricaldata", post(api_import_linky))
+        .route("/api/access/emails", get(api_list_access_emails).post(api_add_access_email))
+        .route("/api/access/emails/{email}", delete(api_delete_access_email))
         .route("/api/cameras", get(api_list_cameras).post(api_create_camera))
         .route("/api/cameras/scan", post(api_scan_lan_cameras))
         .route("/api/cameras/{id}", delete(api_delete_camera))
@@ -582,4 +585,52 @@ async fn api_camera_mjpeg(
         return Err(StatusCode::NOT_FOUND);
     }
     cameras::proxy_stream(&st.http, &id, "mjpeg").await
+}
+
+
+async fn api_list_access_emails(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<access::AccessEmailsResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = headers
+        .get("cf-access-authenticated-user-email")
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    let sec = st.secrets.read().await.clone();
+    match access::list_emails(&st.http, &sec, cur).await {
+        Ok(res) => Ok(Json(res)),
+        Err(msg) => Err((StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": msg })))),
+    }
+}
+
+async fn api_add_access_email(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<access::EmailAddReq>,
+) -> Result<Json<access::AccessEmailsResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = headers
+        .get("cf-access-authenticated-user-email")
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    let sec = st.secrets.read().await.clone();
+    match access::add_email(&st.http, &sec, &req.email, cur).await {
+        Ok(res) => Ok(Json(res)),
+        Err(msg) => Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))),
+    }
+}
+
+async fn api_delete_access_email(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(email): Path<String>,
+) -> Result<Json<access::AccessEmailsResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = headers
+        .get("cf-access-authenticated-user-email")
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    let sec = st.secrets.read().await.clone();
+    match access::remove_email(&st.http, &sec, &email, cur).await {
+        Ok(res) => Ok(Json(res)),
+        Err(msg) => Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))),
+    }
 }

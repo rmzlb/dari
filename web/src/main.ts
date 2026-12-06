@@ -107,6 +107,14 @@ interface LanScanResponse {
   scanned_hosts: number; subnet: string; deco_nat_warning: boolean; findings: LanScanFinding[];
 }
 
+interface AccessEmailsResponse {
+  configured: boolean;
+  policy_name: string;
+  session_duration: string;
+  current_user: string | null;
+  emails: string[];
+}
+
 /* ── Icons ───────────────────────────────────────────────────────── */
 const ICONS: Record<string, string> = {
   home: '<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
@@ -182,6 +190,12 @@ const S = {
   camScan: null as LanScanResponse | null,
   camScanning: false,
   camMode: {} as Record<string, "mp4" | "mjpeg" | "snap">,
+  settingsTab: "access" as "access" | "energy" | "linky" | "sources" | "devices",
+  accessEmails: null as AccessEmailsResponse | null,
+  accessLoading: false,
+  accessError: null as string | null,
+  devSearch: "",
+  devOnlyActive: false,
 };
 
 const TF_LBL: Record<string, string> = {
@@ -922,89 +936,390 @@ function renderDomotique(): string {
 }
 
 /* ── PAGE 5 · PARAMÈTRES ─────────────────────────────────────────── */
+async function fetchAccessEmails() {
+  S.accessLoading = true;
+  S.accessError = null;
+  try {
+    const r = await fetch("/api/access/emails");
+    const data = await r.json().catch(() => null);
+    if (r.ok && data) S.accessEmails = data;
+    else S.accessError = data?.error || "Impossible de lire la liste Cloudflare Access.";
+  } catch {
+    S.accessError = "Erreur réseau Cloudflare Access.";
+  } finally {
+    S.accessLoading = false;
+  }
+}
+
 function renderSettingsPage(snap: TelemetrySnapshot): string {
-  const st = snap.settings, hosts = snap.freebox.hosts || [];
-  return `<div class="g">
-    <div class="sp s-6">
-      <div class="cap2">${ic("zap", 14)}<span>01 · Tarif électricité &amp; coûts</span></div>
-      <div class="fgrid">
-        <div class="fld"><label>Option tarifaire</label><select id="set-tmode"><option value="hphc" ${st.tariff_mode === "hphc" ? "selected" : ""}>Heures Pleines / Creuses</option><option value="base" ${st.tariff_mode === "base" ? "selected" : ""}>Tarif Base</option></select></div>
-        <div class="fld"><label>Prix HP / Base (€/kWh)</label><input id="set-php" type="number" step="0.0001" value="${st.price_hp_eur}" /></div>
-        <div class="fld"><label>Prix Heures Creuses (€/kWh)</label><input id="set-phc" type="number" step="0.0001" value="${st.price_hc_eur}" /></div>
-        <div class="fld"><label>Plage HC (début → fin h)</label><div style="display:flex;gap:6px"><input id="set-hcs" type="number" min="0" max="23" value="${st.hc_start_hour}" style="width:50%" /><input id="set-hce" type="number" min="0" max="23" value="${st.hc_end_hour}" style="width:50%" /></div></div>
+  const st = snap.settings;
+  const hosts = snap.freebox.hosts || [];
+  const tab = S.settingsTab;
+  const linkyDone = Boolean(snap.sources.linky_last_import) || snap.habit.ready;
+  const decoNat = snap.freebox.security?.double_nat_detected ?? false;
+  const activeCount = hosts.filter((h) => h.active).length;
+  const emailCount = S.accessEmails?.emails.length ?? 0;
+
+  const navItems: { id: typeof S.settingsTab; icon: string; label: string; meta: string; dot: "ok" | "warn" | "none" }[] = [
+    { id: "access", icon: "shield", label: "Accès & Famille", meta: emailCount ? `${emailCount}` : "OTP", dot: "ok" },
+    { id: "energy", icon: "sliders", label: "Tarifs & Alertes", meta: st.tariff_mode === "hphc" ? "HP/HC" : "Base", dot: "ok" },
+    { id: "linky", icon: "zap", label: "Historique Linky", meta: linkyDone ? "Actif" : "À faire", dot: linkyDone ? "ok" : "warn" },
+    { id: "sources", icon: "server", label: "Sources & Réseau", meta: decoNat ? "Deco NAT" : "OK", dot: decoNat ? "warn" : "ok" },
+    { id: "devices", icon: "wifi", label: "Appareils LAN", meta: `${activeCount}/${hosts.length}`, dot: "none" },
+  ];
+
+  let body = "";
+
+  if (tab === "access") {
+    const acc = S.accessEmails;
+    const curUser = (acc?.current_user || S.userEmail || "").toLowerCase();
+    const emails = acc?.emails ?? [];
+    body = `
+      <div class="lin-hd">
+        <div>
+          <h2>Accès &amp; Famille</h2>
+          <p>Gérez qui peut ouvrir <code>home.example.com</code> via code OTP Cloudflare Zero Trust (session 30 jours).</p>
+        </div>
+        <span class="pill ok">Cloudflare Access</span>
       </div>
 
-      <div class="cap2" style="margin-top:18px">${ic("shield", 14)}<span>02 · Alertes lissées (habitudes &amp; sécurité)</span></div>
-      <div class="fgrid">
-        <div class="fld"><label>Sensibilité habitudes</label><select id="set-sens"><option value="calm" ${st.alert_sensitivity === "calm" ? "selected" : ""}>Calme (+2 kW · 3σ · 20 min)</option><option value="balanced" ${st.alert_sensitivity === "balanced" ? "selected" : ""}>Équilibré (+1,2 kW · 2.5σ · 15 min)</option><option value="sensitive" ${st.alert_sensitivity === "sensitive" ? "selected" : ""}>Sensible (+0,8 kW · 2σ · 10 min)</option></select></div>
-        <div class="fld"><label>Heures d'apprentissage</label><input id="set-minh" type="number" min="6" max="168" value="${st.min_baseline_hours}" /></div>
-        <div class="fld"><label>Alerte CPU Freebox (°C)</label><input id="set-cpu" type="number" min="55" max="95" value="${st.alert_freebox_cpu_c}" /></div>
-        <div class="fld"><label>Alerte upload soutenu (Mb/s)</label><input id="set-up" type="number" min="5" max="900" value="${st.alert_upload_mbps}" /></div>
-      </div>
-      <label class="chk"><input id="set-mac" type="checkbox" ${st.alert_new_mac ? "checked" : ""} /> Alerter si un nouvel appareil inconnu rejoint le réseau</label>
-      <p class="dr-note">Profil actuel : <b>${snap.habit.hours_collected} h / ${st.min_baseline_hours} h</b> dans SQLite. Zéro fausse alerte énergie pendant l'apprentissage.</p>
-      <div style="margin-top:12px;display:flex;align-items:center;gap:8px">
-        <button class="btn pri" id="save-settings">Enregistrer</button>
-        <button class="btn" id="ack-all-btn">Tout acquitter</button>
-        <span class="dr-msg" id="save-msg"></span>
-      </div>
-
-      <div class="cap2" style="margin-top:18px">${ic("zap", 14)}<span>03 · Historique Linky (MyElectricalData / Enedis)</span></div>
-      <div class="lbl" style="margin-top:6px;font-size:11px;line-height:1.45">
-        Importez jusqu’à 1 an de courbe de charge Linky (pas 30 min) pour remplir immédiatement la heatmap 7j×24h et calibrer la baseline d’habitudes sans attendre 24 h.
-        ${snap.sources.linky_last_import
-          ? `<div style="margin-top:4px;color:var(--ok)">Dernier import : <strong>${snap.sources.linky_last_import.hours_inserted} h</strong> ajoutées (${esc(snap.sources.linky_last_import.date_from)} → ${esc(snap.sources.linky_last_import.date_to)} · PRM ${esc(snap.sources.linky_last_import.prm_masked)})</div>`
-          : ""}
-      </div>
-      <div class="fgrid" style="margin-top:8px">
-        <div class="fld"><label>PRM / PDL Linky (14 chiffres)</label><input id="linky-prm" type="text" placeholder="ex: 14235678901234" /></div>
-        <div class="fld"><label>Période à importer</label>
-          <select id="linky-days">
-            <option value="30" selected>30 derniers jours</option>
-            <option value="90">90 derniers jours (3 mois)</option>
-            <option value="180">180 derniers jours (6 mois)</option>
-            <option value="365">365 jours (1 an)</option>
-          </select>
+      <div class="lin-group">
+        <div class="lin-row">
+          <div class="lin-k">
+            <strong>Autoriser un nouvel email</strong>
+            <span>La personne recevra un code à 6 chiffres lors de sa première connexion.</span>
+          </div>
+          <div class="lin-v lin-add">
+            <input id="cf-add-email" type="email" placeholder="prenom@domaine.fr" autocomplete="off" />
+            <button class="btn pri" id="cf-add-btn">Ajouter</button>
+          </div>
         </div>
       </div>
-      <div class="fld" style="margin-top:8px"><label>Token MyElectricalData</label><input id="linky-tok" type="password" placeholder="Coller le token généré sur myelectricaldata.fr…" /></div>
-      <div style="margin-top:10px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-        <button class="btn pri" id="import-linky-btn">Importer l’historique Linky</button>
-        <a href="https://myelectricaldata.fr/" target="_blank" rel="noopener" style="color:var(--tx3);font-size:11px;text-decoration:underline">Obtenir mon token sur myelectricaldata.fr ↗</a>
+
+      <div class="lin-msg-line" id="cf-msg">${S.accessError ? `<span style="color:var(--al)">${esc(S.accessError)}</span>` : ""}</div>
+
+      <div class="lin-subcap">
+        <span>Emails autorisés (${emails.length})</span>
+        <button class="btn sm" id="cf-refresh-btn">${S.accessLoading ? "Synchronisation…" : "Actualiser"}</button>
+      </div>
+
+      <div class="lin-group">
+        ${S.accessLoading && !acc
+          ? `<div class="lin-empty">Chargement de la politique Cloudflare Access…</div>`
+          : emails.length
+          ? emails.map((em) => {
+              const isMe = curUser && em.toLowerCase() === curUser;
+              const init = em.slice(0, 1).toUpperCase();
+              return `<div class="lin-row lin-member">
+                <div class="lin-user">
+                  <span class="lin-av">${esc(init)}</span>
+                  <div>
+                    <strong class="mono">${esc(em)}</strong>
+                    <span>${isMe ? "Session active · protégé contre la suppression" : "Accès autorisé · OTP email"}</span>
+                  </div>
+                </div>
+                <div class="lin-v">
+                  ${isMe
+                    ? `<span class="pill ok">Vous</span>`
+                    : `<button class="btn sm ghost-del" data-cf-del="${esc(em)}">Retirer</button>`}
+                </div>
+              </div>`;
+            }).join("")
+          : `<div class="lin-empty">Aucun email récupéré. Cliquez sur Actualiser.</div>`}
+      </div>
+    `;
+  } else if (tab === "energy") {
+    body = `
+      <div class="lin-hd">
+        <div>
+          <h2>Tarifs &amp; Alertes</h2>
+          <p>Calcul du coût en temps réel et seuils lissés pour éviter toute fausse alerte.</p>
+        </div>
+        <span class="pill">${snap.habit.hours_collected} h / ${st.min_baseline_hours} h</span>
+      </div>
+
+      <div class="lin-subcap"><span>Tarification électricité</span></div>
+      <div class="lin-group">
+        <div class="lin-row">
+          <div class="lin-k"><strong>Option tarifaire</strong><span>Utilisée pour le coût horaire, journalier et l'économie solaire.</span></div>
+          <div class="lin-v">
+            <select id="set-tmode">
+              <option value="hphc" ${st.tariff_mode === "hphc" ? "selected" : ""}>Heures Pleines / Creuses</option>
+              <option value="base" ${st.tariff_mode === "base" ? "selected" : ""}>Tarif Base</option>
+            </select>
+          </div>
+        </div>
+        <div class="lin-row">
+          <div class="lin-k"><strong>Prix Heures Pleines / Base</strong><span>Tarif TTC en €/kWh.</span></div>
+          <div class="lin-v"><input id="set-php" class="lin-num" type="number" step="0.0001" value="${st.price_hp_eur}" /></div>
+        </div>
+        <div class="lin-row">
+          <div class="lin-k"><strong>Prix Heures Creuses</strong><span>Tarif TTC en €/kWh pendant la plage HC.</span></div>
+          <div class="lin-v"><input id="set-phc" class="lin-num" type="number" step="0.0001" value="${st.price_hc_eur}" /></div>
+        </div>
+        <div class="lin-row">
+          <div class="lin-k"><strong>Plage Heures Creuses</strong><span>Heure de début et heure de fin (heure de Paris).</span></div>
+          <div class="lin-v" style="gap:6px">
+            <input id="set-hcs" class="lin-num sm" type="number" min="0" max="23" value="${st.hc_start_hour}" />
+            <span style="color:var(--tx3)">→</span>
+            <input id="set-hce" class="lin-num sm" type="number" min="0" max="23" value="${st.hc_end_hour}" />
+          </div>
+        </div>
+      </div>
+
+      <div class="lin-subcap"><span>Alertes habitudes &amp; réseau</span></div>
+      <div class="lin-group">
+        <div class="lin-row">
+          <div class="lin-k"><strong>Sensibilité des anomalies énergie</strong><span>Moyenne glissante 10 min comparée à vos habitudes par heure.</span></div>
+          <div class="lin-v">
+            <select id="set-sens">
+              <option value="calm" ${st.alert_sensitivity === "calm" ? "selected" : ""}>Calme (+2 kW · 20 min)</option>
+              <option value="balanced" ${st.alert_sensitivity === "balanced" ? "selected" : ""}>Équilibrée (+1,2 kW · 15 min)</option>
+              <option value="sensitive" ${st.alert_sensitivity === "sensitive" ? "selected" : ""}>Sensible (+0,8 kW · 10 min)</option>
+            </select>
+          </div>
+        </div>
+        <div class="lin-row">
+          <div class="lin-k"><strong>Heures d'apprentissage minimales</strong><span>Aucune alerte habitude avant d'avoir ce volume en base SQLite.</span></div>
+          <div class="lin-v"><input id="set-minh" class="lin-num sm" type="number" min="6" max="168" value="${st.min_baseline_hours}" /></div>
+        </div>
+        <div class="lin-row">
+          <div class="lin-k"><strong>Alerte nouvel appareil inconnu</strong><span>Signale toute nouvelle adresse MAC non marquée Fiable.</span></div>
+          <div class="lin-v"><label class="lin-sw"><input id="set-mac" type="checkbox" ${st.alert_new_mac ? "checked" : ""} /><i></i></label></div>
+        </div>
+        <div class="lin-row">
+          <div class="lin-k"><strong>Seuil CPU Freebox / Upload soutenu</strong><span>Température max (°C) et débit montant soutenu (Mb/s).</span></div>
+          <div class="lin-v" style="gap:6px">
+            <input id="set-cpu" class="lin-num sm" type="number" min="55" max="95" value="${st.alert_freebox_cpu_c}" title="CPU °C" />
+            <span style="color:var(--tx3);font-size:11px">°C</span>
+            <input id="set-up" class="lin-num sm" type="number" min="5" max="900" value="${st.alert_upload_mbps}" title="Upload Mb/s" />
+            <span style="color:var(--tx3);font-size:11px">Mb/s</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="lin-foot">
+        <button class="btn pri" id="save-settings">Enregistrer les préférences</button>
+        <button class="btn" id="ack-all-btn">Acquitter toutes les alertes</button>
+        <span class="dr-msg" id="save-msg"></span>
+      </div>
+    `;
+  } else if (tab === "linky") {
+    const last = snap.sources.linky_last_import;
+    body = `
+      <div class="lin-hd">
+        <div>
+          <h2>Historique Linky (Enedis)</h2>
+          <p>Importez 30 à 365 jours de courbe de charge 30 min pour remplir immédiatement la heatmap et calibrer vos habitudes.</p>
+        </div>
+        <span class="pill ${linkyDone ? "ok" : "warn"}">${last ? `${last.hours_total_in_db} h en base` : `${snap.habit.hours_collected}/${st.min_baseline_hours} h`}</span>
+      </div>
+
+      <div class="lin-steps">
+        <div class="lin-step"><span>1</span><div><strong>Autoriser Enedis</strong> — Ouvrez <a href="https://myelectricaldata.fr/" target="_blank" rel="noopener">myelectricaldata.fr ↗</a> et validez le partage de votre compteur Linky.</div></div>
+        <div class="lin-step"><span>2</span><div><strong>Copier vos identifiants</strong> — Récupérez votre <code>PRM / PDL</code> (14 chiffres) et le <code>Token</code> affiché.</div></div>
+        <div class="lin-step"><span>3</span><div><strong>Importer ci-dessous</strong> — Les mesures Enphase en direct ne sont jamais écrasées ; seules les heures passées sont complétées.</div></div>
+      </div>
+
+      ${last ? `<div class="scan-note" style="margin-bottom:12px;border-color:rgba(125,211,160,0.3);background:rgba(125,211,160,0.06)">Dernier import : <strong>${last.hours_inserted} nouvelles heures</strong> (${esc(last.date_from)} → ${esc(last.date_to)} · PRM <span class="mono">${esc(last.prm_masked)}</span>).</div>` : ""}
+
+      <div class="lin-group">
+        <div class="lin-row">
+          <div class="lin-k"><strong>PRM / PDL Linky</strong><span>Numéro à 14 chiffres sur votre facture EDF ou espace Enedis.</span></div>
+          <div class="lin-v"><input id="linky-prm" type="text" placeholder="14235678901234" /></div>
+        </div>
+        <div class="lin-row">
+          <div class="lin-k"><strong>Token MyElectricalData</strong><span>Utilisé uniquement pour cet import, jamais affiché ensuite.</span></div>
+          <div class="lin-v"><input id="linky-tok" type="password" placeholder="Coller le token…" /></div>
+        </div>
+        <div class="lin-row">
+          <div class="lin-k"><strong>Profondeur d'historique</strong><span>90 jours suffit pour une baseline solide et des comparaisons fiables.</span></div>
+          <div class="lin-v">
+            <select id="linky-days">
+              <option value="30">30 derniers jours</option>
+              <option value="90" selected>90 derniers jours (recommandé)</option>
+              <option value="180">180 derniers jours</option>
+              <option value="365">365 jours (1 an)</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="lin-foot">
+        <button class="btn pri" id="import-linky-btn">Importer l'historique Linky</button>
+        <a class="btn" href="https://myelectricaldata.fr/" target="_blank" rel="noopener">Ouvrir myelectricaldata.fr ↗</a>
         <span class="dr-msg" id="linky-msg"></span>
       </div>
-
-      <div class="cap2" style="margin-top:18px">${ic("sun", 14)}<span>04 · Sources locales (WireGuard)</span></div>
-      <div class="fgrid">
-        <div class="fld"><label>IP Enphase Envoy</label><input id="enp-ip" type="text" value="${esc(snap.sources.enphase_ip)}" /></div>
-        <div class="fld"><label>Freebox Pop</label><input type="text" value="${snap.freebox.info.reachable ? "Connectée (WireGuard)" : "Hors ligne"}" disabled /></div>
+    `;
+  } else if (tab === "sources") {
+    const g2 = snap.sources.go2rtc_online ?? false;
+    body = `
+      <div class="lin-hd">
+        <div>
+          <h2>Sources &amp; Réseau local</h2>
+          <p>Connexions privées via le tunnel WireGuard permanent entre la Freebox Pop et le serveur <code>haros</code>.</p>
+        </div>
+        <span class="pill ok">WireGuard actif</span>
       </div>
-      <div class="fld" style="margin-top:8px"><label>Renouveler Token JWT Enphase</label><input id="enp-tok" type="password" placeholder="Laisser vide pour conserver l'actuel…" /></div>
-      <div style="margin-top:10px;display:flex;align-items:center;gap:10px">
-        <button class="btn" id="save-enphase">Mettre à jour Enphase</button>
-        <a href="https://entrez.enphaseenergy.com/" target="_blank" rel="noopener" style="color:var(--tx3);font-size:11px;text-decoration:underline">entrez.enphaseenergy.com ↗</a>
+
+      ${decoNat ? `
+      <div class="scan-note warn" style="margin-bottom:14px">
+        <strong>Action recommandée — TP-Link Deco M4R en mode Routeur NAT (.154) :</strong><br/>
+        Votre clim Wi-Fi, vos caméras et objets sur le Wi-Fi Deco sont isolés dans <code>192.168.x.x</code> et invisibles depuis la Freebox.
+        Dans l'app <strong>TP-Link Deco</strong> → <em>Plus → Avancé → Mode de fonctionnement → Point d'accès (AP)</em>. Le Wi-Fi garde le même nom/mot de passe et tout apparaît instantanément ici.
+      </div>` : ""}
+
+      <div class="lin-subcap"><span>État des liaisons</span></div>
+      <div class="lin-group">
+        <div class="lin-row">
+          <div class="lin-k"><strong>Freebox Pop</strong><span>${esc(snap.sources.freebox_host)} · Firmware ${esc(snap.freebox.system?.firmware || "—")} · ${activeCount} appareils actifs</span></div>
+          <div class="lin-v"><span class="pill ${snap.freebox.info.reachable ? "ok" : "warn"}">${snap.freebox.info.reachable ? "Connectée" : "Hors ligne"}</span></div>
+        </div>
+        <div class="lin-row">
+          <div class="lin-k"><strong>Enphase Envoy</strong><span>${esc(snap.sources.enphase_ip)} · ${snap.enphase.inverters.length} micro-onduleurs · polling 3 s</span></div>
+          <div class="lin-v"><span class="pill ${snap.enphase.info.reachable ? "ok" : "warn"}">${snap.enphase.info.reachable ? "Connectée" : "Hors ligne"}</span></div>
+        </div>
+        <div class="lin-row">
+          <div class="lin-k"><strong>Relais Caméras go2rtc</strong><span>Streaming local direct RTSP / Tapo / ONVIF / MP4 sans cloud</span></div>
+          <div class="lin-v"><span class="pill ${g2 ? "ok" : "warn"}">${g2 ? "Actif" : "Arrêté"}</span></div>
+        </div>
+      </div>
+
+      <div class="lin-subcap"><span>Maintenance Enphase (renouvellement JWT annuel)</span></div>
+      <div class="lin-group">
+        <div class="lin-row">
+          <div class="lin-k"><strong>IP locale Enphase Envoy</strong><span>Adresse sur le LAN Freebox.</span></div>
+          <div class="lin-v"><input id="enp-ip" type="text" value="${esc(snap.sources.enphase_ip)}" /></div>
+        </div>
+        <div class="lin-row">
+          <div class="lin-k"><strong>Nouveau Token JWT Enphase</strong><span>Laisser vide pour conserver le token actuel.</span></div>
+          <div class="lin-v"><input id="enp-tok" type="password" placeholder="eyJraWQi…" /></div>
+        </div>
+      </div>
+
+      <div class="lin-foot">
+        <button class="btn pri" id="save-enphase">Mettre à jour Enphase</button>
+        <a class="btn" href="https://entrez.enphaseenergy.com/" target="_blank" rel="noopener">entrez.enphaseenergy.com ↗</a>
         <span class="dr-msg" id="enp-msg"></span>
       </div>
-    </div>
+    `;
+  } else {
+    const q = S.devSearch.trim().toLowerCase();
+    const filtered = hosts
+      .filter((h) => (!S.devOnlyActive || h.active))
+      .filter((h) => !q || `${h.custom_name || ""} ${h.name} ${h.ip} ${h.mac} ${h.vendor}`.toLowerCase().includes(q))
+      .sort((a, b) => Number(b.active) - Number(a.active) || a.name.localeCompare(b.name));
 
-    <div class="sp s-6">
-      <div class="cap2">${ic("wifi", 14)}<span>05 · Appareils LAN (${hosts.length}) — renommer &amp; confiance</span></div>
-      <div style="max-height:600px;overflow-y:auto;margin-top:8px;padding-right:4px">
-        ${hosts.map((h) => `
-          <div class="dev-edit" data-mac="${esc(h.mac)}">
-            <div>
-              <input type="text" value="${esc(h.custom_name || "")}" placeholder="${esc(h.name)}" />
-              <div class="dev-meta">${esc(h.ip || "—")} · ${esc(h.mac)} · ${esc(h.link_type || h.vendor || "MAC privée")}</div>
-            </div>
-            <label class="chk" style="margin:0"><input type="checkbox" ${h.trusted ? "checked" : ""} /> Fiable</label>
-            <button class="btn sm" data-save-dev="${esc(h.mac)}">OK</button>
-          </div>`).join("")}
+    body = `
+      <div class="lin-hd">
+        <div>
+          <h2>Appareils LAN</h2>
+          <p>Renommez vos appareils et définissez ceux de confiance pour la détection d'intrus.</p>
+        </div>
+        <span class="pill">${activeCount} actifs / ${hosts.length}</span>
       </div>
-    </div>
+
+      <div class="lin-toolbar">
+        <input id="set-dev-search" type="text" value="${esc(S.devSearch)}" placeholder="Rechercher nom, IP, MAC, fabricant…" />
+        <button class="btn sm ${S.devOnlyActive ? "pri" : ""}" id="set-dev-active">Actifs uniquement</button>
+      </div>
+
+      <div class="lin-group">
+        ${filtered.map((h) => `
+          <div class="lin-row lin-dev" data-mac="${esc(h.mac)}">
+            <div class="lin-dev-main">
+              <span class="dot ${h.active ? "ok" : ""}"></span>
+              <div style="flex:1;min-width:0">
+                <input class="lin-inline-inp" type="text" value="${esc(h.custom_name || "")}" placeholder="${esc(h.name)}" />
+                <div class="dev-meta">${esc(h.ip || "—")} · ${esc(h.mac)} · ${esc(h.link_type || h.vendor || "MAC privée")}</div>
+              </div>
+            </div>
+            <div class="lin-v" style="gap:10px">
+              <label class="lin-sw" title="Appareil fiable"><input type="checkbox" ${h.trusted ? "checked" : ""} /><i></i></label>
+              <button class="btn sm" data-save-dev="${esc(h.mac)}">OK</button>
+            </div>
+          </div>`).join("") || `<div class="lin-empty">Aucun appareil correspondant.</div>`}
+      </div>
+    `;
+  }
+
+  return `<div class="lin-wrap">
+    <aside class="lin-nav">
+      <div class="lin-nav-title">Paramètres</div>
+      ${navItems.map((it) => `
+        <button class="lin-nav-item ${tab === it.id ? "on" : ""}" data-set-tab="${it.id}">
+          ${ic(it.icon, 14)}
+          <span class="lin-nav-lbl">${it.label}</span>
+          <span class="lin-nav-meta">${it.dot !== "none" ? `<i class="ldot ${it.dot}"></i>` : ""}${it.meta}</span>
+        </button>`).join("")}
+    </aside>
+    <section class="lin-pane">${body}</section>
   </div>`;
 }
 
 function bindSettingsEvents() {
+  document.querySelectorAll<HTMLButtonElement>("[data-set-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      S.settingsTab = btn.dataset.setTab as typeof S.settingsTab;
+      if (S.settingsTab === "access" && !S.accessEmails && !S.accessLoading) {
+        fetchAccessEmails().then(() => render(true));
+      }
+      render(true);
+    });
+  });
+
+  // Cloudflare Access email actions
+  const doAddEmail = async () => {
+    const inp = document.getElementById("cf-add-email") as HTMLInputElement | null;
+    const msg = document.getElementById("cf-msg");
+    const email = inp?.value.trim() || "";
+    if (!email) { if (msg) msg.textContent = "Saisissez une adresse email."; return; }
+    if (msg) msg.textContent = "Ajout dans Cloudflare Access…";
+    const r = await fetch("/api/access/emails", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email }),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (r.ok) {
+      S.accessEmails = data;
+      S.accessError = null;
+      render(true);
+      const m2 = document.getElementById("cf-msg");
+      if (m2) m2.innerHTML = `<span style="color:var(--ok)">${esc(email)} ajouté dans Cloudflare Access.</span>`;
+    } else if (msg) {
+      msg.innerHTML = `<span style="color:var(--al)">${esc(data.error || "Erreur Cloudflare")}</span>`;
+    }
+  };
+  document.getElementById("cf-add-btn")?.addEventListener("click", doAddEmail);
+  document.getElementById("cf-add-email")?.addEventListener("keydown", (e) => {
+    if ((e as KeyboardEvent).key === "Enter") doAddEmail();
+  });
+  document.getElementById("cf-refresh-btn")?.addEventListener("click", async () => {
+    await fetchAccessEmails();
+    render(true);
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-cf-del]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const email = btn.dataset.cfDel!;
+      btn.disabled = true;
+      btn.textContent = "…";
+      const r = await fetch(`/api/access/emails/${encodeURIComponent(email)}`, { method: "DELETE" });
+      const data = await r.json().catch(() => ({}));
+      if (r.ok) {
+        S.accessEmails = data;
+        S.accessError = null;
+        render(true);
+        const m2 = document.getElementById("cf-msg");
+        if (m2) m2.innerHTML = `<span style="color:var(--ok)">${esc(email)} retiré.</span>`;
+      } else {
+        S.accessError = data.error || "Impossible de retirer cet email.";
+        render(true);
+      }
+    });
+  });
+
+  // Energy & Alerts save
   document.getElementById("save-settings")?.addEventListener("click", async () => {
     const payload: AppSettings = {
       ...S.snap!.settings,
@@ -1020,7 +1335,7 @@ function bindSettingsEvents() {
       alert_new_mac: (document.getElementById("set-mac") as HTMLInputElement).checked,
     };
     const r = await fetch("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-    if (r.ok) { document.getElementById("save-msg")!.textContent = "Enregistré"; await refreshAllHistory(); fetchCameras(); }
+    if (r.ok) { document.getElementById("save-msg")!.textContent = "Préférences enregistrées"; await refreshAllHistory(); }
   });
   document.getElementById("ack-all-btn")?.addEventListener("click", async () => {
     await fetch("/api/anomalies/ack-all", { method: "POST" });
@@ -1028,10 +1343,12 @@ function bindSettingsEvents() {
     renderAlertBar();
     document.getElementById("save-msg")!.textContent = "Alertes acquittées";
   });
+
+  // Linky import
   document.getElementById("import-linky-btn")?.addEventListener("click", async () => {
     const prm = (document.getElementById("linky-prm") as HTMLInputElement).value.trim();
     const token = (document.getElementById("linky-tok") as HTMLInputElement).value.trim();
-    const days = parseInt((document.getElementById("linky-days") as HTMLSelectElement).value, 10) || 30;
+    const days = parseInt((document.getElementById("linky-days") as HTMLSelectElement).value, 10) || 90;
     const msg = document.getElementById("linky-msg")!;
     const btn = document.getElementById("import-linky-btn") as HTMLButtonElement;
     if (!prm || !token) { msg.textContent = "PRM et Token requis"; return; }
@@ -1057,20 +1374,40 @@ function bindSettingsEvents() {
       btn.disabled = false;
     }
   });
+
+  // Enphase token update
   document.getElementById("save-enphase")?.addEventListener("click", async () => {
     const token = (document.getElementById("enp-tok") as HTMLInputElement).value.trim();
     const envoy_ip = (document.getElementById("enp-ip") as HTMLInputElement).value.trim();
     const r = await fetch("/api/config/enphase", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token, envoy_ip }) });
     if (r.ok) { (document.getElementById("enp-tok") as HTMLInputElement).value = ""; document.getElementById("enp-msg")!.textContent = "Mis à jour"; }
   });
+
+  // Devices LAN
+  document.getElementById("set-dev-search")?.addEventListener("input", (e) => {
+    S.devSearch = (e.target as HTMLInputElement).value;
+    render(true);
+    const inp = document.getElementById("set-dev-search") as HTMLInputElement | null;
+    if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+  });
+  document.getElementById("set-dev-active")?.addEventListener("click", () => {
+    S.devOnlyActive = !S.devOnlyActive;
+    render(true);
+  });
   document.querySelectorAll<HTMLButtonElement>("[data-save-dev]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
+    const saveRow = async () => {
       const mac = btn.dataset.saveDev!;
-      const row = btn.closest(".dev-edit")!;
+      const row = btn.closest(".lin-dev")!;
       const custom_name = (row.querySelector('input[type="text"]') as HTMLInputElement).value;
       const trusted = (row.querySelector('input[type="checkbox"]') as HTMLInputElement).checked;
       const r = await fetch(`/api/devices/${encodeURIComponent(mac)}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ custom_name, trusted }) });
       if (r.ok) { btn.textContent = "✓"; setTimeout(() => { btn.textContent = "OK"; }, 1200); }
+    };
+    btn.addEventListener("click", saveRow);
+    const row = btn.closest(".lin-dev");
+    row?.querySelector('input[type="checkbox"]')?.addEventListener("change", saveRow);
+    row?.querySelector('input[type="text"]')?.addEventListener("keydown", (e) => {
+      if ((e as KeyboardEvent).key === "Enter") saveRow();
     });
   });
 }
@@ -1211,7 +1548,7 @@ function render(forcePage = true) {
   history.replaceState(null, "", "#" + S.section);
 }
 
-function go(section: Section) { S.section = section; if (section === "cameras") { fetchCameras().then(() => render(true)); } render(true); }
+function go(section: Section) { S.section = section; if (section === "cameras") { fetchCameras().then(() => render(true)); } if (section === "settings" && !S.accessEmails) { fetchAccessEmails().then(() => render(true)); } render(true); }
 
 async function refreshAllHistory() {
   const [rh, rm, rn] = await Promise.all([

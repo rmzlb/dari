@@ -14,6 +14,14 @@ pub struct SecretConfig {
     pub freebox_app_token: String,
     #[serde(default)]
     pub cameras: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub cf_api_token: String,
+    #[serde(default)]
+    pub cf_account_id: String,
+    #[serde(default)]
+    pub cf_access_app_id: String,
+    #[serde(default)]
+    pub cf_access_policy_id: String,
 }
 
 fn default_envoy_ip() -> String {
@@ -32,6 +40,10 @@ impl Default for SecretConfig {
             freebox_host: default_freebox_host(),
             freebox_app_token: String::new(),
             cameras: Vec::new(),
+            cf_api_token: String::new(),
+            cf_account_id: String::new(),
+            cf_access_app_id: String::new(),
+            cf_access_policy_id: String::new(),
         }
     }
 }
