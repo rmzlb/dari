@@ -5,7 +5,7 @@ import type { AnomalyRecord, HomePublic } from "./types";
 import { esc, hm, ic, nf, say, val } from "./ui";
 
 /* Dari emblem: two interlaced squares (eight-point star) around the hearth. */
-const DARI_MARK = `<svg width="22" height="22" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect x="6.2" y="6.2" width="19.6" height="19.6" rx="3.2" stroke="currentColor" stroke-width="1.9"/><rect x="6.2" y="6.2" width="19.6" height="19.6" rx="3.2" transform="rotate(45 16 16)" stroke="currentColor" stroke-width="1.9"/><circle cx="16" cy="16" r="2.6" fill="var(--sol)"/></svg>`;
+const DARI_MARK = `<svg width="30" height="30" viewBox="0 0 64 64" fill="none" aria-hidden="true"><path d="M19.5 64V42.43A20.5 20.5 0 0 1 32 14A20.5 20.5 0 0 1 44.5 42.43V64Z" fill="currentColor"/><path d="M32 26.9L33.52 28.43L35.68 28.43L35.68 30.58L37.2 32.1L35.68 33.63L35.68 35.78L33.52 35.78L32 37.3L30.48 35.78L28.32 35.78L28.32 33.63L26.8 32.1L28.32 30.58L28.32 28.43L30.48 28.43Z" fill="var(--sol)"/></svg>`;
 
 export const SECTION_LABEL: Record<Section, string> = { energy: "Énergie", network: "Réseau", cameras: "Caméras", domotique: "Domotique", settings: "Réglages" };
 const SECTION_ICON: Record<Section, string> = { energy: "zap", network: "wifi", cameras: "cam", domotique: "bulb", settings: "sliders" };
