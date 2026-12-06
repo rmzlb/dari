@@ -74,7 +74,7 @@ export class DomotiquePage implements Page {
       </div>
       <div class="dm-twin" data-b="twin"></div>
       <span class="msg" data-b="msg"></span>
-      <div data-b="body"></div>
+      <div class="dm-body" data-b="body"></div>
     </div>`;
     this.pt = new PlaceTwin(root.querySelector<HTMLElement>('[data-b="twin"]')!, "ha");
     root.addEventListener("click", this.onClick);

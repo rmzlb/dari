@@ -375,7 +375,8 @@ button.gp:active { transform: scale(.99); }
 .own { display: inline-grid; place-items: center; width: 18px; height: 18px; flex: none; border-radius: 50%; border: 1px solid var(--zline); background: var(--bg); font: 650 10px/1 var(--f); color: var(--ink2); }
 .nm-l { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .tr .nm-l b { min-width: 0; }
-.dv-top { display: flex; align-items: center; gap: 8px; }
+.dv-top { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
+.dm-body { display: grid; gap: 14px; }
 .dv-top .pin, .row .pin { margin-left: auto; }
 .sw-w { position: relative; display: grid; }
 .sw-w .pin { position: absolute; top: 4px; right: 4px; width: 22px; height: 22px; }
