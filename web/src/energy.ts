@@ -1,5 +1,6 @@
 /* Energy page: live reading next to the twin, deviations vs last year, then history, cost per month, comparator and detail. */
 import { getJSON, homeApi, send } from "./api";
+import { alpha, axisLabel, mountChart, palette, tipRow, tooltip } from "./charts";
 import { Comparator } from "./compare";
 import { MonthlyCost } from "./costs";
 import { detailSkeleton, renderDetail } from "./energy-detail";
@@ -13,8 +14,14 @@ import { ago, chip, dayMonth, delta, esc, eur, hm, ic, isoDay, kwh, nf, say } fr
 const UNIT_CAP: Record<Unit, string> = { day: "Jour", week: "Semaine", month: "Mois", year: "Année" };
 const NIGHT: { alt: number; dir: P3 } = { alt: -90, dir: [0, 0, 1] };
 const GEG_DATE = new Intl.DateTimeFormat("fr-FR", { dateStyle: "medium", timeZone: "UTC" });
+const GEG_DAY = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "short", timeZone: "UTC" });
+const GEG_MONTH = new Intl.DateTimeFormat("fr-FR", { month: "short", year: "2-digit", timeZone: "UTC" });
 const GEG_KWH = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 3 });
+const DAY_MS = 86_400_000;
 type GegPeriod = { start_date: string; end_date: string; consumption_kwh: number };
+type GegUnit = "period" | "day";
+const gegDates = (period: GegPeriod): string =>
+  `${GEG_DATE.format(new Date(period.start_date))} → ${GEG_DATE.format(new Date(period.end_date))}`;
 const LOAD_LABEL: Record<LoadKey, string> = {
   ev: "Recharge voiture", water: "Chauffe-eau", kettle: "Bouilloire", microwave: "Micro-ondes", cooking: "Plaques · four",
   washing: "Lave-linge · vaisselle", dryer: "Sèche-linge", heater: "Radiateur", ac: "Clim", unknown: "Non identifié",
@@ -60,7 +67,9 @@ export class EnergyPage implements Page {
   private hover: HoverInfo | null = null;
   private timers: number[] = [];
   private primary = true;
-  private latestGegPeriod: GegPeriod | null = null;
+  private gegPeriods: GegPeriod[] = [];
+  private gegChart: ReturnType<typeof mountChart> | null = null;
+  private gegUnit: GegUnit = "period";
 
   mount(root: HTMLElement): void {
     this.root = root;
@@ -87,10 +96,17 @@ export class EnergyPage implements Page {
         <div class="zone en-cmp" data-b="cmp"></div>
         <div class="en-detail" data-b="detail">${detailSkeleton()}</div>` : `
         <div class="zone en-hist" data-b="geg">
-          <div class="dt-h"><span class="cap">Relevés GEG · par période</span>
+          <div class="hx-h"><span class="cap">Historique · Relevés GEG</span>
+            <span class="hx-sum" data-geg-total hidden></span>
+            <div class="seg sm" role="group" aria-label="Unité du graphique" data-geg-units hidden>
+              <button type="button" data-geg-unit="period" aria-pressed="true">kWh par relevé</button>
+              <button type="button" data-geg-unit="day" aria-pressed="false">kWh par jour</button>
+            </div>
             ${canManage() ? `<button type="button" class="btn sm" data-geg-pick>Importer le CSV</button>
             <input type="file" accept=".csv,text/csv" data-geg-file hidden />` : ""}</div>
-          <div class="rows" data-geg-rows><span class="empty">Chargement…</span></div>
+          <div class="hx-chart" data-geg-plot hidden><div class="chart" data-geg-chart role="img" aria-label="Consommation par période de relève"></div></div>
+          <details class="geg-readings" data-geg-details hidden><summary>Détail des relevés</summary><div class="rows" data-geg-rows></div></details>
+          <span class="empty" data-geg-empty>Chargement…</span>
           <span class="msg" role="status" data-geg-status></span>
         </div>`}
       </section>`;
@@ -128,6 +144,8 @@ export class EnergyPage implements Page {
     this.hist?.destroy();
     this.cmp?.destroy();
     this.cost?.destroy();
+    this.gegChart?.dispose();
+    this.gegChart = null;
     this.twin = this.hist = this.cmp = this.cost = null;
     this.root.removeEventListener("click", this.onClick);
     this.root.removeEventListener("change", this.onChange);
@@ -139,6 +157,12 @@ export class EnergyPage implements Page {
     if (m) return this.setMetric(m.dataset.metric as Metric);
     const g = t.closest<HTMLElement>("[data-gap]");
     if (g) this.cmp?.focus(g.dataset.gap as Unit);
+    const unit = t.closest<HTMLElement>("[data-geg-unit]");
+    if (unit) {
+      this.gegUnit = unit.dataset.gegUnit as GegUnit;
+      this.root.querySelectorAll("[data-geg-unit]").forEach((btn) => btn.setAttribute("aria-pressed", String(btn === unit)));
+      return this.renderGegChart();
+    }
     if (t.closest("[data-geg-pick]")) this.root.querySelector<HTMLInputElement>("[data-geg-file]")?.click();
   };
 
@@ -176,16 +200,68 @@ export class EnergyPage implements Page {
   }
 
   private renderGegPeriods(panel: HTMLElement, periods: GegPeriod[] | null): void {
-    this.latestGegPeriod = periods?.[0] ?? null;
+    if (!panel.isConnected) return;
+    this.gegPeriods = periods ?? [];
     this.renderLive();
-    const rows = panel.querySelector("[data-geg-rows]")!;
-    if (!periods?.length) {
-      rows.innerHTML = `<span class="empty">${periods ? "Aucun relevé importé" : "Impossible de charger les relevés"}</span>`;
+    const hasReadings = this.gegPeriods.length > 0;
+    panel.querySelectorAll<HTMLElement>("[data-geg-total], [data-geg-units], [data-geg-plot], [data-geg-details]")
+      .forEach((element) => { element.hidden = !hasReadings; });
+    const empty = panel.querySelector<HTMLElement>("[data-geg-empty]")!;
+    empty.hidden = hasReadings;
+    empty.textContent = periods ? "Aucun relevé importé" : "Impossible de charger les relevés";
+    if (!hasReadings) {
+      this.gegChart?.dispose();
+      this.gegChart = null;
       return;
     }
-    rows.innerHTML = periods.map((p) => `<div class="row"><span class="nm">
-      ${GEG_DATE.format(new Date(p.start_date))} → ${GEG_DATE.format(new Date(p.end_date))}
-      </span><span class="m">${GEG_KWH.format(p.consumption_kwh)} kWh</span></div>`).join("");
+    const total = this.gegPeriods.reduce((sum, p) => sum + p.consumption_kwh, 0);
+    panel.querySelector("[data-geg-total]")!.textContent = `${GEG_KWH.format(total)} kWh · ${this.gegPeriods.length} ${this.gegPeriods.length === 1 ? "relevé" : "relevés"}`;
+    panel.querySelector("[data-geg-rows]")!.innerHTML = this.gegPeriods.map((p) =>
+      `<div class="row"><span class="nm">${gegDates(p)}</span><span class="m">${GEG_KWH.format(p.consumption_kwh)} kWh</span></div>`).join("");
+    this.gegChart ??= mountChart(panel.querySelector<HTMLElement>("[data-geg-chart]")!);
+    this.renderGegChart();
+  }
+
+  private renderGegChart(): void {
+    if (!this.gegChart) return;
+    const c = palette(), daily = this.gegUnit === "day";
+    const periods = [...this.gegPeriods].reverse();
+    const points = periods.map((p) => {
+      const start = Date.parse(p.start_date), end = Date.parse(p.end_date);
+      return { x: (start + end) / 2, total: p.consumption_kwh, daily: p.consumption_kwh / ((end - start) / DAY_MS) };
+    });
+    const from = Date.parse(periods[0].start_date), to = Date.parse(periods[periods.length - 1].end_date);
+    const dateFormat = to - from < 90 * DAY_MS ? GEG_DAY : GEG_MONTH;
+    this.gegChart.chart.setOption({
+      animation: false,
+      useUTC: true,
+      grid: { left: 10, right: 12, top: 28, bottom: 10, containLabel: true },
+      tooltip: tooltip(c, (params: unknown) => {
+        const [item] = params as { dataIndex: number }[];
+        const p = item && periods[item.dataIndex];
+        if (!p) return "";
+        const point = points[item.dataIndex];
+        return `<div class="tt-t">${gegDates(p)}</div>${tipRow(c.ink, `${GEG_KWH.format(point.total)} kWh`, "Consommation")}${tipRow(c.ink3, `${nf(point.daily, 1)} kWh/j`, "Moyenne")}`;
+      }, "shadow"),
+      xAxis: {
+        type: "time", min: from, max: to, splitNumber: 5,
+        axisLine: { lineStyle: { color: c.line } }, axisTick: { show: false }, splitLine: { show: false },
+        axisLabel: axisLabel(c, { hideOverlap: true, formatter: (value: number) => dateFormat.format(value) }),
+      },
+      yAxis: {
+        type: "value", min: 0, name: daily ? "kWh/j" : "kWh", splitNumber: 4,
+        nameTextStyle: axisLabel(c), axisLine: { show: false }, splitLine: { lineStyle: { color: c.line } },
+        axisLabel: axisLabel(c, { formatter: (value: number) => GEG_KWH.format(value) }),
+      },
+      series: [{
+        type: "bar", data: points.map((p) => [p.x, daily ? p.daily : p.total]),
+        barMaxWidth: 42, itemStyle: { color: alpha(c.ink, 0.85), borderRadius: [3, 3, 0, 0] },
+        label: {
+          show: points.length === 1, position: "top", color: c.ink,
+          formatter: () => daily ? nf(points[0].daily, 1) : GEG_KWH.format(points[0].total),
+        },
+      }],
+    }, { notMerge: true });
   }
 
   private setMetric(m: Metric): void {
@@ -282,9 +358,9 @@ export class EnergyPage implements Page {
   private renderSecondary(): void {
     const ha = activeHa(), w = activeWeather(), home = activeHome(), now = Date.now() / 1000;
     const pw = ha?.power_w ?? null;
-    const period = pw == null ? this.latestGegPeriod : null;
+    const period = pw == null ? this.gegPeriods[0] : null;
     if (period) {
-      this.set("hcap", `Relevé GEG · ${GEG_DATE.format(new Date(period.start_date))} → ${GEG_DATE.format(new Date(period.end_date))}`);
+      this.set("hcap", `Relevé GEG · ${gegDates(period)}`);
       this.set("hero", `${GEG_KWH.format(period.consumption_kwh)}<span class="u">kWh</span>`);
     } else {
       this.set("hcap", ha?.configured ? `Conso · ${ha.reachable ? "Home Assistant" : '<span class="alr">Home Assistant injoignable</span>'}` : "Conso");

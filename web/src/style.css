@@ -280,6 +280,9 @@ button.gp:active { transform: scale(.99); }
 .hx-unit { margin-left: auto; font: 500 10.5px var(--fm); color: var(--ink3); }
 .hx-chart { position: relative; height: clamp(200px, 28vh, 300px); }
 .hx-navc { position: relative; height: 56px; }
+.geg-readings { border-top: 1px solid var(--line); padding-top: 12px; }
+.geg-readings > summary { cursor: pointer; color: var(--ink2); font-size: 13px; }
+[data-geg-status]:empty { display: none; }
 .hx-heat { display: grid; gap: 8px; }
 .hx-hh { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
 .hx-sum { font-size: 12.5px; color: var(--ink2); }
