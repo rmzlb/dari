@@ -67,7 +67,6 @@ export class DomotiquePage implements Page {
           <p class="dm-lead" data-b="sub">Chargement du moteur Home Assistant…</p>
         </div>
         <div class="dm-hd-acts">
-          <a class="btn sm" href="#settings/maison">${ic("server", 13)} Lier un HA existant (ex. teddy)</a>
           <button type="button" class="btn sm" data-act="refresh">${ic("refresh", 13)} Actualiser</button>
         </div>
       </div>
@@ -112,7 +111,7 @@ export class DomotiquePage implements Page {
       return;
     }
     const modeLbl = ha.is_builtin_hub
-      ? `Moteur intégré HA ${ha.version ?? ""} sur haros · isolé sur ${h?.name ?? "cette maison"}`
+      ? `Moteur intégré Home Assistant ${ha.version ?? ""} · isolé sur ${h?.name ?? "cette maison"}`
       : `Home Assistant externe (${ha.ha_url}) · ${ha.version ?? ""}`;
     this.set("sub", ha.reachable ? `${modeLbl} · ${ha.total_entities} entité${ha.total_entities > 1 ? "s" : ""}` : (ha.error ?? "Moteur injoignable"));
 
@@ -170,16 +169,7 @@ export class DomotiquePage implements Page {
 
     if (!ctrl) return linked;
 
-    const existingHaHint = !h?.is_primary && ha.is_builtin_hub && list.length === 0 ? `
-      <div class="dm-banner">
-        <div>
-          <b>Vous avez déjà un Home Assistant configuré pour ${esc(h?.name ?? "cette maison")} (ex. mini-PC <code>teddy</code>) ?</b>
-          <p>Pas besoin de tout reconfigurer un par un : branchez son URL et son jeton dans <b>Réglages → Maison</b> pour retrouver tous vos appareils Hue, Nuki, clims et capteurs instantanément.</p>
-        </div>
-        <a class="btn sm pri" href="#settings/maison">Lier mon HA existant →</a>
-      </div>` : "";
-
-    return `${linked}${existingHaHint}
+    return `${linked}
       <div class="zone dm-add">
         <div class="dm-store-hd">
           <div>
