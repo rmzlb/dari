@@ -260,6 +260,8 @@ async fn collector_loop(state: Arc<AppState>) {
 
     let mut tick: u64 = 0;
     let mut last_freebox = FreeboxData::default();
+    let mut last_enphase = EnphaseData::default();
+    let mut last_enphase_poll: i64 = 0;
     let mut last_db_write: i64 = 0;
     let mut last_habit = state.latest.read().await.habit.clone();
 
@@ -270,7 +272,19 @@ async fn collector_loop(state: Arc<AppState>) {
         let now_ts = now.timestamp();
         let paris = now.with_timezone(&Paris);
 
-        let enphase = enphase_client.poll(&sec.envoy_ip, &sec.enphase_token).await;
+        // Adaptive Envoy-safe cadence (matches Home Assistant enphase_envoy best practice):
+        // - 10s when at least one dashboard client is watching SSE
+        // - 60s when idle (night/background) -> ~30x less TLS load on Envoy Wi-Fi chip!
+        let viewers = state.tx.receiver_count();
+        let envoy_interval = if viewers > 0 { 10 } else { 60 };
+        let enphase = if last_enphase_poll == 0 || (now_ts - last_enphase_poll) >= envoy_interval {
+            last_enphase_poll = now_ts;
+            let polled = enphase_client.poll(&sec.envoy_ip, &sec.enphase_token).await;
+            last_enphase = polled.clone();
+            polled
+        } else {
+            last_enphase.clone()
+        };
 
         let mut newly_untrusted = Vec::new();
         if tick % 3 == 0 {
@@ -293,8 +307,8 @@ async fn collector_loop(state: Arc<AppState>) {
             last_freebox = fbx;
         }
 
-        // Persist to SQLite every 10s ONLY when Enphase reading is fresh (never write stale values!)
-        if now_ts - last_db_write >= 10 && !enphase.stale {
+        // Persist to SQLite ONLY on a fresh non-stale Enphase reading
+        if last_enphase_poll == now_ts && now_ts - last_db_write >= 10 && !enphase.stale {
             if let Some(cons_w) = enphase.consumption_w {
                 let sample = SampleInput {
                     ts: now_ts,
