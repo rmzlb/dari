@@ -74,6 +74,12 @@ interface TelemetrySnapshot {
       hours_inserted: number; hours_total_in_db: number; points_cons: number; points_prod: number;
       date_from: string; date_to: string; note: string;
     } | null;
+    enphase_csv_last_import?: {
+      filename: string; imported_at: number; rows_parsed: number;
+      hours_inserted: number; hours_total_in_db: number;
+      total_cons_kwh: number; total_prod_kwh: number;
+      date_from: string; date_to: string; interval_minutes: number;
+    } | null;
   };
   user_email?: string | null;
 }
@@ -955,7 +961,7 @@ function renderSettingsPage(snap: TelemetrySnapshot): string {
   const st = snap.settings;
   const hosts = snap.freebox.hosts || [];
   const tab = S.settingsTab;
-  const linkyDone = Boolean(snap.sources.linky_last_import) || snap.habit.ready;
+  const linkyDone = Boolean(snap.sources.linky_last_import || snap.sources.enphase_csv_last_import) || snap.habit.ready;
   const decoNat = snap.freebox.security?.double_nat_detected ?? false;
   const activeCount = hosts.filter((h) => h.active).length;
   const emailCount = S.accessEmails?.emails.length ?? 0;
@@ -963,7 +969,7 @@ function renderSettingsPage(snap: TelemetrySnapshot): string {
   const navItems: { id: typeof S.settingsTab; icon: string; label: string; meta: string; dot: "ok" | "warn" | "none" }[] = [
     { id: "access", icon: "shield", label: "Accès & Famille", meta: emailCount ? `${emailCount}` : "OTP", dot: "ok" },
     { id: "energy", icon: "sliders", label: "Tarifs & Alertes", meta: st.tariff_mode === "hphc" ? "HP/HC" : "Base", dot: "ok" },
-    { id: "linky", icon: "zap", label: "Historique Linky", meta: linkyDone ? "Actif" : "À faire", dot: linkyDone ? "ok" : "warn" },
+    { id: "linky", icon: "zap", label: "Historique Énergie", meta: linkyDone ? "Actif" : "À faire", dot: linkyDone ? "ok" : "warn" },
     { id: "sources", icon: "server", label: "Sources & Réseau", meta: decoNat ? "Deco NAT" : "OK", dot: decoNat ? "warn" : "ok" },
     { id: "devices", icon: "wifi", label: "Appareils LAN", meta: `${activeCount}/${hosts.length}`, dot: "none" },
   ];
@@ -1106,34 +1112,50 @@ function renderSettingsPage(snap: TelemetrySnapshot): string {
     `;
   } else if (tab === "linky") {
     const last = snap.sources.linky_last_import;
+    const lastCsv = snap.sources.enphase_csv_last_import;
     body = `
       <div class="lin-hd">
         <div>
-          <h2>Historique Linky (Enedis)</h2>
-          <p>Importez 30 à 365 jours de courbe de charge 30 min pour remplir immédiatement la heatmap et calibrer vos habitudes.</p>
+          <h2>Historique Énergie</h2>
+          <p>Importez votre mois de novembre (ou l'année) depuis <strong>Enphase Enlighten (CSV)</strong> ou <strong>Linky Enedis</strong> pour activer la heatmap et la baseline d'habitudes.</p>
         </div>
-        <span class="pill ${linkyDone ? "ok" : "warn"}">${last ? `${last.hours_total_in_db} h en base` : `${snap.habit.hours_collected}/${st.min_baseline_hours} h`}</span>
+        <span class="pill ${linkyDone ? "ok" : "warn"}">${lastCsv ? `${lastCsv.hours_total_in_db} h en base` : last ? `${last.hours_total_in_db} h en base` : `${snap.habit.hours_collected}/${st.min_baseline_hours} h`}</span>
       </div>
 
+      <div class="lin-subcap"><span>Option 1 · Import CSV Enphase Enlighten (recommandé · conso + solaire)</span></div>
       <div class="lin-steps">
-        <div class="lin-step"><span>1</span><div><strong>Autoriser Enedis</strong> — Ouvrez <a href="https://myelectricaldata.fr/" target="_blank" rel="noopener">myelectricaldata.fr ↗</a> et validez le partage de votre compteur Linky.</div></div>
-        <div class="lin-step"><span>2</span><div><strong>Copier vos identifiants</strong> — Récupérez votre <code>PRM / PDL</code> (14 chiffres) et le <code>Token</code> affiché.</div></div>
-        <div class="lin-step"><span>3</span><div><strong>Importer ci-dessous</strong> — Les mesures Enphase en direct ne sont jamais écrasées ; seules les heures passées sont complétées.</div></div>
+        <div class="lin-step"><span>1</span><div>Ouvrez <a href="https://enlighten.enphaseenergy.com/" target="_blank" rel="noopener">enlighten.enphaseenergy.com ↗</a> → <strong>Menu → Système → Rapports</strong>.</div></div>
+        <div class="lin-step"><span>2</span><div>Choisissez <strong>Rapport d'énergie récente</strong> (ou <em>Production et consommation 15 min</em>) sur <strong>Novembre</strong> → <strong>Exporter en CSV</strong>.</div></div>
+        <div class="lin-step"><span>3</span><div>Déposez le fichier <code>.csv</code> ci-dessous : les tranches de 15 min sont agrégées en heures sans jamais écraser le temps réel.</div></div>
       </div>
 
-      ${last ? `<div class="scan-note" style="margin-bottom:12px;border-color:rgba(125,211,160,0.3);background:rgba(125,211,160,0.06)">Dernier import : <strong>${last.hours_inserted} nouvelles heures</strong> (${esc(last.date_from)} → ${esc(last.date_to)} · PRM <span class="mono">${esc(last.prm_masked)}</span>).</div>` : ""}
+      ${lastCsv ? `<div class="scan-note" style="margin-bottom:12px;border-color:rgba(125,211,160,0.3);background:rgba(125,211,160,0.06)">Dernier CSV Enphase : <strong>${esc(lastCsv.filename)}</strong> — <strong>${lastCsv.hours_inserted} h</strong> ajoutées (${esc(lastCsv.date_from)} → ${esc(lastCsv.date_to)} · conso ${nf(lastCsv.total_cons_kwh, 1)} kWh · solaire ${nf(lastCsv.total_prod_kwh, 1)} kWh).</div>` : ""}
+
+      <div class="lin-drop" id="enp-csv-drop">
+        <input id="enp-csv-file" type="file" accept=".csv,text/csv" style="display:none" />
+        <div class="lin-drop-t">Glissez votre fichier CSV Enphase ici, ou cliquez pour le choisir</div>
+        <div class="lin-drop-s">Supporte CSV FR/EN · 15 min / 30 min / 1 h · Wh ou kWh · jusqu'à 10 Mo</div>
+        <div style="margin-top:10px;display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap">
+          <button class="btn pri" id="enp-csv-pick" type="button">Choisir un CSV Enphase</button>
+          <a class="btn" href="https://enlighten.enphaseenergy.com/" target="_blank" rel="noopener">Ouvrir Enphase Enlighten ↗</a>
+        </div>
+        <div class="dr-msg" id="enp-csv-msg" style="margin-top:8px"></div>
+      </div>
+
+      <div class="lin-subcap" style="margin-top:24px"><span>Option 2 · Courbe de charge Linky (MyElectricalData / Enedis)</span></div>
+      ${last ? `<div class="scan-note" style="margin-bottom:12px;border-color:rgba(125,211,160,0.3);background:rgba(125,211,160,0.06)">Dernier import Linky : <strong>${last.hours_inserted} h</strong> ajoutées (${esc(last.date_from)} → ${esc(last.date_to)} · PRM <span class="mono">${esc(last.prm_masked)}</span>).</div>` : ""}
 
       <div class="lin-group">
         <div class="lin-row">
-          <div class="lin-k"><strong>PRM / PDL Linky</strong><span>Numéro à 14 chiffres sur votre facture EDF ou espace Enedis.</span></div>
+          <div class="lin-k"><strong>PRM / PDL Linky</strong><span>14 chiffres (facture EDF ou <a href="https://myelectricaldata.fr/" target="_blank" rel="noopener" style="color:var(--grd);text-decoration:underline">myelectricaldata.fr ↗</a>).</span></div>
           <div class="lin-v"><input id="linky-prm" type="text" placeholder="14235678901234" /></div>
         </div>
         <div class="lin-row">
-          <div class="lin-k"><strong>Token MyElectricalData</strong><span>Utilisé uniquement pour cet import, jamais affiché ensuite.</span></div>
+          <div class="lin-k"><strong>Token MyElectricalData</strong><span>Utilisé uniquement pour cet import.</span></div>
           <div class="lin-v"><input id="linky-tok" type="password" placeholder="Coller le token…" /></div>
         </div>
         <div class="lin-row">
-          <div class="lin-k"><strong>Profondeur d'historique</strong><span>90 jours suffit pour une baseline solide et des comparaisons fiables.</span></div>
+          <div class="lin-k"><strong>Profondeur d'historique</strong><span>30 à 365 jours de courbe 30 min.</span></div>
           <div class="lin-v">
             <select id="linky-days">
               <option value="30">30 derniers jours</option>
@@ -1146,8 +1168,8 @@ function renderSettingsPage(snap: TelemetrySnapshot): string {
       </div>
 
       <div class="lin-foot">
-        <button class="btn pri" id="import-linky-btn">Importer l'historique Linky</button>
-        <a class="btn" href="https://myelectricaldata.fr/" target="_blank" rel="noopener">Ouvrir myelectricaldata.fr ↗</a>
+        <button class="btn" id="import-linky-btn">Importer depuis Enedis</button>
+        <a class="btn" href="https://myelectricaldata.fr/" target="_blank" rel="noopener">myelectricaldata.fr ↗</a>
         <span class="dr-msg" id="linky-msg"></span>
       </div>
     `;
@@ -1176,7 +1198,7 @@ function renderSettingsPage(snap: TelemetrySnapshot): string {
           <div class="lin-v"><span class="pill ${snap.freebox.info.reachable ? "ok" : "warn"}">${snap.freebox.info.reachable ? "Connectée" : "Hors ligne"}</span></div>
         </div>
         <div class="lin-row">
-          <div class="lin-k"><strong>Enphase Envoy</strong><span>${esc(snap.sources.enphase_ip)} · ${snap.enphase.inverters.length} micro-onduleurs · polling 3 s</span></div>
+          <div class="lin-k"><strong>Enphase Envoy</strong><span>${esc(snap.sources.enphase_ip)} · ${snap.enphase.inverters.length} micro-onduleurs · sessionId · 12 s live / 60 s veille</span></div>
           <div class="lin-v"><span class="pill ${snap.enphase.info.reachable ? "ok" : "warn"}">${snap.enphase.info.reachable ? "Connectée" : "Hors ligne"}</span></div>
         </div>
         <div class="lin-row">
@@ -1342,6 +1364,44 @@ function bindSettingsEvents() {
     if (S.snap) S.snap.active_anomalies = [];
     renderAlertBar();
     document.getElementById("save-msg")!.textContent = "Alertes acquittées";
+  });
+
+  // Enphase CSV import (file picker + drag & drop)
+  const uploadEnphaseCsv = async (file: File) => {
+    const msg = document.getElementById("enp-csv-msg");
+    if (msg) msg.textContent = `Lecture et import de ${file.name}…`;
+    try {
+      const csv = await file.text();
+      const r = await fetch("/api/import/enphase-csv", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename: file.name, csv }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (r.ok) {
+        if (msg) msg.innerHTML = `<span style="color:var(--ok)">${data.hours_inserted} nouvelles heures importées (${esc(data.date_from)} → ${esc(data.date_to)} · ${nf(data.total_cons_kwh, 1)} kWh conso · ${nf(data.total_prod_kwh, 1)} kWh solaire).</span>`;
+        await refreshAllHistory();
+      } else if (msg) {
+        msg.innerHTML = `<span style="color:var(--al)">${esc(data.error || "Erreur import CSV")}</span>`;
+      }
+    } catch {
+      if (msg) msg.innerHTML = `<span style="color:var(--al)">Erreur lecture fichier</span>`;
+    }
+  };
+  const csvInp = document.getElementById("enp-csv-file") as HTMLInputElement | null;
+  document.getElementById("enp-csv-pick")?.addEventListener("click", () => csvInp?.click());
+  csvInp?.addEventListener("change", () => {
+    const f = csvInp.files?.[0];
+    if (f) uploadEnphaseCsv(f);
+  });
+  const dropEl = document.getElementById("enp-csv-drop");
+  dropEl?.addEventListener("dragover", (e) => { e.preventDefault(); dropEl.classList.add("over"); });
+  dropEl?.addEventListener("dragleave", () => dropEl.classList.remove("over"));
+  dropEl?.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dropEl.classList.remove("over");
+    const f = (e as DragEvent).dataTransfer?.files?.[0];
+    if (f) uploadEnphaseCsv(f);
   });
 
   // Linky import

@@ -3,13 +3,14 @@ mod anomaly;
 mod config;
 mod db;
 mod enphase;
+mod enphase_csv;
 mod cameras;
 mod freebox;
 mod linky;
 
 use anomaly::{AnomalyEngine, HabitStatus};
 use axum::{
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{sse::{Event, KeepAlive, Sse}, Response},
     routing::{delete, get, post},
@@ -65,6 +66,7 @@ pub struct SourcesStatus {
     pub go2rtc_online: bool,
     pub cameras_count: usize,
     pub linky_last_import: Option<linky::LinkyImportSummary>,
+    pub enphase_csv_last_import: Option<enphase_csv::EnphaseCsvSummary>,
 }
 
 struct AppState {
@@ -162,6 +164,9 @@ async fn main() {
             linky_last_import: db
                 .get_kv("linky_last_import")
                 .and_then(|v| serde_json::from_str(&v).ok()),
+            enphase_csv_last_import: db
+                .get_kv("enphase_csv_last_import")
+                .and_then(|v| serde_json::from_str(&v).ok()),
         },
     };
 
@@ -211,6 +216,7 @@ async fn main() {
         .route("/api/devices/{mac}", post(api_update_device))
         .route("/api/config/enphase", post(api_set_enphase_token))
         .route("/api/import/myelectricaldata", post(api_import_linky))
+        .route("/api/import/enphase-csv", post(api_import_enphase_csv).layer(DefaultBodyLimit::max(10 * 1024 * 1024)))
         .route("/api/access/emails", get(api_list_access_emails).post(api_add_access_email))
         .route("/api/access/emails/{email}", delete(api_delete_access_email))
         .route("/api/cameras", get(api_list_cameras).post(api_create_camera))
@@ -276,7 +282,7 @@ async fn collector_loop(state: Arc<AppState>) {
         // - 10s when at least one dashboard client is watching SSE
         // - 60s when idle (night/background) -> ~30x less TLS load on Envoy Wi-Fi chip!
         let viewers = state.tx.receiver_count();
-        let envoy_interval = if viewers > 0 { 10 } else { 60 };
+        let envoy_interval = if viewers > 0 { 12 } else { 60 };
         let enphase = if last_enphase_poll == 0 || (now_ts - last_enphase_poll) >= envoy_interval {
             last_enphase_poll = now_ts;
             let polled = enphase_client.poll(&sec.envoy_ip, &sec.enphase_token).await;
@@ -380,6 +386,10 @@ async fn collector_loop(state: Arc<AppState>) {
                     linky_last_import: state
                         .db
                         .get_kv("linky_last_import")
+                        .and_then(|v| serde_json::from_str(&v).ok()),
+                    enphase_csv_last_import: state
+                        .db
+                        .get_kv("enphase_csv_last_import")
                         .and_then(|v| serde_json::from_str(&v).ok()),
                 }
             },
@@ -656,6 +666,17 @@ async fn api_delete_access_email(
     let sec = st.secrets.read().await.clone();
     match access::remove_email(&st.http, &sec, &email, cur).await {
         Ok(res) => Ok(Json(res)),
+        Err(msg) => Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))),
+    }
+}
+
+
+async fn api_import_enphase_csv(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<enphase_csv::EnphaseCsvReq>,
+) -> Result<Json<enphase_csv::EnphaseCsvSummary>, (StatusCode, Json<serde_json::Value>)> {
+    match enphase_csv::import_enphase_csv(&st.db, req) {
+        Ok(summary) => Ok(Json(summary)),
         Err(msg) => Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))),
     }
 }

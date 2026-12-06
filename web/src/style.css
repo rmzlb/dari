@@ -626,3 +626,8 @@ table.dt tr:hover td { background: var(--pn2); color: var(--tx); }
   .lin-v { justify-content: flex-end; }
   .lin-v input, .lin-v select, .lin-add input { min-width: 0; width: 100%; }
 }
+
+.lin-drop { background: var(--pn); border: 1px dashed rgba(255,255,255,0.16); border-radius: 10px; padding: 20px 16px; text-align: center; transition: border-color 0.15s, background 0.15s; }
+.lin-drop.over { border-color: var(--grd); background: rgba(111, 168, 220, 0.08); }
+.lin-drop-t { font-size: 13px; font-weight: 500; color: var(--tx); }
+.lin-drop-s { font-size: 11.5px; color: var(--tx3); margin-top: 3px; }
