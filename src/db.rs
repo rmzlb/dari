@@ -10,6 +10,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
+mod insights;
+pub use insights::Placement;
+
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CameraRecord {
@@ -315,6 +318,30 @@ impl Db {
                 source_url TEXT NOT NULL,
                 enabled INTEGER NOT NULL DEFAULT 1,
                 created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS weather_daily (
+                loc TEXT NOT NULL,
+                date TEXT NOT NULL,
+                tmean REAL NOT NULL,
+                PRIMARY KEY (loc, date)
+            );
+            CREATE TABLE IF NOT EXISTS energy_labels (
+                home_id TEXT NOT NULL,
+                start_ts INTEGER NOT NULL,
+                label TEXT NOT NULL,
+                PRIMARY KEY (home_id, start_ts)
+            );
+            CREATE TABLE IF NOT EXISTS placements (
+                home_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                key TEXT NOT NULL,
+                level INTEGER NOT NULL DEFAULT 0,
+                x REAL,
+                y REAL,
+                angle REAL,
+                owner TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (home_id, kind, key)
             );
             ",
         )?;

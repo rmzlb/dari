@@ -1,5 +1,7 @@
 mod access;
 mod anomaly;
+mod api_insights;
+mod climate;
 mod config;
 mod db;
 mod enphase;
@@ -9,8 +11,10 @@ mod cameras;
 mod freebox;
 mod geo;
 mod ha;
+mod habits;
 mod homes;
 mod linky;
+mod loads;
 mod tariffs;
 mod weather;
 
@@ -212,6 +216,9 @@ async fn main() {
         });
     }
 
+    // Outdoor temperature history for the weather part of consumption
+    tokio::spawn(api_insights::climate_loop(state.clone()));
+
     // Spawn real-time collector loop
     let bg_state = state.clone();
     tokio::spawn(async move {
@@ -278,6 +285,11 @@ async fn main() {
         .route("/api/homes/{id}/energy/summary", get(api_energy_summary))
         .route("/api/homes/{id}/energy/series", get(api_energy_series))
         .route("/api/homes/{id}/energy/compare", get(api_energy_compare))
+        .route("/api/homes/{id}/energy/insights", get(api_insights::insights))
+        .route("/api/homes/{id}/energy/loads", get(api_insights::loads))
+        .route("/api/homes/{id}/energy/episodes/{start}", axum::routing::put(api_insights::label_episode))
+        .route("/api/homes/{id}/placements", get(api_insights::list_placements))
+        .route("/api/homes/{id}/placements/{kind}/{key}", axum::routing::put(api_insights::save_placement).delete(api_insights::delete_placement))
         .route("/api/tariffs/cre", get(api_get_cre_tariffs))
         .route("/api/health", get(|| async { Json(serde_json::json!({"ok": true})) }))
         .fallback_service(ServeDir::new(&dist_dir).fallback(ServeFile::new(&index_file)))
@@ -1438,6 +1450,12 @@ async fn primary_admin_guard(
     Ok(next.run(req).await)
 }
 
+/// Daily outdoor temperatures at the primary home over the last two years and a half.
+fn primary_temps(st: &AppState, now: i64) -> std::collections::HashMap<chrono::NaiveDate, f64> {
+    let today = energy::today_paris(now);
+    st.db.get_home("bulle").map_or_else(Default::default, |h| climate::temps(&st.db, h.lat, h.lon, today - chrono::Duration::days(900), today))
+}
+
 fn energy_unavailable() -> Response {
     Json(serde_json::json!({ "available": false })).into_response()
 }
@@ -1455,7 +1473,8 @@ async fn api_energy_summary(
         return Ok(energy_unavailable());
     }
     let set = st.settings.read().await.clone();
-    Ok(Json(energy::summary(&st.db, &set, Utc::now().timestamp())).into_response())
+    let now = Utc::now().timestamp();
+    Ok(Json(energy::summary(&st.db, &set, now, &primary_temps(&st, now))).into_response())
 }
 
 async fn api_energy_series(
@@ -1509,7 +1528,8 @@ async fn api_energy_compare(
         _ => return Err(api_err(StatusCode::BAD_REQUEST, "Référence inconnue (yoy, prev, custom).")),
     };
     let set = st.settings.read().await.clone();
-    Ok(Json(energy::comparison(&st.db, &set, unit, reference, a_start, b_start, now)).into_response())
+    let temps = primary_temps(&st, now);
+    Ok(Json(energy::comparison(&st.db, &set, unit, reference, a_start, b_start, now, &temps)).into_response())
 }
 
 

@@ -2,17 +2,19 @@
 //! time series at an adaptive resolution and the night baseline ("talon").
 //! Computations work on plain `EnergyRow`s so they stay testable without SQLite.
 
+use crate::climate::mean_temp;
 use crate::config::AppSettings;
 use crate::db::{Db, EnergyRow};
+use crate::habits::{forecast, Forecast, Hourly};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Timelike, Utc};
 use chrono_tz::{Europe::Paris, Tz};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 const MONTHS: [&str; 12] = [
     "janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre",
 ];
-const MONTHS_SHORT: [&str; 12] = [
+pub(crate) const MONTHS_SHORT: [&str; 12] = [
     "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc.",
 ];
 const DAYS_SHORT: [&str; 7] = ["lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim."];
@@ -98,18 +100,18 @@ pub struct Totals {
 
 /// Energy of one stored bucket (1 h or 5 min), scaled to the part of the bucket already elapsed.
 #[derive(Debug, Clone, Copy)]
-struct Slot {
-    date: NaiveDate,
-    hour: u8,
-    cons: f64,
-    prod: f64,
-    max_kw: f64,
-    span_h: f64,
+pub(crate) struct Slot {
+    pub(crate) date: NaiveDate,
+    pub(crate) hour: u8,
+    pub(crate) cons: f64,
+    pub(crate) prod: f64,
+    pub(crate) max_kw: f64,
+    pub(crate) span_h: f64,
 }
 
 impl Slot {
     /// (self-consumed, imported, exported) within the bucket.
-    fn split(&self) -> (f64, f64, f64) {
+    pub(crate) fn split(&self) -> (f64, f64, f64) {
         let own = self.cons.min(self.prod);
         (own, self.cons - own, self.prod - own)
     }
@@ -145,17 +147,17 @@ impl Totals {
     }
 }
 
-fn r2(v: f64) -> f64 {
+pub(crate) fn r2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
-fn r3(v: f64) -> f64 {
+pub(crate) fn r3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 fn r4(v: f64) -> f64 {
     (v * 10000.0).round() / 10000.0
 }
 
-fn paris(ts: i64) -> DateTime<Tz> {
+pub(crate) fn paris(ts: i64) -> DateTime<Tz> {
     Utc.timestamp_opt(ts, 0).single().unwrap_or_else(Utc::now).with_timezone(&Paris)
 }
 
@@ -163,7 +165,7 @@ pub fn today_paris(now: i64) -> NaiveDate {
     paris(now).date_naive()
 }
 
-fn midnight_ts(d: NaiveDate) -> i64 {
+pub(crate) fn midnight_ts(d: NaiveDate) -> i64 {
     let naive = d.and_hms_opt(0, 0, 0).expect("midnight exists");
     Paris
         .from_local_datetime(&naive)
@@ -172,7 +174,7 @@ fn midnight_ts(d: NaiveDate) -> i64 {
         .unwrap_or_else(|| Utc.from_utc_datetime(&naive).timestamp())
 }
 
-fn add_months(first_of_month: NaiveDate, n: i32) -> NaiveDate {
+pub(crate) fn add_months(first_of_month: NaiveDate, n: i32) -> NaiveDate {
     let m = first_of_month.year() * 12 + first_of_month.month0() as i32 + n;
     NaiveDate::from_ymd_opt(m.div_euclid(12), m.rem_euclid(12) as u32 + 1, 1).expect("valid month")
 }
@@ -211,7 +213,7 @@ pub fn reference_start(unit: Unit, a_start: NaiveDate, kind: RefKind) -> NaiveDa
     }
 }
 
-fn slot_from_row(r: &EnergyRow, now: i64) -> Option<Slot> {
+pub(crate) fn slot_from_row(r: &EnergyRow, now: i64) -> Option<Slot> {
     let date = NaiveDate::parse_from_str(&r.date, "%Y-%m-%d").ok()?;
     let frac = ((now - r.ts) as f64 / 3600.0).clamp(0.0, 1.0);
     if frac <= 0.0 {
@@ -229,12 +231,12 @@ fn slot_from_row(r: &EnergyRow, now: i64) -> Option<Slot> {
 
 /* ── Labels ──────────────────────────────────────────────────────── */
 
-fn fmt_dm(d: NaiveDate, year: bool) -> String {
+pub(crate) fn fmt_dm(d: NaiveDate, year: bool) -> String {
     let y = if year { format!(" {}", d.year()) } else { String::new() };
     format!("{} {}{}", d.day(), MONTHS_SHORT[d.month0() as usize], y)
 }
 
-fn fmt_day(d: NaiveDate, year: bool) -> String {
+pub(crate) fn fmt_day(d: NaiveDate, year: bool) -> String {
     format!("{} {}", DAYS_SHORT[d.weekday().num_days_from_monday() as usize], fmt_dm(d, year))
 }
 
@@ -291,6 +293,11 @@ pub struct Comparison {
     pub b_full: Totals,
     pub cmp: Matched,
     pub buckets: Vec<CompareBucket>,
+    /// End-of-period totals at the pace of the last seven days (periods in progress).
+    pub forecast: Option<Forecast>,
+    /// Mean outdoor temperature of the days of A, and of as many days from the start of B.
+    pub temp_a: Option<f64>,
+    pub temp_b: Option<f64>,
 }
 
 fn align_key(unit: Unit, start: NaiveDate, date: NaiveDate, hour: u8) -> (u32, u8) {
@@ -450,14 +457,33 @@ pub fn compare_rows(
         b_full: tb_full.rounded(),
         cmp: m,
         buckets,
+        forecast: None,
+        temp_a: None,
+        temp_b: None,
     }
 }
 
-pub fn comparison(db: &Db, set: &AppSettings, unit: Unit, reference: &str, a_start: NaiveDate, b_start: NaiveDate, now: i64) -> Comparison {
+/// Outdoor temperatures of the elapsed days of A and the same number of days of B.
+pub fn add_temps(c: &mut Comparison, temps: &HashMap<NaiveDate, f64>, now: i64) {
+    let (Ok(a0), Ok(a1), Ok(b0)) = (NaiveDate::parse_from_str(&c.a.start, "%Y-%m-%d"), NaiveDate::parse_from_str(&c.a.end, "%Y-%m-%d"), NaiveDate::parse_from_str(&c.b.start, "%Y-%m-%d")) else {
+        return;
+    };
+    let days = (a1.min(today_paris(now)) - a0).num_days();
+    if days < 0 {
+        return;
+    }
+    c.temp_a = mean_temp(temps, (0..=days).map(|i| a0 + Duration::days(i)));
+    c.temp_b = mean_temp(temps, (0..=days).map(|i| b0 + Duration::days(i)));
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn comparison(db: &Db, set: &AppSettings, unit: Unit, reference: &str, a_start: NaiveDate, b_start: NaiveDate, now: i64, temps: &HashMap<NaiveDate, f64>) -> Comparison {
     let a_to = midnight_ts(period_end(unit, a_start)).min(now + 1);
     let rows_a = db.hourly_rows(midnight_ts(a_start), a_to);
     let rows_b = db.hourly_rows(midnight_ts(b_start), midnight_ts(period_end(unit, b_start)));
-    compare_rows(unit, reference, a_start, b_start, &rows_a, &rows_b, now, set)
+    let mut c = compare_rows(unit, reference, a_start, b_start, &rows_a, &rows_b, now, set);
+    add_temps(&mut c, temps, now);
+    c
 }
 
 /* ── Night baseline & reference hour ─────────────────────────────── */
@@ -469,7 +495,7 @@ pub struct Talon {
     pub nights: usize,
 }
 
-fn median(mut v: Vec<f64>) -> Option<f64> {
+pub(crate) fn median(mut v: Vec<f64>) -> Option<f64> {
     if v.is_empty() {
         return None;
     }
@@ -526,16 +552,20 @@ pub struct Summary {
     pub ref_hour_kw: Option<f64>,
 }
 
-pub fn summary(db: &Db, set: &AppSettings, now: i64) -> Summary {
+pub fn summary(db: &Db, set: &AppSettings, now: i64, temps: &HashMap<NaiveDate, f64>) -> Summary {
     let today = today_paris(now);
+    let recent = db.hourly_rows(midnight_ts(today - Duration::days(8)), now + 1);
     let periods = [Unit::Day, Unit::Week, Unit::Month, Unit::Year]
         .into_iter()
         .map(|u| {
             let a = period_start(u, today);
-            comparison(db, set, u, "yoy", a, reference_start(u, a, RefKind::Yoy), now)
+            let mut c = comparison(db, set, u, "yoy", a, reference_start(u, a, RefKind::Yoy), now, temps);
+            if c.in_progress {
+                c.forecast = forecast(&c.a.totals, &recent, now, midnight_ts(period_end(u, a)), set);
+            }
+            c
         })
         .collect();
-    let recent = db.hourly_rows(midnight_ts(today - Duration::days(8)), now + 1);
     let ly = same_day_last_year(today);
     let last_year = db.hourly_rows(midnight_ts(ly - Duration::days(14)), midnight_ts(ly + Duration::days(15)));
     Summary {
@@ -563,6 +593,8 @@ pub struct SeriesPoint {
     pub saved_eur: f64,
     /// Measured duration of the bucket in hours (1/12 for 5 min, up to 24 for a day).
     pub hours: f64,
+    /// What habits would have drawn over the same measured hours.
+    pub normal_kwh: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -591,10 +623,11 @@ pub fn auto_step(from: i64, to: i64, now: i64) -> Step {
     }
 }
 
-fn point(ts: i64, label: String, s: &Slot, set: &AppSettings) -> SeriesPoint {
+fn point(ts: i64, label: String, s: &Slot, set: &AppSettings, normal_kw: Option<f64>) -> SeriesPoint {
     let (own, imp, exp) = s.split();
     let price = set.current_price_for_hour(s.hour).0;
     SeriesPoint {
+        normal_kwh: normal_kw.map(|n| r4(n * s.span_h)),
         ts,
         label,
         cons_kwh: r4(s.cons),
@@ -611,6 +644,8 @@ fn point(ts: i64, label: String, s: &Slot, set: &AppSettings) -> SeriesPoint {
 pub fn series(db: &Db, set: &AppSettings, from: i64, to: i64, step: Option<Step>, now: i64) -> Series {
     let step = step.unwrap_or_else(|| auto_step(from, to, now));
     let to_eff = to.min(now + 1);
+    let habits = Hourly::new(&db.hourly_rows(from - 400 * 86400, to_eff));
+    let normal = |s: &Slot| habits.normal(s.date, s.hour);
     let mut totals = Totals::default();
     let mut points = Vec::new();
     match step {
@@ -631,7 +666,7 @@ pub fn series(db: &Db, set: &AppSettings, from: i64, to: i64, step: Option<Step>
                 }
                 if let Some(s) = slot_from_row(&r, now) {
                     totals.add(&s, set);
-                    merged.push((r.ts, point(r.ts, format!("{} · {:02} h", fmt_day(s.date, false), s.hour), &s, set)));
+                    merged.push((r.ts, point(r.ts, format!("{} · {:02} h", fmt_day(s.date, false), s.hour), &s, set, normal(&s))));
                 }
             }
             let hourly_hours: std::collections::BTreeSet<i64> = merged.iter().map(|(ts, _)| ts / 3600).collect();
@@ -653,7 +688,7 @@ pub fn series(db: &Db, set: &AppSettings, from: i64, to: i64, step: Option<Step>
                     span_h: frac / 12.0,
                 };
                 totals.add(&s, set);
-                merged.push((ts, point(ts, format!("{} {}", fmt_day(s.date, false), t.format("%H:%M")), &s, set)));
+                merged.push((ts, point(ts, format!("{} {}", fmt_day(s.date, false), t.format("%H:%M")), &s, set, normal(&s))));
             }
             merged.sort_by_key(|(ts, _)| *ts);
             points.extend(merged.into_iter().map(|(_, p)| p));
@@ -662,7 +697,7 @@ pub fn series(db: &Db, set: &AppSettings, from: i64, to: i64, step: Option<Step>
             for r in db.hourly_rows(from, to_eff) {
                 if let Some(s) = slot_from_row(&r, now) {
                     totals.add(&s, set);
-                    points.push(point(r.ts, format!("{} · {:02} h", fmt_day(s.date, true), s.hour), &s, set));
+                    points.push(point(r.ts, format!("{} · {:02} h", fmt_day(s.date, true), s.hour), &s, set, normal(&s)));
                 }
             }
         }
@@ -677,6 +712,7 @@ pub fn series(db: &Db, set: &AppSettings, from: i64, to: i64, step: Option<Step>
                 hours: f64,
                 cost: f64,
                 saved: f64,
+                normal: Option<f64>,
             }
             let mut groups: BTreeMap<NaiveDate, Agg> = BTreeMap::new();
             for r in db.hourly_rows(from, to_eff) {
@@ -693,6 +729,9 @@ pub fn series(db: &Db, set: &AppSettings, from: i64, to: i64, step: Option<Step>
                 g.saved += own * price;
                 g.max_kw = g.max_kw.max(s.max_kw);
                 g.hours += s.span_h;
+                if let Some(n) = normal(&s) {
+                    g.normal = Some(g.normal.unwrap_or(0.0) + n * s.span_h);
+                }
             }
             for (d, g) in groups {
                 let label = if step == Step::D1 { fmt_day(d, true) } else { format!("{} {}", MONTHS_SHORT[d.month0() as usize], d.year()) };
@@ -707,6 +746,7 @@ pub fn series(db: &Db, set: &AppSettings, from: i64, to: i64, step: Option<Step>
                     cost_eur: r4(g.cost),
                     saved_eur: r4(g.saved),
                     hours: r2(g.hours),
+                    normal_kwh: g.normal.map(r4),
                 });
             }
         }
