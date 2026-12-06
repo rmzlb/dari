@@ -510,7 +510,7 @@ impl Db {
 
         let mut by_hour: HashMap<u8, Vec<f64>> = HashMap::new();
         if let Ok(mut stmt) = c.prepare(
-            "SELECT hour_paris, cons_sum / n FROM rollups_1h WHERE n >= 3 ORDER BY bucket_ts DESC LIMIT 2160",
+            "SELECT hour_paris, cons_sum / n FROM rollups_1h WHERE n >= 3 ORDER BY bucket_ts DESC LIMIT 720",
         ) {
             if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)? as u8, r.get::<_, f64>(1)?))) {
                 for row in rows.flatten() {
@@ -576,6 +576,7 @@ impl Db {
             "1h" => ("kW", "line", 10.0 / 3600.0),
             "7d" => ("kW", "line", 1.0),
             "30d" => ("kWh", "bar", 1.0),
+            "1y" => ("kWh", "bar", 1.0),
             _ => ("kW", "line", 5.0 / 60.0),
         };
 
@@ -668,6 +669,38 @@ impl Db {
                     }
                 }
             }
+            "1y" => {
+                let mon_fr = ["", "Jan", "Fév", "Mar", "Avr", "Mai", "Jun", "Jul", "Aoû", "Sep", "Oct", "Nov", "Déc"];
+                if let Ok(mut stmt) = c.prepare(
+                    "SELECT MIN(bucket_ts), substr(date_paris, 1, 7) AS ym, SUM(cons_sum / n) / 1000.0, MAX(cons_max) / 1000.0, SUM(prod_sum / n) / 1000.0, SUM(net_sum / n) / 1000.0
+                     FROM rollups_1h GROUP BY ym ORDER BY ym ASC",
+                ) {
+                    if let Ok(rows) = stmt.query_map([], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?, r.get::<_, f64>(4)?, r.get::<_, f64>(5)?))
+                    }) {
+                        for (ts, ym, ckwh, cmax, pkwh, nkwh) in rows.flatten() {
+                            let parts: Vec<&str> = ym.split('-').collect();
+                            let lbl = if parts.len() == 2 {
+                                let m = parts[1].parse::<usize>().unwrap_or(0);
+                                let y2 = &parts[0][parts[0].len().saturating_sub(2)..];
+                                format!("{} {}", mon_fr.get(m).copied().unwrap_or(parts[1]), y2)
+                            } else {
+                                ym
+                            };
+                            points.push(HistoryPoint {
+                                ts,
+                                label: lbl,
+                                cons_kw: (ckwh * 10.0).round() / 10.0,
+                                cons_max_kw: (cmax * 100.0).round() / 100.0,
+                                prod_kw: (pkwh * 10.0).round() / 10.0,
+                                net_kw: (nkwh * 10.0).round() / 10.0,
+                                baseline_kw: None,
+                                baseline_hi_kw: None,
+                            });
+                        }
+                    }
+                }
+            }
             _ => {
                 // 24h from rollups_5m (fallback to samples if < 3 rollups exist yet)
                 if let Ok(mut stmt) = c.prepare(
@@ -736,7 +769,7 @@ impl Db {
         let mut peak_label = String::new();
 
         for (i, p) in points.iter().enumerate() {
-            let dt_h = if range == "30d" {
+            let dt_h = if range == "30d" || range == "1y" {
                 1.0
             } else if i > 0 {
                 let d = (p.ts - points[i - 1].ts).clamp(1, 3600) as f64 / 3600.0;
@@ -744,9 +777,9 @@ impl Db {
             } else {
                 step_hours
             };
-            let ckwh = if range == "30d" { p.cons_kw } else { p.cons_kw * dt_h };
-            let pkwh = if range == "30d" { p.prod_kw } else { p.prod_kw * dt_h };
-            let nkwh = if range == "30d" { p.net_kw.max(0.0) } else { p.net_kw.max(0.0) * dt_h };
+            let ckwh = if range == "30d" || range == "1y" { p.cons_kw } else { p.cons_kw * dt_h };
+            let pkwh = if range == "30d" || range == "1y" { p.prod_kw } else { p.prod_kw * dt_h };
+            let nkwh = if range == "30d" || range == "1y" { p.net_kw.max(0.0) } else { p.net_kw.max(0.0) * dt_h };
             let dt = Utc.timestamp_opt(p.ts, 0).single().unwrap_or_else(Utc::now).with_timezone(&Paris);
             let (price, _) = settings.current_price_for_hour(dt.hour() as u8);
             total_cons_kwh += ckwh;

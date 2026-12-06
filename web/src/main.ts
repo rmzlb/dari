@@ -182,7 +182,7 @@ type Section = "energy" | "network" | "cameras" | "domotique" | "settings";
 const S = {
   section: "energy" as Section,
   energyMode: "simple" as "simple" | "cons",
-  tf: "24h" as "1h" | "24h" | "7d" | "30d",
+  tf: "24h" as "1h" | "24h" | "7d" | "30d" | "1y",
   netTf: "24h" as "1h" | "24h",
   lanFilter: "active" as "active" | "all" | "wifi" | "eth" | "priv" | "untrusted",
   lanSearch: "",
@@ -209,6 +209,7 @@ const TF_LBL: Record<string, string> = {
   "24h": "24 h glissantes",
   "7d": "7 jours · moy. horaire",
   "30d": "30 jours · kWh/jour",
+  "1y": "Historique mensuel · kWh/mois",
 };
 
 let chart: echarts.ECharts | null = null;
@@ -279,7 +280,7 @@ function renderTopbar() {
       <div class="tb-title">${ic("zap", 15)}<span>Énergie &amp; Habitudes</span><small>Enphase · 9 micro-onduleurs</small></div>
       <div class="tb-r">
         <div class="seg"><button data-emode="simple" aria-pressed="${S.energyMode === "simple"}">Simple</button><button data-emode="cons" aria-pressed="${S.energyMode === "cons"}">Consolidé</button></div>
-        <div class="seg">${(["1h", "24h", "7d", "30d"] as const).map((k) => `<button data-tf="${k}" aria-pressed="${S.tf === k}">${k.toUpperCase().replace("D", "J")}</button>`).join("")}</div>
+        <div class="seg">${(["1h", "24h", "7d", "30d", "1y"] as const).map((k) => `<button data-tf="${k}" aria-pressed="${S.tf === k}">${k === "1y" ? "TOUT" : k.toUpperCase().replace("D", "J")}</button>`).join("")}</div>
       </div>`;
   } else if (S.section === "network") {
     const hosts = S.snap?.freebox.hosts ?? [];
@@ -458,7 +459,7 @@ function renderEnergySimple(snap: TelemetrySnapshot, hist: HistoryResponse | nul
         <span class="r">
           <span class="key" style="--c:var(--cons)"><i></i>Conso <b>${hist ? nf(hist.total_cons_kwh, S.tf === "1h" ? 2 : 1) + " kWh" : "—"}</b></span>
           <span class="key" style="--c:var(--sol)"><i></i>Solaire <b>${hist ? nf(hist.total_prod_kwh, 2) + " kWh" : "—"}</b></span>
-          ${habit.ready && S.tf !== "30d" ? `<span class="key" style="--c:var(--tx3)"><i class="dash"></i>Habitude</span>` : ""}
+          ${habit.ready && S.tf !== "30d" && S.tf !== "1y" ? `<span class="key" style="--c:var(--tx3)"><i class="dash"></i>Habitude</span>` : ""}
         </span>
       </div>
       <div class="chart" id="ch"></div>
@@ -1660,7 +1661,7 @@ function allCmds(): { g: string; l: string; h: string; ic: string; kw?: string; 
     { g: "Sections", l: "Caméras & Sonnette", h: "3", ic: "cam", run: () => go("cameras") },
     { g: "Sections", l: "Domotique & Climat", h: "4", ic: "thermo", run: () => go("domotique") },
     { g: "Sections", l: "Paramètres", h: "5", ic: "sliders", run: () => go("settings") },
-    ...([["1h", "Dernière heure", "1H"], ["24h", "24 heures", "24H"], ["7d", "7 jours", "7J"], ["30d", "30 jours", "30J"]] as const)
+    ...([["1h", "Dernière heure", "1H"], ["24h", "24 heures", "24H"], ["7d", "7 jours", "7J"], ["30d", "30 jours", "30J"], ["1y", "Tout l’historique (mensuel)", "TOUT"]] as const)
       .map(([k, l, h]) => ({ g: "Période", l, h, ic: "clock", run: () => { S.tf = k; S.section = "energy"; refreshAllHistory(); } })),
     ...hosts.map((h) => ({
       g: "Réseau local", l: `${hostLabel(h)} · ${h.ip || "—"}`, h: h.active ? "actif" : "veille", ic: "wifi",
