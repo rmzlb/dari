@@ -686,77 +686,136 @@ async fn ha_ws_rpc(base: &str, token: &str, mut cmd: Value) -> Result<Value, Str
 
 pub async fn fetch_catalog(base: &str, token: &str) -> Result<Vec<CatalogItem>, String> {
     let res = ha_ws_rpc(base, token, json!({ "type": "integration/descriptions" })).await?;
-    let mut items = Vec::new();
+
+    // Collect every runnable integration object: (domain, parent_brand_name, info)
+    let mut raw_entries: Vec<(String, Option<String>, &Value)> = Vec::new();
     let mut flow_domains: HashSet<String> = HashSet::new();
 
-    // First pass: collect real config_flow domains from core & custom
     for bucket in ["core", "custom"] {
         if let Some(map) = res.pointer(&format!("/{bucket}/integration")).and_then(|v| v.as_object()) {
-            for (domain, info) in map {
+            for (key, info) in map {
+                let parent_name = info.get("name").and_then(|s| s.as_str()).map(String::from);
+                // Brand group with nested `integrations: { domain: { ... } }` (e.g. philips -> hue, google -> nest, mitsubishi -> melcloud, tplink -> tplink)
+                if let Some(sub_map) = info.get("integrations").and_then(|v| v.as_object()) {
+                    for (sub_dom, sub_info) in sub_map {
+                        if sub_info.get("config_flow").and_then(|b| b.as_bool()) == Some(true) {
+                            flow_domains.insert(sub_dom.clone());
+                        }
+                        raw_entries.push((sub_dom.clone(), parent_name.clone(), sub_info));
+                    }
+                }
+                // Direct integration or virtual brand at top-level
                 if info.get("config_flow").and_then(|b| b.as_bool()) == Some(true) {
-                    flow_domains.insert(domain.clone());
+                    flow_domains.insert(key.clone());
+                }
+                if info.get("config_flow").is_some() || info.get("supported_by").is_some() {
+                    raw_entries.push((key.clone(), None, info));
                 }
             }
         }
     }
 
-    // Second pass: include every config_flow integration AND every virtual brand whose `supported_by` has a config_flow!
-    for bucket in ["core", "custom"] {
-        if let Some(map) = res.pointer(&format!("/{bucket}/integration")).and_then(|v| v.as_object()) {
-            for (domain, info) in map {
-                let is_flow = info.get("config_flow").and_then(|b| b.as_bool()) == Some(true);
-                let supported_by = info.get("supported_by").and_then(|s| s.as_str()).map(String::from);
-                let handler = if is_flow {
-                    domain.clone()
-                } else if let Some(ref sup) = supported_by {
-                    if flow_domains.contains(sup) {
-                        sup.clone()
-                    } else {
-                        continue;
-                    }
-                } else {
-                    continue;
-                };
+    // Also pull REST flow_handlers so zero runnable core/custom integrations can ever be missed
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().unwrap_or_default();
+    let rest_handlers: Vec<String> = match client
+        .get(format!("{}/api/config/config_entries/flow_handlers", base.trim_end_matches('/')))
+        .bearer_auth(token)
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r.json::<Vec<String>>().await.unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    for h in &rest_handlers {
+        flow_domains.insert(h.clone());
+    }
 
-                let name = info
-                    .get("name")
-                    .and_then(|s| s.as_str())
-                    .map(String::from)
-                    .unwrap_or_else(|| {
-                        let mut c = domain.replace('_', " ");
-                        if let Some(first) = c.get_mut(0..1) { first.make_ascii_uppercase(); }
-                        c
-                    });
-                let categories: Vec<String> = info
-                    .get("categories")
-                    .and_then(|a| a.as_array())
-                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                    .unwrap_or_default();
-                let iot_class = info
-                    .get("iot_class")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let is_local = iot_class.starts_with("local");
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut items = Vec::new();
 
-                items.push(CatalogItem {
-                    icon_url: format!("https://brands.home-assistant.io/_/{domain}/icon.png"),
-                    domain: domain.clone(),
-                    handler,
-                    name,
-                    categories,
-                    iot_class,
-                    is_local,
-                });
+    for (domain, parent_brand, info) in raw_entries {
+        if seen.contains(&domain) {
+            continue;
+        }
+        let is_flow = info.get("config_flow").and_then(|b| b.as_bool()) == Some(true)
+            || flow_domains.contains(&domain);
+        let supported_by = info.get("supported_by").and_then(|s| s.as_str()).map(String::from);
+        let handler = if is_flow {
+            domain.clone()
+        } else if let Some(ref sup) = supported_by {
+            if flow_domains.contains(sup) {
+                sup.clone()
+            } else {
+                continue;
             }
+        } else {
+            continue;
+        };
+
+        let mut name = info
+            .get("name")
+            .and_then(|s| s.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| {
+                let mut c = domain.replace('_', " ");
+                if let Some(first) = c.get_mut(0..1) { first.make_ascii_uppercase(); }
+                c
+            });
+
+        // If nested under a parent brand (e.g. Mitsubishi -> MELCloud, Google -> Nest) and the name doesn't mention it, enrich so both search terms match!
+        if let Some(ref brand) = parent_brand {
+            let nl = name.to_lowercase();
+            let bl = brand.to_lowercase();
+            if !bl.is_empty() && !nl.contains(&bl) && bl != domain.to_lowercase() {
+                name = format!("{name} ({brand})");
+            }
+        }
+
+        let categories: Vec<String> = info
+            .get("categories")
+            .and_then(|a| a.as_array())
+            .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let iot_class = info
+            .get("iot_class")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        let is_local = iot_class.starts_with("local");
+
+        seen.insert(domain.clone());
+        items.push(CatalogItem {
+            icon_url: format!("https://brands.home-assistant.io/_/{domain}/icon.png"),
+            domain,
+            handler,
+            name,
+            categories,
+            iot_class,
+            is_local,
+        });
+    }
+
+    // Fallback for any flow_handler absent from integration/descriptions
+    for h in rest_handlers {
+        if !seen.contains(&h) {
+            let mut name = h.replace('_', " ");
+            if let Some(first) = name.get_mut(0..1) { first.make_ascii_uppercase(); }
+            seen.insert(h.clone());
+            items.push(CatalogItem {
+                icon_url: format!("https://brands.home-assistant.io/_/{h}/icon.png"),
+                domain: h.clone(),
+                handler: h,
+                name,
+                categories: Vec::new(),
+                iot_class: String::new(),
+                is_local: false,
+            });
         }
     }
 
     items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    items.dedup_by(|a, b| a.domain == b.domain);
     Ok(items)
 }
-
 pub async fn fetch_flow_translations(base: &str, token: &str, handler: &str) -> Value {
     let clean: String = handler
         .trim()
