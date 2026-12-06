@@ -212,7 +212,20 @@ button.gp:active { transform: scale(.99); }
 .lit .gp-bar.sol i { background: #a87308; }
 .lit .gp-bar u { border-color: var(--litink2); }
 .gp .s { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.en-hist, .en-cmp, .nw-chart { padding: 16px 16px 14px; display: grid; gap: 12px; scroll-margin-top: 80px; }
+.en-hist, .en-cmp, .en-cost, .nw-chart { padding: 16px 16px 14px; display: grid; gap: 12px; scroll-margin-top: 80px; }
+.mc-h { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
+.mc-h .legend { margin-left: auto; }
+.legend i.ghost { background: color-mix(in srgb, var(--ink) 12%, transparent); border: 1px dashed var(--ink2); }
+.legend i.prev { background: color-mix(in srgb, var(--ink) 30%, transparent); }
+.mc-sum { font-size: 12.5px; color: var(--ink2); }
+.mc-sum b { font-weight: 700; color: var(--ink); }
+.mc-sum b.hot, .mc-idx b.hot { color: var(--alert); }
+.mc-sum b.good, .mc-idx b.good { color: var(--ok); }
+.mc-chart { position: relative; height: 220px; }
+.mc-idx { display: grid; grid-template-columns: 44px repeat(12, minmax(0, 1fr)); align-items: center; margin-right: 8px; }
+.mc-idx .cap { font-size: 9px; }
+.mc-idx b { text-align: center; font: 650 11px/1.2 var(--fm); color: var(--ink2); }
+.mc-note { margin: 0; font-size: 11.5px; color: var(--ink3); }
 .en-detail { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 12px; }
 .en-detail > .zone { padding: 16px; min-width: 0; }
 .dt-inv { grid-column: span 5; }
@@ -266,6 +279,7 @@ button.gp:active { transform: scale(.99); }
 .hx-range { font: 500 11.5px var(--fm); color: var(--ink2); min-width: 9em; text-align: center; white-space: nowrap; }
 .hx-unit { margin-left: auto; font: 500 10.5px var(--fm); color: var(--ink3); }
 .hx-chart { position: relative; height: clamp(200px, 28vh, 300px); }
+.hx-navc { position: relative; height: 56px; }
 .hx-heat { display: grid; gap: 8px; }
 .hx-hh { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
 .hx-sum { font-size: 12.5px; color: var(--ink2); }
@@ -543,6 +557,8 @@ details.zone > :not(summary) { padding: 0 16px 16px; }
   .fx-l.r { display: none; }
   .fx-list { display: flex; }
   .fx-ref.d .fx-ry { display: none; }
+  .mc-h .legend { margin-left: 0; }
+  .mc-idx b { font-size: 9.5px; }
   .fx-ref.d .fx-rs { display: inline; }
   .ep { flex-wrap: wrap; }
   .ep-nm { flex-basis: calc(100% - 24px); }

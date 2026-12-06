@@ -1,6 +1,6 @@
-/* History explorer: presets and arrows drive an hours × days heat map (gap to the window's typical hour, to
-   habits, or power), the unusual episodes of the window, a detail curve with the habit line, and the energy
-   flows of the window against the same weeks last year. */
+/* History explorer: presets, arrows and a navigator over the whole history (drag or resize its window) drive a
+   detail curve with the habit line, the unusual episodes of the window, an hours × days heat map (gap to the
+   window's typical hour, to habits, or power), and the energy flows against the same weeks last year. */
 import { getJSON, homeApi, send } from "./api";
 import { alpha, axisLabel, mountChart, palette, tipRow, tooltip, type Chart } from "./charts";
 import { flowsHTML } from "./flows";
@@ -42,6 +42,8 @@ export function weatherNote(d: number | null): string {
 
 export class HistoryExplorer {
   private detail: { chart: Chart; dispose: () => void };
+  private nav: { chart: Chart; dispose: () => void };
+  private navReady = false;
   private grid: HeatGrid;
   private from: number;
   private to: number;
@@ -70,14 +72,6 @@ export class HistoryExplorer {
           <button type="button" class="ibtn" data-shift="1" aria-label="Période suivante">${ic("chevR", 15)}</button>
         </div>
       </div>
-      <div class="hx-heat" data-b="heatwrap">
-        <div class="hx-hh">
-          <span class="cap">Heure par heure</span><span class="hx-sum" data-b="hsum"></span>
-          <span class="hx-hm"><span data-b="hleg"></span><span class="seg sm" role="group" aria-label="Couleur"><button type="button" data-mode="period" title="Chaque heure comparée à la même heure, typique sur la période affichée">Période</button><button type="button" data-mode="habit" title="Chaque heure comparée aux mêmes semaines l’an dernier">Habitudes</button><button type="button" data-mode="kw">kW</button></span></span>
-        </div>
-        <div class="hx-grid" data-b="heat"></div>
-      </div>
-      <div class="hx-eps" data-b="eps"></div>
       <div class="legend">
         <span><i style="background:var(--ink)"></i><span data-b="la">Conso</span></span>
         <span><i style="background:var(--sol)"></i><span data-b="lb">Production</span></span>
@@ -87,8 +81,19 @@ export class HistoryExplorer {
         <span class="seg sm" role="group" aria-label="Unité"><button type="button" data-unit="kwh" aria-pressed="true">kWh</button><button type="button" data-unit="eur" aria-pressed="false">€</button></span>
       </div>
       <div class="hx-chart"><div class="chart" data-b="detail"></div></div>
+      <div class="hx-navc" title="Glissez ou étirez la fenêtre pour choisir la période"><div class="chart" data-b="nav"></div></div>
+      <div class="hx-eps" data-b="eps"></div>
+      <div class="hx-heat" data-b="heatwrap">
+        <div class="hx-hh">
+          <span class="cap">Heure par heure</span><span class="hx-sum" data-b="hsum"></span>
+          <span class="hx-hm"><span data-b="hleg"></span><span class="seg sm" role="group" aria-label="Couleur"><button type="button" data-mode="period" title="Chaque heure comparée à la même heure, typique sur la période affichée">Période</button><button type="button" data-mode="habit" title="Chaque heure comparée aux mêmes semaines l’an dernier">Habitudes</button><button type="button" data-mode="kw">kW</button></span></span>
+        </div>
+        <div class="hx-grid" data-b="heat"></div>
+      </div>
       <div class="hx-flows" data-b="flows"></div>`;
     this.detail = mountChart(root.querySelector<HTMLElement>('[data-b="detail"]')!);
+    this.nav = mountChart(root.querySelector<HTMLElement>('[data-b="nav"]')!);
+    this.nav.chart.on("datazoom", this.onZoom);
     this.grid = new HeatGrid(root.querySelector<HTMLElement>('[data-b="heat"]')!, (c) => this.onCell(c), (col) => {
       const cols = this.ins?.heatmap.cols ?? [], i = cols.indexOf(col);
       const end = this.ins?.heatmap.unit === "month" ? cols[i + 1]?.ts ?? this.now() : col.ts + DAY;
@@ -101,12 +106,14 @@ export class HistoryExplorer {
     this.markPreset();
     this.markMode();
     this.schedule(0);
+    void this.loadNavigator();
   }
 
   destroy(): void {
     clearTimeout(this.timer);
     this.ctrl?.abort();
     this.detail.dispose();
+    this.nav.dispose();
     this.grid.destroy();
   }
 
@@ -208,8 +215,56 @@ export class HistoryExplorer {
   private setWindow(from: number, to: number): void {
     this.from = Math.round(from);
     this.to = Math.round(to);
+    if (this.navReady) this.nav.chart.dispatchAction({ type: "dataZoom", dataZoomIndex: 0, startValue: this.from * 1000, endValue: this.to * 1000 }, { silent: true });
     this.markPreset();
     this.schedule(60);
+  }
+
+  /** The navigator window moved or was resized: it becomes the explored window. */
+  private onZoom = () => {
+    const dz = (this.nav.chart.getOption() as { dataZoom: { start: number; end: number }[] }).dataZoom[0];
+    const min = this.dataStart, max = this.now();
+    this.from = Math.round(min + ((max - min) * dz.start) / 100);
+    this.to = Math.round(min + ((max - min) * dz.end) / 100);
+    this.markPreset();
+    this.schedule(220);
+  };
+
+  /** Daily consumption and production over the whole history, under a draggable and resizable window. */
+  private async loadNavigator(): Promise<void> {
+    const now = this.now();
+    const s = await getJSON<Series>(homeApi(this.homeId, `/energy/series?from=${now - 6 * 365 * DAY}&to=${now}&step=1d`));
+    if (!s?.available) return;
+    if (s.data_start) this.dataStart = Math.min(s.data_start, this.from);
+    const c = palette(), min = this.dataStart * 1000, max = now * 1000;
+    const cons = s.points.map((p) => [(p.ts + DAY / 2) * 1000, p.cons_kwh]);
+    const prod = s.points.map((p) => [(p.ts + DAY / 2) * 1000, p.prod_kwh]);
+    const transparent = { lineStyle: { opacity: 0 }, areaStyle: { opacity: 0 } };
+    this.nav.chart.setOption({
+      animation: false,
+      grid: { left: 2, right: 2, top: 2, bottom: 18 },
+      xAxis: [
+        { type: "time", min, max, axisLine: { lineStyle: { color: c.line } }, axisTick: { show: false }, splitLine: { show: false }, axisLabel: axisLabel(c, { hideOverlap: true, formatter: (v: number) => new Intl.DateTimeFormat("fr-FR", { month: "short", year: "2-digit", timeZone: "Europe/Paris" }).format(v) }) },
+        { type: "time", min, max, show: false },
+      ],
+      yAxis: [{ type: "value", show: false, min: 0 }, { type: "value", show: false, min: 0 }],
+      series: [
+        { type: "line", data: cons, showSymbol: false, silent: true, lineStyle: { width: 1, color: alpha(c.ink, 0.5) }, areaStyle: { color: alpha(c.ink, 0.12) } },
+        { type: "line", data: prod, showSymbol: false, silent: true, lineStyle: { width: 1, color: c.sol } },
+        { type: "line", data: cons, xAxisIndex: 1, yAxisIndex: 1, showSymbol: false, silent: true, lineStyle: { opacity: 0 } },
+      ],
+      dataZoom: [{
+        type: "slider", xAxisIndex: 1, filterMode: "none", left: 2, right: 2, top: 2, bottom: 18,
+        startValue: this.from * 1000, endValue: this.to * 1000, minValueSpan: 6 * 3600 * 1000,
+        backgroundColor: "rgba(0,0,0,0)", borderColor: "rgba(0,0,0,0)", fillerColor: alpha(c.ink, 0.13),
+        dataBackground: transparent, selectedDataBackground: transparent,
+        handleSize: "100%", handleStyle: { color: c.ink, borderColor: c.ink, borderWidth: 0 },
+        moveHandleSize: 0, showDetail: false, brushSelect: true, realtime: true,
+        emphasis: { handleStyle: { color: c.ink } },
+      }],
+    });
+    this.navReady = true;
+    this.markPreset();
   }
 
   private markMode(): void {

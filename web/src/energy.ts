@@ -1,6 +1,7 @@
-/* Energy page: live reading next to the twin, deviations vs last year, then history, comparator and detail. */
+/* Energy page: live reading next to the twin, deviations vs last year, then history, cost per month, comparator and detail. */
 import { getJSON, homeApi, send } from "./api";
 import { Comparator } from "./compare";
+import { MonthlyCost } from "./costs";
 import { detailSkeleton, renderDetail } from "./energy-detail";
 import { sunPosition, type P3 } from "./geometry";
 import { EPISODE_LABEL, HistoryExplorer, type HoverInfo } from "./history";
@@ -53,6 +54,7 @@ export class EnergyPage implements Page {
   private twin: Twin | null = null;
   private hist: HistoryExplorer | null = null;
   private cmp: Comparator | null = null;
+  private cost: MonthlyCost | null = null;
   private summary: EnergySummary | null = null;
   private metric: Metric = "cons";
   private hover: HoverInfo | null = null;
@@ -81,6 +83,7 @@ export class EnergyPage implements Page {
         </div>
         ${this.primary ? `
         <div class="zone en-hist" data-b="hist"></div>
+        <div class="zone en-cost" data-b="cost"></div>
         <div class="zone en-cmp" data-b="cmp"></div>
         <div class="en-detail" data-b="detail">${detailSkeleton()}</div>` : `
         <div class="zone en-hist" data-b="geg">
@@ -99,6 +102,7 @@ export class EnergyPage implements Page {
       const id = S.homeId;
       this.hist = new HistoryExplorer(root.querySelector<HTMLElement>('[data-b="hist"]')!, id, (h) => this.onHover(h), canManage());
       this.cmp = new Comparator(root.querySelector<HTMLElement>('[data-b="cmp"]')!, id, isoDay(Date.now() / 1000), (m) => this.setMetric(m));
+      this.cost = new MonthlyCost(root.querySelector<HTMLElement>('[data-b="cost"]')!, id);
       this.setMetric(this.metric);
       this.loadSummary();
       this.loadLoads();
@@ -123,7 +127,8 @@ export class EnergyPage implements Page {
     this.twin?.destroy();
     this.hist?.destroy();
     this.cmp?.destroy();
-    this.twin = this.hist = this.cmp = null;
+    this.cost?.destroy();
+    this.twin = this.hist = this.cmp = this.cost = null;
     this.root.removeEventListener("click", this.onClick);
     this.root.removeEventListener("change", this.onChange);
   }
@@ -195,6 +200,7 @@ export class EnergyPage implements Page {
     const s = await getJSON<EnergySummary>(homeApi(S.homeId, "/energy/summary"));
     if (!s?.available || !this.twin) return;
     this.summary = s;
+    this.cost?.setMonth(s.periods.find((p) => p.unit === "month") ?? null);
     this.renderGaps();
     this.renderLive();
   }
