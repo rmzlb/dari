@@ -262,6 +262,9 @@ async fn main() {
         .route("/api/homes/{id}/ha/integrations/{entry_id}", delete(api_home_ha_delete_integration))
         .route("/api/homes/{id}/members", get(api_list_home_members).post(api_add_home_member))
         .route("/api/homes/{id}/members/{email}", axum::routing::put(api_update_home_member).delete(api_remove_home_member))
+        .route("/api/homes/{id}/invites", post(api_create_invite))
+        .route("/api/invites/{token}", get(api_get_invite))
+        .route("/api/invites/{token}/accept", post(api_accept_invite))
         .route("/api/homes/{id}/model", axum::routing::put(api_save_home_model))
         .route("/api/homes/{id}/model/lookup", post(api_lookup_home_model))
         .route("/api/homes/{id}/energy/summary", get(api_energy_summary))
@@ -1499,4 +1502,110 @@ async fn api_energy_compare(
     };
     let set = st.settings.read().await.clone();
     Ok(Json(energy::comparison(&st.db, &set, unit, reference, a_start, b_start, now)).into_response())
+}
+
+
+fn gen_invite_token(home_id: &str, email: &str) -> String {
+    use sha1::{Digest, Sha1};
+    let mut h = Sha1::new();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    h.update(format!("{home_id}:{email}:{nanos}:dari-inv"));
+    let full = hex::encode(h.finalize());
+    full[..16].to_string()
+}
+
+async fn api_create_invite(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<homes::HomeMemberReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let my_role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if !homes::can_manage(&my_role) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner ou admin requis."}))));
+    }
+    let email = req.email.trim().to_lowercase();
+    if !email.contains('@') || !email.contains('.') {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Adresse email invalide."}))));
+    }
+    let h = st.db.get_home(&id).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Maison introuvable."})))
+    })?;
+    let role = homes::normalize_role(req.role.as_deref());
+
+    // Ensure member is added to home & whitelisted in Cloudflare Access OTP
+    let _ = st.db.upsert_home_member(&id, &email, &role);
+    let sec = st.secrets.read().await.clone();
+    let _ = access::add_email(&st.http, &sec, &email, cur.clone()).await;
+
+    let inviter_email = cur.unwrap_or_else(|| "owner@example.com".into());
+    let inviter_name = homes::inviter_display_name(&inviter_email);
+    let token = gen_invite_token(&id, &email);
+    let inv = homes::HomeInvite {
+        token: token.clone(),
+        home_id: h.id.clone(),
+        home_name: h.name.clone(),
+        city: h.city.clone(),
+        email: email.clone(),
+        role: role.clone(),
+        invited_by: inviter_email,
+        inviter_name: inviter_name.clone(),
+        created_at: Utc::now().timestamp(),
+        accepted_at: None,
+    };
+    st.db.create_invite(&inv).map_err(|e| {
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")})))
+    })?;
+
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("dari.example.com");
+    let scheme = if host.starts_with("127.") || host.starts_with("100.") { "http" } else { "https" };
+    let invite_url = format!("{scheme}://{host}/?invite={token}");
+    let share_text = format!(
+        "{inviter_name} vous invite à rejoindre {} sur Dari : {invite_url} (connectez-vous avec votre email {email})",
+        h.name
+    );
+
+    Ok(Json(serde_json::json!({
+        "invite": inv,
+        "invite_url": invite_url,
+        "share_text": share_text,
+        "members": st.db.list_home_members(&id),
+    })))
+}
+
+async fn api_get_invite(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let inv = st.db.get_invite(&token).ok_or(StatusCode::NOT_FOUND)?;
+    let cur = current_user_email(&headers);
+    Ok(Json(serde_json::json!({
+        "invite": inv,
+        "current_user": cur,
+    })))
+}
+
+async fn api_accept_invite(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let inv = st.db.get_invite(&token).ok_or(StatusCode::NOT_FOUND)?;
+    let cur = current_user_email(&headers);
+    let target_email = cur.unwrap_or_else(|| inv.email.clone());
+    let _ = st.db.upsert_home_member(&inv.home_id, &target_email, &inv.role);
+    let _ = st.db.accept_invite(&token);
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "home_id": inv.home_id,
+        "home_name": inv.home_name,
+    })))
 }

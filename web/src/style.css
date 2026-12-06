@@ -479,3 +479,19 @@ details.zone > :not(summary) { padding: 0 16px 16px; }
   .cam figcaption { flex-wrap: wrap; }
   .set .tools input { width: 140px; }
 }
+
+/* ── Dari Personal Invite Card & Welcome Dialog ─────────────────── */
+.inv-card { margin-top: 10px; padding: 12px 14px; border-radius: 10px; border: 1px solid color-mix(in oklab, var(--ok) 35%, var(--ln)); background: color-mix(in oklab, var(--ok) 7%, var(--s1)); display: flex; flex-direction: column; gap: 8px; }
+.inv-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12.5px; }
+.inv-url { display: block; padding: 7px 10px; border-radius: 7px; background: var(--bg); border: 1px solid var(--ln); font-family: var(--mono); font-size: 11.5px; color: var(--tx2); word-break: break-all; }
+.inv-card-acts { display: flex; gap: 6px; flex-wrap: wrap; }
+
+.inv-dlg { max-width: 430px; padding: 0; }
+.inv-wrap { padding: 26px 24px 22px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px; }
+.inv-mark { width: 52px; height: 52px; border-radius: 14px; border: 1px solid color-mix(in oklab, var(--sol) 35%, var(--ln)); background: var(--s2); display: grid; place-items: center; }
+.inv-mark svg { width: 32px; height: 32px; }
+.inv-kicker { font-family: var(--mono); font-size: 10px; letter-spacing: 0.16em; color: var(--sol); }
+.inv-wrap h3 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -0.02em; }
+.inv-sub { margin: 0; font-size: 13px; color: var(--tx2); line-height: 1.45; }
+.inv-pills { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; margin: 4px 0 8px; }
+.inv-acts { display: flex; gap: 8px; justify-content: center; width: 100%; }

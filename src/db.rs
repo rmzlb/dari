@@ -1,7 +1,7 @@
 use crate::config::AppSettings;
 use crate::freebox::FreeboxHost;
 use crate::ha::HomeIntegration;
-use crate::homes::{HomeMember, HomeRecord};
+use crate::homes::{HomeInvite, HomeMember, HomeRecord};
 use chrono::{Datelike, Duration, TimeZone, Timelike, Utc};
 use chrono_tz::Europe::Paris;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -287,6 +287,18 @@ impl Db {
                 role TEXT NOT NULL DEFAULT 'member',
                 added_at INTEGER NOT NULL,
                 PRIMARY KEY (home_id, email)
+            );
+            CREATE TABLE IF NOT EXISTS home_invites (
+                token TEXT PRIMARY KEY,
+                home_id TEXT NOT NULL,
+                home_name TEXT NOT NULL,
+                city TEXT NOT NULL DEFAULT 'Grenoble',
+                email TEXT NOT NULL,
+                role TEXT NOT NULL,
+                invited_by TEXT NOT NULL,
+                inviter_name TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                accepted_at INTEGER
             );
             CREATE TABLE IF NOT EXISTS home_integrations (
                 entry_id TEXT PRIMARY KEY,
@@ -1531,6 +1543,52 @@ impl Db {
                 params![final_role, home_id, old_norm],
             )?;
         }
+        Ok(())
+    }
+
+    pub fn create_invite(&self, inv: &HomeInvite) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO home_invites (token, home_id, home_name, city, email, role, invited_by, inviter_name, created_at, accepted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                inv.token, inv.home_id, inv.home_name, inv.city,
+                inv.email.trim().to_lowercase(), inv.role,
+                inv.invited_by, inv.inviter_name, inv.created_at, inv.accepted_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_invite(&self, token: &str) -> Option<HomeInvite> {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT token, home_id, home_name, city, email, role, invited_by, inviter_name, created_at, accepted_at
+             FROM home_invites WHERE token = ?1",
+            params![token],
+            |r| {
+                Ok(HomeInvite {
+                    token: r.get(0)?,
+                    home_id: r.get(1)?,
+                    home_name: r.get(2)?,
+                    city: r.get(3)?,
+                    email: r.get(4)?,
+                    role: r.get(5)?,
+                    invited_by: r.get(6)?,
+                    inviter_name: r.get(7)?,
+                    created_at: r.get(8)?,
+                    accepted_at: r.get(9)?,
+                })
+            },
+        )
+        .optional()
+        .unwrap_or(None)
+    }
+
+    pub fn accept_invite(&self, token: &str) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        let now = Utc::now().timestamp();
+        c.execute("UPDATE home_invites SET accepted_at = ?1 WHERE token = ?2", params![now, token])?;
         Ok(())
     }
 }

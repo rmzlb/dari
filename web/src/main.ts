@@ -83,6 +83,9 @@ subscribe((t) => {
 });
 
 async function start(): Promise<void> {
+  const qs = new URLSearchParams(location.search);
+  const wantHome = qs.get("home");
+  if (wantHome) { S.homeId = wantHome; localStorage.setItem("dari_home", wantHome); }
   await loadHomes();
   shell.update("homes");
   if (!S.homesLoaded || hasPrimaryAccess()) {
@@ -99,6 +102,8 @@ async function start(): Promise<void> {
   loadHa();
   loadWeather();
   loadTariffs();
+  const invTok = qs.get("invite");
+  if (invTok) void shell.openInvite(invTok);
 }
 
 start();

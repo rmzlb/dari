@@ -19,6 +19,7 @@ export class SettingsPage implements Page {
   private root!: HTMLElement;
   private tab: Tab = "maison";
   private home: HomeSettings | null = null;
+  private lastInvite: { email: string; role: string; homeName: string; url: string; shareText: string } | null = null;
   private devSearch = "";
   private devActive = true;
 
@@ -38,7 +39,7 @@ export class SettingsPage implements Page {
   }
 
   update(t: Topic): void {
-    if (t === "homes" || t === "home") return this.renderTab();
+    if (t === "homes" || t === "home") { this.lastInvite = null; return this.renderTab(); }
     if (t === "ha" && this.tab === "maison") this.home?.refreshHa();
     if (t === "members" && this.tab === "acces") this.renderTab();
     if (t === "access" && this.tab === "acces") this.renderTab();
@@ -111,6 +112,15 @@ export class SettingsPage implements Page {
           <button type="button" class="btn pri" data-act="add-member">Inviter</button></div>` : ""}
         <div class="rows">${members.map((m) => this.memberRow(m, edit && m.email.toLowerCase() !== me, m.email.toLowerCase() === me)).join("") || `<span class="empty">Chargement…</span>`}</div>
         <span class="msg" data-b="acc-msg">${S.accessError && canManagePrimary() ? esc(S.accessError) : ""}</span>
+        ${this.lastInvite ? `<div class="inv-card">
+          <div class="inv-card-top"><b>Lien d'invitation prêt · ${esc(this.lastInvite.email)}</b><span class="tag">${esc(this.lastInvite.homeName)} · ${esc(this.lastInvite.role)}</span></div>
+          <code class="inv-url">${esc(this.lastInvite.url)}</code>
+          <div class="inv-card-acts">
+            <button type="button" class="btn sm pri" data-act="copy-inv-url">Copier le lien</button>
+            <button type="button" class="btn sm" data-act="copy-inv-msg">Copier le message d'invitation</button>
+            <a class="btn sm" href="https://wa.me/?text=${encodeURIComponent(this.lastInvite.shareText)}" target="_blank" rel="noopener">WhatsApp ↗</a>
+          </div>
+        </div>` : ""}
       </div>
       ${canManagePrimary() && cf ? `<details class="zone"><summary><span class="cap">${ic("lock", 14)} Cloudflare Access · ${cf.emails.length} email${cf.emails.length > 1 ? "s" : ""}</span>${ic("chevD", 15)}</summary>
         <div class="rows">${cf.emails.map((e) => `<div class="row"><span class="nm">${esc(e)}${memberEmails.has(e.toLowerCase()) ? "" : "<small>hors de cette maison</small>"}</span>
@@ -126,7 +136,7 @@ export class SettingsPage implements Page {
     return `<div class="row mem" data-mem="${esc(m.email)}">${av}
       <input class="mem-em" data-mem-email type="email" value="${esc(m.email)}" autocomplete="off" spellcheck="false" aria-label="Email de ${esc(m.email)}" />
       <select data-mem-role aria-label="Rôle de ${esc(m.email)}">${roles}</select>
-      <button type="button" class="ibtn" data-del-member="${esc(m.email)}" aria-label="Retirer ${esc(m.email)}">${ic("x", 14)}</button></div>`;
+      <button type="button" class="btn sm" data-inv-member="${esc(m.email)}|${esc(m.role)}" title="Copier un lien d'invitation">Lien</button><button type="button" class="ibtn" data-del-member="${esc(m.email)}" aria-label="Retirer ${esc(m.email)}">${ic("x", 14)}</button></div>`;
   }
 
   private async saveMember(row: HTMLElement, field: HTMLInputElement | HTMLSelectElement): Promise<void> {
@@ -310,16 +320,45 @@ export class SettingsPage implements Page {
     const t = e.target as HTMLElement;
     const btn = t.closest<HTMLButtonElement>("[data-act]"), act = btn?.dataset.act;
     const h = activeHome();
+    if (act === "copy-inv-url" && this.lastInvite && btn) {
+      await navigator.clipboard.writeText(this.lastInvite.url).catch(() => {});
+      btn.textContent = "Copié ✓";
+      setTimeout(() => { btn.textContent = "Copier le lien"; }, 1500);
+      return;
+    }
+    if (act === "copy-inv-msg" && this.lastInvite && btn) {
+      await navigator.clipboard.writeText(this.lastInvite.shareText).catch(() => {});
+      btn.textContent = "Message copié ✓";
+      setTimeout(() => { btn.textContent = "Copier le message d'invitation"; }, 1500);
+      return;
+    }
+    const invM = t.closest<HTMLButtonElement>("[data-inv-member]");
+    if (invM && h) {
+      const [email, role] = invM.dataset.invMember!.split("|");
+      invM.disabled = true;
+      invM.textContent = "…";
+      const r = await send<{ invite_url: string; share_text: string; members?: HomeMember[] }>("POST", homeApi(h.id, "/invites"), { email, role });
+      if (r.ok && r.data?.invite_url) {
+        this.lastInvite = { email, role, homeName: h.name, url: r.data.invite_url, shareText: r.data.share_text };
+        await navigator.clipboard.writeText(r.data.invite_url).catch(() => {});
+        this.renderTab();
+        return say(this.root.querySelector('[data-b="acc-msg"]'), `Lien d'invitation copié pour ${email}`, "ok");
+      }
+      invM.disabled = false;
+      invM.textContent = "Lien";
+      return say(this.root.querySelector('[data-b="acc-msg"]'), r.error ?? "Échec", "err");
+    }
     if (act === "add-member" && h) {
-      const msg = this.root.querySelector('[data-b="acc-msg"]'), email = val(this.root, '[data-f="email"]');
+      const msg = this.root.querySelector('[data-b="acc-msg"]'), email = val(this.root, '[data-f="email"]'), role = val(this.root, '[data-f="role"]');
       if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return say(msg, "Email invalide", "err");
-      say(msg, "Ajout…");
-      const r = await send<HomeMember[]>("POST", homeApi(h.id, "/members"), { email, role: val(this.root, '[data-f="role"]') });
-      if (!r.ok || !Array.isArray(r.data)) return say(msg, r.error ?? "Échec", "err");
-      S.members = r.data;
+      say(msg, "Création de l'invitation…");
+      const r = await send<{ invite_url: string; share_text: string; members?: HomeMember[] }>("POST", homeApi(h.id, "/invites"), { email, role });
+      if (!r.ok || !r.data?.invite_url) return say(msg, r.error ?? "Échec", "err");
+      if (Array.isArray(r.data.members)) S.members = r.data.members;
+      this.lastInvite = { email, role, homeName: h.name, url: r.data.invite_url, shareText: r.data.share_text };
       await Promise.all([loadAccess(), loadHomes()]);
       emit("members");
-      return say(this.root.querySelector('[data-b="acc-msg"]'), `${email} invité`, "ok");
+      return say(this.root.querySelector('[data-b="acc-msg"]'), `${email} invité · lien prêt à partager`, "ok");
     }
     const delM = t.closest<HTMLButtonElement>("[data-del-member]");
     if (delM && h) {

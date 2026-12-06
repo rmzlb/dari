@@ -105,3 +105,28 @@ pub fn normalize_role(role: Option<&str>) -> String {
 pub fn can_manage(role: &str) -> bool {
     matches!(role, "owner" | "admin")
 }
+
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HomeInvite {
+    pub token: String,
+    pub home_id: String,
+    pub home_name: String,
+    pub city: String,
+    pub email: String,
+    pub role: String,
+    pub invited_by: String,
+    pub inviter_name: String,
+    pub created_at: i64,
+    pub accepted_at: Option<i64>,
+}
+
+pub fn inviter_display_name(email: &str) -> String {
+    let local = email.split('@').next().unwrap_or("Propriétaire");
+    let first = local.split(|c| c == '.' || c == '_' || c == '-').next().unwrap_or(local);
+    let mut chars = first.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+        None => "Propriétaire".into(),
+    }
+}

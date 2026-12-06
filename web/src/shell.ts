@@ -1,5 +1,5 @@
 /* App chrome: top bar (home switcher, live state, weather), mobile dock, alert bar, ⌘K palette, new-home dialog. */
-import { homeApi, send } from "./api";
+import { getJSON, homeApi, send } from "./api";
 import { activeHa, activeHome, activeWeather, canManagePrimary, emit, isPrimary, loadHomes, S, SECTIONS, switchHome, type Section, type Topic } from "./store";
 import type { AnomalyRecord, HomePublic } from "./types";
 import { esc, hm, ic, nf, say, val } from "./ui";
@@ -19,6 +19,7 @@ export class Shell {
   private cmds: Cmd[] = [];
   private sel = 0;
   private lastFocus: HTMLElement | null = null;
+  private pendingInvite: string | null = null;
 
   constructor(private root: HTMLElement) {
     root.innerHTML = `
@@ -38,6 +39,19 @@ export class Shell {
       <div class="alerts" data-b="alerts"></div>
       <main id="page" tabindex="-1"></main>
       <nav class="dock" aria-label="Sections">${SECTIONS.map((s) => `<a href="#${s}" data-nav="${s}">${ic(SECTION_ICON[s], 18)}<span>${SECTION_LABEL[s]}</span></a>`).join("")}</nav>
+      <dialog class="wz inv-dlg" data-b="inv-dlg" aria-label="Invitation Dari">
+        <div class="inv-wrap">
+          <div class="inv-mark">${DARI_MARK}</div>
+          <div class="inv-kicker">DARI · INVITATION</div>
+          <h3 data-b="inv-title">Invitation</h3>
+          <p class="inv-sub" data-b="inv-sub"></p>
+          <div class="inv-pills" data-b="inv-pills"></div>
+          <div class="inv-acts">
+            <button type="button" class="btn pri" data-act="inv-accept">Accepter et ouvrir →</button>
+            <button type="button" class="btn" data-act="inv-close">Plus tard</button>
+          </div>
+        </div>
+      </dialog>
       <div class="ck" data-b="ck" hidden>
         <div class="ck-box" role="dialog" aria-modal="true" aria-label="Recherche">
           <div class="ck-in">${ic("search", 15)}<input data-b="ck-q" placeholder="Section, maison, appareil, réglage…" autocomplete="off" spellcheck="false" aria-controls="ck-list" /><kbd>esc</kbd></div>
@@ -176,6 +190,20 @@ export class Shell {
     c.run();
   }
 
+
+  async openInvite(token: string): Promise<void> {
+    this.pendingInvite = token;
+    const data = await getJSON<{ invite: { inviter_name: string; home_id: string; home_name: string; city: string; email: string; role: string }; current_user?: string | null }>(`/api/invites/${encodeURIComponent(token)}`);
+    if (!data?.invite) return;
+    const inv = data.invite;
+    this.q("inv-title").textContent = `${inv.inviter_name} vous invite à rejoindre ${inv.home_name}`;
+    this.q("inv-sub").textContent = `Accédez en temps réel à l'énergie, la météo locale, le réseau et la domotique de ${inv.home_name} sur Dari.`;
+    this.q("inv-pills").innerHTML = `<span class="tag">${esc(inv.home_name)} · ${esc(inv.city)}</span><span class="tag">Rôle : ${esc(inv.role)}</span><span class="tag">${esc(data.current_user || inv.email)}</span>`;
+    const btn = this.root.querySelector<HTMLButtonElement>('[data-act="inv-accept"]');
+    if (btn) btn.textContent = `Rejoindre ${inv.home_name} →`;
+    this.q<HTMLDialogElement>("inv-dlg").showModal();
+  }
+
   /* ── New home ───────────────────────────────────────────────────── */
   private openWizard(): void {
     this.closeMenu();
@@ -228,7 +256,7 @@ export class Shell {
   private onClick = async (e: Event) => {
     const t = e.target as HTMLElement;
     const home = t.closest<HTMLElement>("[data-home]");
-    if (home) { this.closeMenu(); return switchHome(home.dataset.home!); }
+    if (home) { this.closeMenu(); switchHome(home.dataset.home!); location.hash = "#energy"; return; }
     const ck = t.closest<HTMLElement>("[data-ck]");
     if (ck) return this.runCk(Number(ck.dataset.ck));
     const ack = t.closest<HTMLButtonElement>("[data-ack]");
@@ -242,6 +270,11 @@ export class Shell {
     const act = t.closest<HTMLButtonElement>("[data-act]");
     switch (act?.dataset.act) {
       case "homes": {
+        if (t.closest(".mk") && S.section !== "energy") {
+          this.closeMenu();
+          location.hash = "#energy";
+          return;
+        }
         const menu = this.q("home-menu"), open = menu.hidden;
         menu.hidden = !open;
         act.setAttribute("aria-expanded", String(open));
@@ -250,6 +283,21 @@ export class Shell {
       }
       case "ck": return this.openCk();
       case "wz-open": return this.openWizard();
+      case "inv-close": {
+        this.q<HTMLDialogElement>("inv-dlg").close();
+        history.replaceState(null, "", location.pathname + (location.hash || "#energy"));
+        return;
+      }
+      case "inv-accept": {
+        if (!this.pendingInvite) return;
+        const r = await send<{ ok: boolean; home_id?: string }>("POST", `/api/invites/${encodeURIComponent(this.pendingInvite)}/accept`);
+        this.q<HTMLDialogElement>("inv-dlg").close();
+        history.replaceState(null, "", location.pathname + "#energy");
+        await loadHomes();
+        if (r.ok && r.data?.home_id) switchHome(r.data.home_id);
+        location.hash = "#energy";
+        return;
+      }
       case "wz-close": return this.q<HTMLDialogElement>("wz").close();
       case "wz-create": return this.createHome(act);
     }
