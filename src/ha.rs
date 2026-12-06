@@ -826,26 +826,33 @@ pub async fn fetch_flow_translations(base: &str, token: &str, handler: &str) -> 
     if clean.is_empty() {
         return json!({});
     }
-    // Fetch EN as fallback then overlay FR so every single step/field/error is translated!
+    // Fetch EN as fallback then overlay FR for both config & selector categories!
     let mut merged = serde_json::Map::new();
     for lang in ["en", "fr"] {
-        if let Ok(res) = ha_ws_rpc(
-            base,
-            token,
-            json!({
-                "type": "frontend/get_translations",
-                "language": lang,
-                "category": "config",
-                "integration": [clean],
-            }),
-        )
-        .await
-        {
-            if let Some(obj) = res.get("resources").and_then(|v| v.as_object()) {
-                let prefix = format!("component.{clean}.config.");
-                for (k, v) in obj {
-                    if let Some(short) = k.strip_prefix(&prefix) {
-                        merged.insert(short.to_string(), v.clone());
+        for cat in ["config", "selector"] {
+            if let Ok(res) = ha_ws_rpc(
+                base,
+                token,
+                json!({
+                    "type": "frontend/get_translations",
+                    "language": lang,
+                    "category": cat,
+                    "integration": [clean],
+                }),
+            )
+            .await
+            {
+                if let Some(obj) = res.get("resources").and_then(|v| v.as_object()) {
+                    let prefix = format!("component.{clean}.{cat}.");
+                    for (k, v) in obj {
+                        if let Some(short) = k.strip_prefix(&prefix) {
+                            let key = if cat == "selector" {
+                                format!("selector.{short}")
+                            } else {
+                                short.to_string()
+                            };
+                            merged.insert(key, v.clone());
+                        }
                     }
                 }
             }

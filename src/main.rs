@@ -275,6 +275,7 @@ async fn main() {
         .route("/api/homes/{id}/ha/integrations/{entry_id}", delete(api_home_ha_delete_integration))
         .route("/api/homes/{id}/ha/import/preview", post(api_home_ha_import_preview).layer(DefaultBodyLimit::max(64 * 1024 * 1024)))
         .route("/api/homes/{id}/ha/import/apply", post(api_home_ha_import_apply).layer(DefaultBodyLimit::max(16 * 1024 * 1024)))
+        .route("/auth/external/callback", get(api_ha_oauth_callback))
         .route("/api/homes/{id}/members", get(api_list_home_members).post(api_add_home_member))
         .route("/api/homes/{id}/members/{email}", axum::routing::put(api_update_home_member).delete(api_remove_home_member))
         .route("/api/homes/{id}/invites", post(api_create_invite))
@@ -1819,4 +1820,33 @@ async fn api_home_ha_import_apply(
         "total_imported": imported.len(),
         "imported": imported,
     })))
+}
+
+
+async fn api_ha_oauth_callback(
+    State(st): State<Arc<AppState>>,
+    axum::extract::RawQuery(raw_q): axum::extract::RawQuery,
+) -> impl IntoResponse {
+    let sec = st.secrets.read().await.clone();
+    let base = if sec.ha_internal_url.trim().is_empty() { "http://127.0.0.1:8123".to_string() } else { sec.ha_internal_url.trim().to_string() };
+    let qs = raw_q.unwrap_or_default();
+    let target = if qs.is_empty() {
+        format!("{}/auth/external/callback", base.trim_end_matches('/'))
+    } else {
+        format!("{}/auth/external/callback?{qs}", base.trim_end_matches('/'))
+    };
+    let ok = st
+        .http
+        .get(&target)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false);
+    let html = if ok {
+        r#"<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>Dari · Connexion réussie</title><style>body{background:#0c0c0d;color:#f3f2ee;font-family:system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;text-align:center}div{max-width:360px;padding:28px;border:1px solid #242427;border-radius:16px;background:#141416}h2{margin:0 0 8px;font-size:18px}p{margin:0;color:#b3b1aa;font-size:14px}</style></head><body><div><h2>Autorisation reçue ✓</h2><p>Vous pouvez fermer cet onglet et revenir sur Dari.</p></div><script>setTimeout(()=>window.close(),1400)</script></body></html>"#
+    } else {
+        r#"<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>Dari · Erreur OAuth</title><style>body{background:#0c0c0d;color:#f3f2ee;font-family:system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;text-align:center}div{max-width:380px;padding:28px;border:1px solid #242427;border-radius:16px;background:#141416}h2{margin:0 0 8px;font-size:18px;color:#ff6b3d}p{margin:0;color:#b3b1aa;font-size:14px}</style></head><body><div><h2>Callback OAuth incomplet</h2><p>Retournez sur Dari et réessayez la connexion.</p></div></body></html>"#
+    };
+    (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")], html)
 }

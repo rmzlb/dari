@@ -1,15 +1,35 @@
-/* Home Assistant native French config flow wizard: form, menu, progress, external OAuth & 2FA. */
+/* Home Assistant 1:1 native French config flow wizard:
+   form, menu (+ descriptions), progress, external OAuth, create_entry success, abort,
+   inline field errors, expandable sections, local QR codes (Tuya/Matter), multi-select,
+   radio list, password reveal, number units, and official FR selector translations. */
+import QRCode from "qrcode";
 import { getJSON, homeApi, send } from "./api";
 import { esc, ic } from "./ui";
+
+interface SelectorDef {
+  text?: { type?: string; multiline?: boolean; suffix?: string } | null;
+  select?: { options?: unknown; multiple?: boolean; mode?: string; translation_key?: string } | null;
+  number?: { min?: number; max?: number; step?: number; unit_of_measurement?: string; mode?: string } | null;
+  boolean?: Record<string, unknown> | null;
+  qr_code?: { data?: string; scale?: number; error_correction_level?: string } | null;
+  constant?: { value?: unknown; label?: string } | null;
+  country?: Record<string, unknown> | null;
+  language?: Record<string, unknown> | null;
+}
 
 interface FlowField {
   name: string;
   type?: string;
   required?: boolean;
+  optional?: boolean;
   default?: unknown;
   options?: unknown;
-  selector?: Record<string, { type?: string; options?: unknown; multiple?: boolean } | null>;
+  schema?: FlowField[];
+  expanded?: boolean;
+  selector?: SelectorDef;
   description?: { suggested_value?: unknown };
+  valueMin?: number;
+  valueMax?: number;
 }
 
 interface FlowStep {
@@ -17,6 +37,8 @@ interface FlowStep {
   flow_id?: string;
   step_id?: string;
   handler?: string;
+  title?: string;
+  last_step?: boolean | null;
   data_schema?: FlowField[];
   errors?: Record<string, string> | null;
   description_placeholders?: Record<string, string> | null;
@@ -29,7 +51,9 @@ interface FlowStep {
 const FALLBACK_LABELS: Record<string, string> = {
   username: "Identifiant", password: "Mot de passe", email: "Email", host: "Adresse IP ou hôte",
   port: "Port", pin: "Code PIN", code: "Code", api_key: "Clé API", token: "Jeton",
-  name: "Nom", region: "Région", country: "Pays",
+  name: "Nom", region: "Région", country: "Pays", hub: "Passerelle",
+  client_id: "ID client", client_secret: "Secret client", project_id: "ID du projet Cloud",
+  user_code: "Code utilisateur",
 };
 
 const FALLBACK_REASONS: Record<string, string> = {
@@ -38,20 +62,27 @@ const FALLBACK_REASONS: Record<string, string> = {
   timeout_connect: "Délai de connexion dépassé", already_configured: "Déjà connecté sur cette maison",
   already_in_progress: "Configuration déjà en cours", no_devices_found: "Aucun appareil détecté sur le réseau",
   single_instance_allowed: "Une seule connexion autorisée pour ce service",
+  missing_credentials: "Identifiants d’application requis",
 };
 
-type Kind = "select" | "boolean" | "number" | "secret" | "text";
+type Kind = "qr" | "expandable" | "constant" | "multiselect" | "radiolist" | "select" | "boolean" | "number" | "textarea" | "secret" | "text";
 
 function kindOf(f: FlowField): Kind {
+  if (f.type === "expandable" && Array.isArray(f.schema)) return "expandable";
   const sel = f.selector ?? {};
+  if ("qr_code" in sel) return "qr";
+  if ("constant" in sel || f.type === "constant") return "constant";
+  if (f.type === "multi_select" || sel.select?.multiple) return "multiselect";
+  if (sel.select?.mode === "list") return "radiolist";
   if (f.type === "select" || "select" in sel) return "select";
   if (f.type === "boolean" || "boolean" in sel) return "boolean";
   if (f.type === "integer" || f.type === "float" || "number" in sel) return "number";
-  if (sel.text?.type === "password" || /pass|token|secret|key|pin/i.test(f.name)) return "secret";
+  if (sel.text?.multiline) return "textarea";
+  if (sel.text?.type === "password" || /pass|token|secret|api_key|pin/i.test(f.name)) return "secret";
   return "text";
 }
 
-function optionsOf(f: FlowField): [string, string][] {
+function rawOptionsOf(f: FlowField): [string, string][] {
   const raw = f.selector?.select?.options ?? f.options;
   if (Array.isArray(raw)) {
     return raw.map((o): [string, string] => {
@@ -68,7 +99,7 @@ function optionsOf(f: FlowField): [string, string][] {
     : [];
 }
 
-/** Substitute HA {placeholder} tokens and render basic markdown links/bold safely. */
+/** Substitute HA {placeholder} tokens and render markdown lists, links, bold, italic, code safely. */
 function renderHaText(raw: string, placeholders?: Record<string, string> | null): string {
   let s = raw;
   if (placeholders) {
@@ -77,29 +108,41 @@ function renderHaText(raw: string, placeholders?: Record<string, string> | null)
     }
   }
   let idx = 0;
-  const escaped = esc(s)
+  const lines = esc(s)
     .split("\n")
     .map((line) => {
       const m = line.match(/^\s*\d+\.\s+(.*)$/);
-      if (m) { idx += 1; return `<b>${idx}.</b> ${m[1]}`; }
+      if (m) { idx += 1; return `<span class="fl-li"><b>${idx}.</b> ${m[1]}</span>`; }
+      const b = line.match(/^\s*[-*]\s+(.*)$/);
+      if (b) { idx = 0; return `<span class="fl-li">• ${b[1]}</span>`; }
       if (line.trim() === "") idx = 0;
       return line;
-    })
-    .join("\n");
-  return escaped
+    });
+  return lines
+    .join("\n")
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener" class="fl-link">$1 ↗</a>')
     .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
     .replace(/\*([^*\n]+)\*/g, "<em>$1</em>")
-    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/`([^`]+)`/g, '<code class="fl-code">$1</code>')
     .replace(/\n/g, "<br/>");
 }
 
 function collect(box: HTMLElement): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  box.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-fl]").forEach((el) => {
+  // Standard inputs, selects, textareas
+  box.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>("[data-fl]").forEach((el) => {
     const k = el.dataset.fl!, kind = el.dataset.k;
     if (kind === "boolean") out[k] = (el as HTMLInputElement).checked;
-    else if (el.value !== "") out[k] = kind === "number" ? Number(el.value) : el.value;
+    else if (kind === "constant") out[k] = el.value === "true" ? true : el.value === "false" ? false : el.value;
+    else if (kind === "radiolist") {
+      if ((el as HTMLInputElement).checked) out[k] = el.value;
+    } else if (kind === "multiselect") {
+      const arr = (out[k] as string[] | undefined) ?? [];
+      if ((el as HTMLInputElement).checked) arr.push(el.value);
+      out[k] = arr;
+    } else if (el.value !== "") {
+      out[k] = kind === "number" ? Number(el.value) : el.value;
+    }
   });
   return out;
 }
@@ -112,6 +155,7 @@ export class HaFlow {
   private title = "";
   private tr: Record<string, string> = {};
   private pollTimer: number | null = null;
+  private stepNum = 0;
 
   constructor(private homeId: string, private onDone: () => void) {
     this.dlg = document.createElement("dialog");
@@ -146,7 +190,8 @@ export class HaFlow {
     this.domain = domain || handler;
     this.title = title;
     this.tr = {};
-    this.paint(title, '<div class="fl-load"><span class="fl-spin"></span><span>Préparation de l’assistant officiel…</span></div>', "");
+    this.stepNum = 0;
+    this.paint(title, '<div class="fl-load"><span class="fl-spin"></span><span>Préparation de l’assistant Home Assistant…</span></div>', "");
     if (!this.dlg.open) this.dlg.showModal();
 
     const [trData, r] = await Promise.all([
@@ -171,13 +216,23 @@ export class HaFlow {
     const sid = step.step_id ?? "user";
     const stepTitle = this.t(`step.${sid}.title`) ?? this.title;
     const rawDesc = this.t(`step.${sid}.description`);
-    const descHtml = rawDesc ? `<p class="fl-desc">${renderHaText(rawDesc, step.description_placeholders)}</p>` : "";
+    const descHtml = rawDesc ? `<div class="fl-desc">${renderHaText(rawDesc, step.description_placeholders)}</div>` : "";
 
     if (step.type === "create_entry") {
       this.flowId = "";
-      this.dlg.close();
       this.onDone();
-      return;
+      const createdTitle = step.title || this.title;
+      return this.paint(
+        "Connexion réussie",
+        `<div class="fl-ok-box">
+          <span class="fl-ok-ico">${ic("check", 22)}</span>
+          <div>
+            <b>${esc(createdTitle)}</b>
+            <p>Intégration ajoutée au moteur Home Assistant et isolée sur cette maison. Vos équipements apparaissent maintenant dans Domotique.</p>
+          </div>
+        </div>`,
+        '<button type="button" class="btn pri" data-fl-close>Terminer</button>',
+      );
     }
 
     if (step.type === "abort") {
@@ -194,17 +249,17 @@ export class HaFlow {
       const url = step.url ?? "";
       this.paint(
         stepTitle,
-        `${descHtml || '<p class="fl-desc">Ce fabricant utilise une connexion sécurisée externe (OAuth). Autorisez l’accès dans le nouvel onglet, puis revenez ici.</p>'}
-         <a class="btn pri fl-ext" href="${esc(url)}" target="_blank" rel="noopener">Se connecter chez ${esc(this.title)} ↗</a>
-         <div class="fl-load" style="margin-top:10px"><span class="fl-spin"></span><span>En attente de validation…</span></div>`,
+        `${descHtml || '<p class="fl-desc">Ce fabricant utilise une authentification OAuth sécurisée. Autorisez l’accès dans le nouvel onglet : Dari détectera automatiquement la validation.</p>'}
+         <a class="btn pri fl-ext" href="${esc(url)}" target="_blank" rel="noopener">Ouvrir la connexion ${esc(this.title)} ↗</a>
+         <div class="fl-load" style="margin-top:8px"><span class="fl-spin"></span><span>En attente du retour OAuth…</span></div>`,
         '<button type="button" class="btn" data-fl-close>Annuler</button>',
       );
       this.schedulePoll();
       return;
     }
 
-    if (step.type === "progress") {
-      const pTxt = (step.progress_action && this.t(`progress.${step.progress_action}`)) ?? "Connexion en cours…";
+    if (step.type === "progress" || step.type === "show_progress") {
+      const pTxt = (step.progress_action && this.t(`progress.${step.progress_action}`)) ?? "Opération en cours…";
       this.paint(
         stepTitle,
         `${descHtml}<div class="fl-load"><span class="fl-spin"></span><span>${renderHaText(pTxt, step.description_placeholders)}</span></div>`,
@@ -222,7 +277,13 @@ export class HaFlow {
         ? Object.entries(rawOpts).map(([id, lbl]) => [id, this.t(`step.${sid}.menu_options.${id}`) ?? String(lbl)])
         : [];
       const listHtml = entries
-        .map(([id, lbl]) => `<button type="button" class="fl-menu-item" data-fl-menu="${esc(id)}"><span>${esc(lbl)}</span>${ic("chevR", 15)}</button>`)
+        .map(([id, lbl]) => {
+          const sub = this.t(`step.${sid}.menu_option_descriptions.${id}`);
+          return `<button type="button" class="fl-menu-item" data-fl-menu="${esc(id)}">
+            <span class="fl-menu-txt"><b>${esc(lbl)}</b>${sub ? `<small>${renderHaText(sub, step.description_placeholders)}</small>` : ""}</span>
+            ${ic("chevR", 15)}
+          </button>`;
+        })
         .join("");
       return this.paint(
         stepTitle,
@@ -231,43 +292,163 @@ export class HaFlow {
       );
     }
 
-    // Standard "form" step
-    const errs = step.errors ? Object.entries(step.errors) : [];
-    const errHtml = errs.length
-      ? `<p class="fl-err">${ic("alert", 15)}<span>${errs.map(([, code]) => esc(this.t(`error.${code}`) ?? FALLBACK_REASONS[code] ?? code.replace(/_/g, " "))).join(" · ")}</span></p>`
+    // Standard "form" step (1:1 Home Assistant parity)
+    this.stepNum += 1;
+    const errsMap = step.errors ?? {};
+    const fieldNames = new Set<string>();
+    const collectNames = (list: FlowField[]) => {
+      for (const f of list) {
+        fieldNames.add(f.name);
+        if (f.schema) collectNames(f.schema);
+      }
+    };
+    collectNames(step.data_schema ?? []);
+
+    // Top banner errors: "base" or any error not bound to a visible field
+    const topErrs = Object.entries(errsMap)
+      .filter(([k]) => k === "base" || !fieldNames.has(k))
+      .map(([, code]) => this.t(`error.${code}`) ?? FALLBACK_REASONS[code] ?? code.replace(/_/g, " "));
+    const errHtml = topErrs.length
+      ? `<p class="fl-err">${ic("alert", 15)}<span>${topErrs.map((m) => renderHaText(m, step.description_placeholders)).join(" · ")}</span></p>`
       : "";
 
-    const fields = (step.data_schema ?? []).map((f) => this.fieldHtml(sid, f)).join("");
-    const body = `${descHtml}${errHtml}<div class="fl-fields">${fields || '<p class="fl-desc">Cliquez sur Valider pour finaliser la connexion.</p>'}</div>`;
-    const submitLabel = sid === "2fa" ? "Valider le code 2FA" : "Continuer →";
+    const schema = step.data_schema ?? [];
+    const fields = schema.map((f) => this.fieldHtml(sid, f, errsMap, step.description_placeholders)).join("");
+    const emptyHint = !fields && !descHtml
+      ? `<p class="fl-desc">${step.last_step === false ? "Cliquez sur Suivant pour continuer." : "Cliquez sur Valider pour finaliser la connexion."}</p>`
+      : "";
+
+    const body = `${errHtml}${descHtml}${fields ? `<div class="fl-fields">${fields}</div>` : emptyHint}`;
+    const submitLabel =
+      this.t(`step.${sid}.submit`)
+      ?? (sid === "2fa" ? "Valider le code 2FA" : step.last_step === false ? "Suivant →" : "Valider");
+
     this.paint(
       stepTitle,
       body,
-      `<button type="button" class="btn" data-fl-close>Annuler</button><button type="button" class="btn pri" data-fl-submit>${submitLabel}</button>`,
+      `<button type="button" class="btn" data-fl-close>Annuler</button><button type="button" class="btn pri" data-fl-submit>${esc(submitLabel)}</button>`,
     );
-    this.dlg.querySelector<HTMLInputElement>("input:not([type=checkbox]), select")?.focus();
+
+    // Render any client-side QR codes (e.g. Tuya / Matter) with zero external leaks
+    this.dlg.querySelectorAll<HTMLElement>("[data-qr-data]").forEach((el) => {
+      const qrData = el.dataset.qrData;
+      if (!qrData) return;
+      void QRCode.toString(qrData, { type: "svg", margin: 1, width: 184, color: { dark: "#121211", light: "#ffffff" } })
+        .then((svg) => { el.innerHTML = svg; })
+        .catch(() => { el.textContent = qrData; });
+    });
+
+    this.dlg.querySelector<HTMLInputElement>("input:not([type=checkbox]):not([type=radio]):not([type=hidden]), select, textarea")?.focus();
   }
 
-  private fieldHtml(sid: string, f: FlowField): string {
+  private translateOption(f: FlowField, val: string, fallback: string): string {
+    const tk = f.selector?.select?.translation_key;
+    if (tk) {
+      const tr = this.t(`selector.${tk}.options.${val}`);
+      if (tr) return tr;
+    }
+    return fallback;
+  }
+
+  private fieldHtml(
+    sid: string,
+    f: FlowField,
+    errsMap: Record<string, string>,
+    placeholders?: Record<string, string> | null,
+  ): string {
     const kind = kindOf(f);
-    const def = String(f.default ?? f.description?.suggested_value ?? "");
     const name = esc(f.name);
-    const labelTxt = this.t(`step.${sid}.data.${f.name}`) ?? FALLBACK_LABELS[f.name] ?? f.name.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
+    const rawDef = f.default ?? f.description?.suggested_value;
+    const def = rawDef == null ? "" : String(rawDef);
+    const labelTxt =
+      this.t(`step.${sid}.data.${f.name}`)
+      ?? this.t(`step.${sid}.sections.${f.name}.name`)
+      ?? FALLBACK_LABELS[f.name]
+      ?? f.name.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
     const hintTxt = this.t(`step.${sid}.data_description.${f.name}`);
-    const hintHtml = hintTxt ? `<small class="fl-hint">${renderHaText(hintTxt)}</small>` : "";
+    const hintHtml = hintTxt ? `<small class="fl-hint">${renderHaText(hintTxt, placeholders)}</small>` : "";
     const reqMark = f.required ? ' <em class="fl-req">*</em>' : "";
+    const errCode = errsMap[f.name];
+    const errMsg = errCode ? (this.t(`error.${errCode}`) ?? FALLBACK_REASONS[errCode] ?? errCode.replace(/_/g, " ")) : "";
+    const errCls = errMsg ? " is-err" : "";
+    const fieldErr = errMsg ? `<small class="fl-ferr">${esc(errMsg)}</small>` : "";
+
+    if (kind === "expandable") {
+      const inner = (f.schema ?? []).map((sf) => this.fieldHtml(sid, sf, errsMap, placeholders)).join("");
+      const secDesc = this.t(`step.${sid}.sections.${f.name}.description`);
+      return `<details class="fl-exp"${f.expanded ? " open" : ""}>
+        <summary>${esc(labelTxt)}</summary>
+        ${secDesc ? `<small class="fl-hint">${renderHaText(secDesc, placeholders)}</small>` : ""}
+        <div class="fl-fields">${inner}</div>
+      </details>`;
+    }
+
+    if (kind === "qr") {
+      const data = f.selector?.qr_code?.data ?? def;
+      return `<div class="fl-qr-wrap">
+        <div class="fl-qr" data-qr-data="${esc(data)}">Génération du QR code…</div>
+        ${hintHtml}
+      </div>`;
+    }
+
+    if (kind === "constant") {
+      const val = String(f.selector?.constant?.value ?? def);
+      return `<input type="hidden" data-fl="${name}" data-k="constant" value="${esc(val)}" />`;
+    }
 
     if (kind === "boolean") {
-      return `<label class="fl-chk"><input type="checkbox" data-fl="${name}" data-k="boolean" ${def === "true" ? "checked" : ""} /><span>${esc(labelTxt)}${hintHtml}</span></label>`;
+      const checked = rawDef === true || def === "true";
+      return `<label class="fl-chk${errCls}"><input type="checkbox" data-fl="${name}" data-k="boolean" ${checked ? "checked" : ""} /><span><b>${esc(labelTxt)}</b>${hintHtml}${fieldErr}</span></label>`;
     }
-    if (kind === "select") {
-      const opts = optionsOf(f)
-        .map(([v, l]) => `<option value="${esc(v)}" ${v === def ? "selected" : ""}>${esc(l)}</option>`)
+
+    if (kind === "multiselect") {
+      const selected = new Set(Array.isArray(rawDef) ? rawDef.map(String) : []);
+      const items = rawOptionsOf(f)
+        .map(([v, l]) => `<label class="fl-chk"><input type="checkbox" data-fl="${name}" data-k="multiselect" value="${esc(v)}" ${selected.has(v) ? "checked" : ""} /><span>${esc(this.translateOption(f, v, l))}</span></label>`)
         .join("");
-      return `<label class="fl-fld"><span>${esc(labelTxt)}${reqMark}</span><select data-fl="${name}" data-k="select">${opts}</select>${hintHtml}</label>`;
+      return `<div class="fl-fld${errCls}"><span>${esc(labelTxt)}${reqMark}</span><div class="fl-multi">${items}</div>${hintHtml}${fieldErr}</div>`;
     }
-    const type = kind === "secret" ? "password" : kind === "number" ? "number" : "text";
-    return `<label class="fl-fld"><span>${esc(labelTxt)}${reqMark}</span><input type="${type}" data-fl="${name}" data-k="${kind}" value="${esc(def)}" autocomplete="off" spellcheck="false" />${hintHtml}</label>`;
+
+    if (kind === "radiolist") {
+      const items = rawOptionsOf(f)
+        .map(([v, l], i) => `<label class="fl-radio"><input type="radio" name="flr_${name}" data-fl="${name}" data-k="radiolist" value="${esc(v)}" ${v === def || (!def && i === 0) ? "checked" : ""} /><span>${esc(this.translateOption(f, v, l))}</span></label>`)
+        .join("");
+      return `<div class="fl-fld${errCls}"><span>${esc(labelTxt)}${reqMark}</span><div class="fl-radios">${items}</div>${hintHtml}${fieldErr}</div>`;
+    }
+
+    if (kind === "select") {
+      const opts = rawOptionsOf(f)
+        .map(([v, l]) => `<option value="${esc(v)}" ${v === def ? "selected" : ""}>${esc(this.translateOption(f, v, l))}</option>`)
+        .join("");
+      return `<label class="fl-fld${errCls}"><span>${esc(labelTxt)}${reqMark}</span><select data-fl="${name}" data-k="select">${opts}</select>${hintHtml}${fieldErr}</label>`;
+    }
+
+    if (kind === "textarea") {
+      return `<label class="fl-fld${errCls}"><span>${esc(labelTxt)}${reqMark}</span><textarea rows="4" data-fl="${name}" data-k="text" autocomplete="off" spellcheck="false">${esc(def)}</textarea>${hintHtml}${fieldErr}</label>`;
+    }
+
+    if (kind === "secret") {
+      return `<label class="fl-fld${errCls}"><span>${esc(labelTxt)}${reqMark}</span>
+        <span class="fl-pw-wrap">
+          <input type="password" data-fl="${name}" data-k="secret" value="${esc(def)}" autocomplete="off" spellcheck="false" />
+          <button type="button" class="fl-eye" data-fl-eye aria-label="Afficher ou masquer">👁</button>
+        </span>
+        ${hintHtml}${fieldErr}</label>`;
+    }
+
+    if (kind === "number") {
+      const n = f.selector?.number;
+      const minA = (n?.min ?? f.valueMin) != null ? ` min="${n?.min ?? f.valueMin}"` : "";
+      const maxA = (n?.max ?? f.valueMax) != null ? ` max="${n?.max ?? f.valueMax}"` : "";
+      const stepA = n?.step != null ? ` step="${n.step}"` : f.type === "float" ? ' step="any"' : "";
+      const unit = n?.unit_of_measurement ? `<span class="fl-unit">${esc(n.unit_of_measurement)}</span>` : "";
+      return `<label class="fl-fld${errCls}"><span>${esc(labelTxt)}${reqMark}</span>
+        <span class="fl-num-wrap"><input type="number" data-fl="${name}" data-k="number" value="${esc(def)}"${minA}${maxA}${stepA} />${unit}</span>
+        ${hintHtml}${fieldErr}</label>`;
+    }
+
+    const smartDef = def || (f.selector?.country ? "FR" : f.selector?.language ? "fr" : "");
+    return `<label class="fl-fld${errCls}"><span>${esc(labelTxt)}${reqMark}</span><input type="text" data-fl="${name}" data-k="text" value="${esc(smartDef)}" autocomplete="off" spellcheck="false" />${hintHtml}${fieldErr}</label>`;
   }
 
   private schedulePoll(): void {
@@ -278,17 +459,20 @@ export class HaFlow {
       const d = await getJSON<FlowStep>(homeApi(this.homeId, `/ha/flow/${encodeURIComponent(this.flowId)}`));
       if (d && d.type) this.renderStep(d);
       else this.schedulePoll();
-    }, 1800);
+    }, 1500);
   }
 
   private paint(stepTitle: string, body: string, foot: string): void {
     const icon = `https://brands.home-assistant.io/_/${encodeURIComponent(this.domain)}/icon.png`;
     this.dlg.innerHTML = `
       <div class="fl-head">
-        <span class="fl-logo"><img src="${icon}" alt="" onerror="this.style.display='none'" /><span>${esc(this.title.slice(0, 1).toUpperCase())}</span></span>
+        <span class="fl-logo">
+          <img src="${icon}" alt="" onload="if(this.nextElementSibling)this.nextElementSibling.style.display='none'" onerror="this.style.display='none'" />
+          <span>${esc(this.title.slice(0, 1).toUpperCase())}</span>
+        </span>
         <div class="fl-titles">
           <h3>${esc(stepTitle)}</h3>
-          <small>${esc(this.title)} · assistant Home Assistant intégré</small>
+          <small>${esc(this.title)} · assistant Home Assistant</small>
         </div>
         <button type="button" class="ibtn" data-fl-close aria-label="Fermer">${ic("x", 15)}</button>
       </div>
@@ -309,6 +493,16 @@ export class HaFlow {
   private onClick = (e: Event) => {
     const t = e.target as HTMLElement;
     if (t.closest("[data-fl-close]")) { this.dlg.close(); return; }
+    const eye = t.closest<HTMLButtonElement>("[data-fl-eye]");
+    if (eye) {
+      const inp = eye.previousElementSibling as HTMLInputElement | null;
+      if (inp) {
+        const show = inp.type === "password";
+        inp.type = show ? "text" : "password";
+        eye.classList.toggle("on", show);
+      }
+      return;
+    }
     const menuBtn = t.closest<HTMLButtonElement>("[data-fl-menu]");
     if (menuBtn && this.flowId) {
       menuBtn.disabled = true;
@@ -324,7 +518,7 @@ export class HaFlow {
   private async submit(payload: Record<string, unknown>, btn: HTMLButtonElement): Promise<void> {
     btn.disabled = true;
     const prevTxt = btn.textContent;
-    btn.textContent = "Connexion…";
+    btn.textContent = "En cours…";
     const r = await send<FlowStep>("POST", homeApi(this.homeId, `/ha/flow/${encodeURIComponent(this.flowId)}`), payload);
     if (!r.ok || !r.data) {
       btn.disabled = false;

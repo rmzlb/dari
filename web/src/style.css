@@ -674,3 +674,33 @@ details.zone > :not(summary) { padding: 0 16px 16px; }
 .ha-adv { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
 .ha-adv summary { cursor: pointer; font-size: 12px; color: var(--ink3); user-select: none; }
 .ha-adv[open] summary { margin-bottom: 10px; color: var(--ink); }
+
+/* HA 1:1 Config Flow additions (success, QR, expandable, inline errors, password toggle, radio/multi) */
+.fl-li { display: inline-block; padding-left: 2px; margin: 2px 0; }
+.fl-code { font-family: var(--fm); font-size: 11.5px; padding: 1px 5px; border-radius: 5px; background: var(--tip); border: 1px solid var(--zline); color: var(--ink); }
+.fl-ok-box { display: flex; align-items: flex-start; gap: 14px; padding: 14px; border-radius: 12px; border: 1px solid color-mix(in oklab, var(--ok) 40%, var(--zline)); background: color-mix(in oklab, var(--ok) 9%, var(--zone)); }
+.fl-ok-ico { width: 38px; height: 38px; border-radius: 999px; background: color-mix(in oklab, var(--ok) 20%, var(--bg)); color: var(--ok); display: grid; place-items: center; flex-shrink: 0; }
+.fl-ok-box b { display: block; font-size: 14.5px; margin-bottom: 4px; color: var(--ink); }
+.fl-ok-box p { margin: 0; font-size: 12.5px; color: var(--ink2); line-height: 1.45; }
+.fl-menu-txt { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.fl-menu-txt b { font-size: 13px; font-weight: 500; }
+.fl-menu-txt small { font-size: 11.5px; color: var(--ink3); font-weight: 400; line-height: 1.35; }
+.fl-fld.is-err input, .fl-fld.is-err select, .fl-fld.is-err textarea { border-color: var(--alert); }
+.fl-ferr { font-size: 11.5px; color: var(--alert); }
+.fl-fld textarea { width: 100%; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--zline); background: var(--bg); color: var(--ink); font: 400 13px/1.45 var(--fm); resize: vertical; }
+.fl-fld textarea:focus { outline: none; border-color: var(--ink3); }
+.fl-pw-wrap, .fl-num-wrap { position: relative; display: flex; align-items: center; }
+.fl-pw-wrap input { padding-right: 38px; }
+.fl-eye { position: absolute; right: 6px; width: 28px; height: 28px; border-radius: 7px; display: grid; place-items: center; color: var(--ink3); font-size: 14px; opacity: 0.7; }
+.fl-eye:hover, .fl-eye.on { opacity: 1; background: var(--tip); }
+.fl-unit { position: absolute; right: 10px; font-family: var(--fm); font-size: 11.5px; color: var(--ink3); pointer-events: none; }
+.fl-exp { border: 1px solid var(--zline); border-radius: 10px; padding: 10px 12px; background: var(--bg); }
+.fl-exp summary { cursor: pointer; font-size: 12.5px; font-weight: 500; color: var(--ink2); user-select: none; }
+.fl-exp[open] summary { margin-bottom: 10px; color: var(--ink); }
+.fl-qr-wrap { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 10px 0; }
+.fl-qr { padding: 10px; border-radius: 12px; background: #fff; display: inline-flex; box-shadow: 0 4px 18px rgba(0,0,0,0.35); }
+.fl-qr svg { display: block; width: 184px; height: 184px; }
+.fl-radios, .fl-multi { display: flex; flex-direction: column; gap: 6px; }
+.fl-radio { display: flex; align-items: center; gap: 9px; padding: 8px 10px; border-radius: 9px; border: 1px solid var(--zline); background: var(--bg); cursor: pointer; font-size: 13px; color: var(--ink); }
+.fl-radio:hover { background: var(--tip); }
+.fl-radio input { width: 16px; height: 16px; accent-color: var(--ink); }
