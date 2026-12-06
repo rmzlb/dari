@@ -10,6 +10,7 @@ mod energy;
 mod cameras;
 mod freebox;
 mod geo;
+mod geg;
 mod ha;
 mod habits;
 mod homes;
@@ -287,6 +288,7 @@ async fn main() {
         .route("/api/homes/{id}/energy/summary", get(api_energy_summary))
         .route("/api/homes/{id}/energy/series", get(api_energy_series))
         .route("/api/homes/{id}/energy/compare", get(api_energy_compare))
+        .route("/api/homes/{id}/energy/geg-periods", get(api_geg_periods).post(api_import_geg_periods))
         .route("/api/homes/{id}/energy/insights", get(api_insights::insights))
         .route("/api/homes/{id}/energy/loads", get(api_insights::loads))
         .route("/api/homes/{id}/energy/episodes/{start}", axum::routing::put(api_insights::label_episode))
@@ -1464,6 +1466,35 @@ fn energy_unavailable() -> Response {
 
 fn parse_day(s: &str) -> Result<chrono::NaiveDate, ApiError> {
     chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| api_err(StatusCode::BAD_REQUEST, "Date attendue au format AAAA-MM-JJ."))
+}
+
+async fn api_geg_periods(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<geg::Period>>, ApiError> {
+    let _ = energy_access(&st, &headers, &id)?;
+    st.db.geg_periods(&id)
+        .map(Json)
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "Lecture des relevés impossible."))
+}
+
+async fn api_import_geg_periods(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<geg::ImportRequest>,
+) -> Result<Json<Vec<geg::Period>>, ApiError> {
+    manage_guard(&st, &headers, &id)?;
+    let periods = req.into_periods().map_err(|err| api_err(StatusCode::BAD_REQUEST, &err))?;
+    let imported = st.db.import_geg_periods(&id, &periods)
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "Import des relevés impossible."))?;
+    if !imported {
+        return Err(api_err(StatusCode::CONFLICT, "Les périodes chevauchent des relevés existants ou le logement a été supprimé."));
+    }
+    st.db.geg_periods(&id)
+        .map(Json)
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "Lecture des relevés impossible."))
 }
 
 async fn api_energy_summary(

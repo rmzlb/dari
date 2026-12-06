@@ -291,6 +291,13 @@ impl Db {
                 added_at INTEGER NOT NULL,
                 PRIMARY KEY (home_id, email)
             );
+            CREATE TABLE IF NOT EXISTS geg_periods (
+                home_id TEXT NOT NULL,
+                start_date TEXT NOT NULL,
+                end_date TEXT NOT NULL,
+                consumption_kwh REAL NOT NULL,
+                PRIMARY KEY (home_id, start_date, end_date)
+            );
             CREATE TABLE IF NOT EXISTS home_invites (
                 token TEXT PRIMARY KEY,
                 home_id TEXT NOT NULL,
@@ -1435,10 +1442,61 @@ impl Db {
     }
 
     pub fn delete_home(&self, id: &str) -> rusqlite::Result<()> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM home_members WHERE home_id = ?1", params![id])?;
+        tx.execute("DELETE FROM geg_periods WHERE home_id = ?1", params![id])?;
+        tx.execute("DELETE FROM homes WHERE id = ?1", params![id])?;
+        tx.commit()
+    }
+
+    pub fn geg_periods(&self, home_id: &str) -> rusqlite::Result<Vec<crate::geg::Period>> {
         let c = self.conn.lock().unwrap();
-        c.execute("DELETE FROM home_members WHERE home_id = ?1", params![id])?;
-        c.execute("DELETE FROM homes WHERE id = ?1", params![id])?;
-        Ok(())
+        let mut stmt = c.prepare(
+            "SELECT start_date, end_date, consumption_kwh FROM geg_periods
+             WHERE home_id = ?1 ORDER BY end_date DESC",
+        )?;
+        let rows = stmt.query_map(params![home_id], |row| {
+            Ok(crate::geg::Period {
+                start_date: row.get(0)?,
+                end_date: row.get(1)?,
+                consumption_kwh: row.get(2)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn import_geg_periods(&self, home_id: &str, periods: &[crate::geg::Period]) -> rusqlite::Result<bool> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM homes WHERE id = ?1)",
+            params![home_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(false);
+        }
+        {
+            let mut overlap = tx.prepare(
+                "SELECT EXISTS(SELECT 1 FROM geg_periods WHERE home_id = ?1
+                 AND start_date < ?3 AND end_date > ?2
+                 AND (start_date <> ?2 OR end_date <> ?3))",
+            )?;
+            let mut upsert = tx.prepare(
+                "INSERT INTO geg_periods (home_id, start_date, end_date, consumption_kwh)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(home_id, start_date, end_date) DO UPDATE SET consumption_kwh = excluded.consumption_kwh",
+            )?;
+            for period in periods {
+                if overlap.query_row(params![home_id, period.start_date, period.end_date], |row| row.get::<_, bool>(0))? {
+                    return Ok(false);
+                }
+                upsert.execute(params![home_id, period.start_date, period.end_date, period.consumption_kwh])?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn get_member_role(&self, home_id: &str, email: Option<&str>) -> Option<String> {

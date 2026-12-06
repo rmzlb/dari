@@ -1,5 +1,5 @@
 /* Energy page: live reading next to the twin, deviations vs last year, then history, comparator and detail. */
-import { getJSON, homeApi } from "./api";
+import { getJSON, homeApi, send } from "./api";
 import { Comparator } from "./compare";
 import { detailSkeleton, renderDetail } from "./energy-detail";
 import { sunPosition, type P3 } from "./geometry";
@@ -7,10 +7,13 @@ import { EPISODE_LABEL, HistoryExplorer, type HoverInfo } from "./history";
 import { activeHa, activeHome, activeWeather, canManage, isPrimary, loadHa, S, type Page, type Topic } from "./store";
 import { modelFromHome, Twin, type TwinConsumer } from "./twin";
 import type { Comparison, EnergySummary, LoadKey, LoadsReport, Metric, Unit } from "./types";
-import { ago, chip, dayMonth, delta, esc, eur, hm, ic, isoDay, kwh, nf } from "./ui";
+import { ago, chip, dayMonth, delta, esc, eur, hm, ic, isoDay, kwh, nf, say } from "./ui";
 
 const UNIT_CAP: Record<Unit, string> = { day: "Jour", week: "Semaine", month: "Mois", year: "Année" };
 const NIGHT: { alt: number; dir: P3 } = { alt: -90, dir: [0, 0, 1] };
+const GEG_DATE = new Intl.DateTimeFormat("fr-FR", { dateStyle: "medium", timeZone: "UTC" });
+const GEG_KWH = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 3 });
+type GegPeriod = { start_date: string; end_date: string; consumption_kwh: number };
 const LOAD_LABEL: Record<LoadKey, string> = {
   ev: "Recharge voiture", water: "Chauffe-eau", kettle: "Bouilloire", microwave: "Micro-ondes", cooking: "Plaques · four",
   washing: "Lave-linge · vaisselle", dryer: "Sèche-linge", heater: "Radiateur", ac: "Clim", unknown: "Non identifié",
@@ -55,6 +58,7 @@ export class EnergyPage implements Page {
   private hover: HoverInfo | null = null;
   private timers: number[] = [];
   private primary = true;
+  private latestGegPeriod: GegPeriod | null = null;
 
   mount(root: HTMLElement): void {
     this.root = root;
@@ -78,11 +82,19 @@ export class EnergyPage implements Page {
         ${this.primary ? `
         <div class="zone en-hist" data-b="hist"></div>
         <div class="zone en-cmp" data-b="cmp"></div>
-        <div class="en-detail" data-b="detail">${detailSkeleton()}</div>` : ""}
+        <div class="en-detail" data-b="detail">${detailSkeleton()}</div>` : `
+        <div class="zone en-hist" data-b="geg">
+          <div class="dt-h"><span class="cap">Relevés GEG · par période</span>
+            ${canManage() ? `<button type="button" class="btn sm" data-geg-pick>Importer le CSV</button>
+            <input type="file" accept=".csv,text/csv" data-geg-file hidden />` : ""}</div>
+          <div class="rows" data-geg-rows><span class="empty">Chargement…</span></div>
+          <span class="msg" role="status" data-geg-status></span>
+        </div>`}
       </section>`;
     this.twin = new Twin(root.querySelector<HTMLElement>('[data-b="twin"]')!);
     this.twin.setModel(modelFromHome(activeHome()));
     root.addEventListener("click", this.onClick);
+    root.addEventListener("change", this.onChange);
     if (this.primary) {
       const id = S.homeId;
       this.hist = new HistoryExplorer(root.querySelector<HTMLElement>('[data-b="hist"]')!, id, (h) => this.onHover(h), canManage());
@@ -94,6 +106,7 @@ export class EnergyPage implements Page {
       this.timers.push(window.setInterval(() => this.loadLoads(), 60_000));
     } else {
       this.timers.push(window.setInterval(() => loadHa(), 30_000));
+      void this.loadGegPeriods(S.homeId);
     }
     this.renderLive();
   }
@@ -112,6 +125,7 @@ export class EnergyPage implements Page {
     this.cmp?.destroy();
     this.twin = this.hist = this.cmp = null;
     this.root.removeEventListener("click", this.onClick);
+    this.root.removeEventListener("change", this.onChange);
   }
 
   private onClick = (e: Event) => {
@@ -120,7 +134,54 @@ export class EnergyPage implements Page {
     if (m) return this.setMetric(m.dataset.metric as Metric);
     const g = t.closest<HTMLElement>("[data-gap]");
     if (g) this.cmp?.focus(g.dataset.gap as Unit);
+    if (t.closest("[data-geg-pick]")) this.root.querySelector<HTMLInputElement>("[data-geg-file]")?.click();
   };
+
+  private onChange = async (e: Event) => {
+    const input = e.target as HTMLInputElement;
+    if (!input.matches("[data-geg-file]")) return;
+    const file = input.files?.[0];
+    if (!file) return;
+    input.value = "";
+    const panel = input.closest<HTMLElement>('[data-b="geg"]')!;
+    const msg = panel.querySelector("[data-geg-status]");
+    const button = panel.querySelector<HTMLButtonElement>("[data-geg-pick]")!;
+    const url = homeApi(S.homeId, "/energy/geg-periods");
+    button.disabled = true;
+    say(msg, "Import des relevés…");
+    try {
+      const result = await send<GegPeriod[]>("POST", url, { csv: await file.text() });
+      if (!result.ok || !result.data) return say(msg, result.error ?? "Import refusé", "err");
+      this.renderGegPeriods(panel, result.data);
+      say(msg, "Relevés enregistrés", "ok");
+    } catch {
+      say(msg, "Impossible de lire ce fichier", "err");
+    } finally {
+      button.disabled = false;
+    }
+  };
+
+  private async loadGegPeriods(id: string): Promise<void> {
+    const panel = this.root.querySelector<HTMLElement>('[data-b="geg"]')!;
+    const button = panel.querySelector<HTMLButtonElement>("[data-geg-pick]");
+    if (button) button.disabled = true;
+    const rows = await getJSON<GegPeriod[]>(homeApi(id, "/energy/geg-periods"));
+    this.renderGegPeriods(panel, rows);
+    if (button) button.disabled = false;
+  }
+
+  private renderGegPeriods(panel: HTMLElement, periods: GegPeriod[] | null): void {
+    this.latestGegPeriod = periods?.[0] ?? null;
+    this.renderLive();
+    const rows = panel.querySelector("[data-geg-rows]")!;
+    if (!periods?.length) {
+      rows.innerHTML = `<span class="empty">${periods ? "Aucun relevé importé" : "Impossible de charger les relevés"}</span>`;
+      return;
+    }
+    rows.innerHTML = periods.map((p) => `<div class="row"><span class="nm">
+      ${GEG_DATE.format(new Date(p.start_date))} → ${GEG_DATE.format(new Date(p.end_date))}
+      </span><span class="m">${GEG_KWH.format(p.consumption_kwh)} kWh</span></div>`).join("");
+  }
 
   private setMetric(m: Metric): void {
     this.metric = m;
@@ -215,8 +276,14 @@ export class EnergyPage implements Page {
   private renderSecondary(): void {
     const ha = activeHa(), w = activeWeather(), home = activeHome(), now = Date.now() / 1000;
     const pw = ha?.power_w ?? null;
-    this.set("hcap", ha?.configured ? `Conso · ${ha.reachable ? "Home Assistant" : '<span class="alr">Home Assistant injoignable</span>'}` : "Conso");
-    this.set("hero", heroPower(pw));
+    const period = pw == null ? this.latestGegPeriod : null;
+    if (period) {
+      this.set("hcap", `Relevé GEG · ${GEG_DATE.format(new Date(period.start_date))} → ${GEG_DATE.format(new Date(period.end_date))}`);
+      this.set("hero", `${GEG_KWH.format(period.consumption_kwh)}<span class="u">kWh</span>`);
+    } else {
+      this.set("hcap", ha?.configured ? `Conso · ${ha.reachable ? "Home Assistant" : '<span class="alr">Home Assistant injoignable</span>'}` : "Conso");
+      this.set("hero", heroPower(pw));
+    }
     const tariff = S.tariffs?.powers.find((t) => t.kva === home?.power_kva);
     this.set("stats", [
       `<div class="st-i"><span class="cap">Météo</span><b>${w?.temp_c == null ? "—" : nf(w.temp_c, 0)}<small>°C</small></b></div>`,
@@ -224,7 +291,7 @@ export class EnergyPage implements Page {
       `<div class="st-i"><span class="cap">Abonnement</span><b>${home?.power_kva ?? "—"}<small>kVA</small></b></div>`,
     ].join(""));
     this.set("side", ha?.configured
-      ? `<span class="s">Historique et comparaisons : Bulle uniquement pour l’instant.</span>`
+      ? ""
       : `<a class="cta" href="#settings/maison">${ic("plug", 15)}<span>Connecter Home Assistant</span></a>`);
     this.twin!.setFrame({
       consKw: pw == null ? null : pw / 1000, prodKw: 0, gridKw: pw == null ? 0 : pw / 1000,

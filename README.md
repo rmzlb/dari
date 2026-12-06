@@ -32,5 +32,21 @@ cd web && bun install && bun run build
 cargo run --release
 ```
 
+## Import GEG par période de relève
+
+Dans la vue Énergie du logement, importez le CSV avec les colonnes `Date de relève début;Date de relève fin;Consommation période (kWh)`.
+
+`GET /api/homes/{id}/energy/geg-periods` renvoie les relevés du logement. Pour envoyer des relevés, utilisez `POST` sur la même URL avec `Content-Type: application/json` et les droits propriétaire ou admin du logement. La requête accepte le CSV dans le champ `csv` ou un tableau `periods` comme dans cet exemple.
+
+```json
+{
+  "periods": [
+    { "start_date": "2026-01-28", "end_date": "2026-02-28", "consumption_kwh": 420 }
+  ]
+}
+```
+
+Le réimport d'une période avec les mêmes bornes met son total à jour. Des périodes qui se chevauchent sont refusées. Pour préparer le JSON depuis un export GEG, utilisez les champs `StartIndexDate`, `EndIndexDate` et `Consumption` en kWh.
+
 ## Configuration (`$MAISON_DATA_DIR/config.json`)
 See `config.example.json`. Never commit real tokens or private keys.
