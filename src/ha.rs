@@ -829,7 +829,7 @@ pub async fn fetch_flow_translations(base: &str, token: &str, handler: &str) -> 
     // Fetch EN as fallback then overlay FR for both config & selector categories!
     let mut merged = serde_json::Map::new();
     for lang in ["en", "fr"] {
-        for cat in ["config", "selector"] {
+        for cat in ["config", "selector", "application_credentials"] {
             if let Ok(res) = ha_ws_rpc(
                 base,
                 token,
@@ -848,6 +848,8 @@ pub async fn fetch_flow_translations(base: &str, token: &str, handler: &str) -> 
                         if let Some(short) = k.strip_prefix(&prefix) {
                             let key = if cat == "selector" {
                                 format!("selector.{short}")
+                            } else if cat == "application_credentials" {
+                                format!("app_cred.{short}")
                             } else {
                                 short.to_string()
                             };
@@ -858,7 +860,34 @@ pub async fn fetch_flow_translations(base: &str, token: &str, handler: &str) -> 
             }
         }
     }
+    if let Ok(cfg) = ha_ws_rpc(base, token, json!({ "type": "application_credentials/config" })).await {
+        if let Some(ph) = cfg.pointer(&format!("/integrations/{clean}/description_placeholders")) {
+            merged.insert("__app_cred_placeholders".to_string(), ph.clone());
+        }
+    }
     Value::Object(merged)
+}
+
+pub async fn create_app_credentials(
+    base: &str,
+    token: &str,
+    domain: &str,
+    name: &str,
+    client_id: &str,
+    client_secret: &str,
+) -> Result<Value, String> {
+    ha_ws_rpc(
+        base,
+        token,
+        json!({
+            "type": "application_credentials/create",
+            "domain": domain,
+            "name": name,
+            "client_id": client_id,
+            "client_secret": client_secret,
+        }),
+    )
+    .await
 }
 
 pub async fn poll_flow(

@@ -153,7 +153,7 @@ export class HaFlow {
   private handler = "";
   private domain = "";
   private title = "";
-  private tr: Record<string, string> = {};
+  private tr: Record<string, unknown> = {};
   private pollTimer: number | null = null;
   private stepNum = 0;
 
@@ -195,7 +195,7 @@ export class HaFlow {
     if (!this.dlg.open) this.dlg.showModal();
 
     const [trData, r] = await Promise.all([
-      getJSON<Record<string, string>>(homeApi(this.homeId, `/ha/translations/${encodeURIComponent(handler)}`)),
+      getJSON<Record<string, unknown>>(homeApi(this.homeId, `/ha/translations/${encodeURIComponent(handler)}`)),
       send<FlowStep>("POST", homeApi(this.homeId, "/ha/flow/start"), { handler }),
     ]);
     if (trData && typeof trData === "object") this.tr = trData;
@@ -233,6 +233,11 @@ export class HaFlow {
         </div>`,
         '<button type="button" class="btn pri" data-fl-close>Terminer</button>',
       );
+    }
+
+    if (step.type === "abort" && step.reason === "missing_credentials") {
+      this.flowId = "";
+      return this.renderAppCredentialsStep();
     }
 
     if (step.type === "abort") {
@@ -451,6 +456,60 @@ export class HaFlow {
     return `<label class="fl-fld${errCls}"><span>${esc(labelTxt)}${reqMark}</span><input type="text" data-fl="${name}" data-k="text" value="${esc(smartDef)}" autocomplete="off" spellcheck="false" />${hintHtml}${fieldErr}</label>`;
   }
 
+
+  private renderAppCredentialsStep(errMsg?: string): void {
+    const rawDesc = this.t("app_cred.description")
+      ?? `Saisissez les identifiants OAuth de votre application ${this.title} (ID client et secret client).`;
+    const ph = (this.tr.__app_cred_placeholders as Record<string, string> | undefined) ?? null;
+    const errHtml = errMsg ? `<p class="fl-err">${ic("alert", 15)}<span>${esc(errMsg)}</span></p>` : "";
+    const body = `${errHtml}
+      <div class="fl-desc">${renderHaText(rawDesc, ph)}</div>
+      <div class="fl-fields">
+        <label class="fl-fld"><span>Nom</span><input type="text" data-cred="name" value="${esc(this.title)}" autocomplete="off" /></label>
+        <label class="fl-fld"><span>ID client OAuth <em class="fl-req">*</em></span><input type="text" data-cred="client_id" placeholder="ex. 123456789-xxxx.apps.googleusercontent.com" autocomplete="off" spellcheck="false" /></label>
+        <label class="fl-fld"><span>Secret client OAuth <em class="fl-req">*</em></span>
+          <span class="fl-pw-wrap">
+            <input type="password" data-cred="client_secret" placeholder="ex. GOCSPX-..." autocomplete="off" spellcheck="false" />
+            <button type="button" class="fl-eye" data-fl-eye aria-label="Afficher ou masquer">👁</button>
+          </span>
+        </label>
+      </div>`;
+    this.paint(
+      "Ajouter des identifiants d’application",
+      body,
+      `<button type="button" class="btn" data-fl-close>Annuler</button><button type="button" class="btn pri" data-fl-cred-submit>Enregistrer et continuer →</button>`,
+    );
+    this.dlg.querySelector<HTMLInputElement>('[data-cred="client_id"]')?.focus();
+  }
+
+  private async submitAppCredentials(btn: HTMLButtonElement): Promise<void> {
+    const name = this.dlg.querySelector<HTMLInputElement>('[data-cred="name"]')?.value.trim() || this.title;
+    const client_id = this.dlg.querySelector<HTMLInputElement>('[data-cred="client_id"]')?.value.trim() || "";
+    const client_secret = this.dlg.querySelector<HTMLInputElement>('[data-cred="client_secret"]')?.value.trim() || "";
+    if (!client_id || !client_secret) {
+      return this.renderAppCredentialsStep("L’ID client OAuth et le secret client OAuth sont obligatoires.");
+    }
+    btn.disabled = true;
+    btn.textContent = "Enregistrement…";
+    const r = await send<{ ok?: boolean }>("POST", homeApi(this.homeId, "/ha/credentials"), {
+      domain: this.handler,
+      name,
+      client_id,
+      client_secret,
+    });
+    if (!r.ok) {
+      return this.renderAppCredentialsStep(r.error ?? "Impossible d’enregistrer les identifiants.");
+    }
+    // Seamlessly restart the config flow so HA advances straight to OAuth login!
+    btn.textContent = "Suite de la connexion…";
+    const start = await send<FlowStep>("POST", homeApi(this.homeId, "/ha/flow/start"), { handler: this.handler });
+    if (!start.ok || !start.data) {
+      return this.renderAppCredentialsStep(start.error ?? "Identifiants enregistrés mais impossible de relancer le flux.");
+    }
+    this.flowId = start.data.flow_id ?? "";
+    this.renderStep(start.data);
+  }
+
   private schedulePoll(): void {
     this.clearPoll();
     if (!this.flowId) return;
@@ -482,6 +541,8 @@ export class HaFlow {
 
   private onKey = (e: KeyboardEvent) => {
     if (e.key === "Enter" && (e.target as HTMLElement).tagName === "INPUT") {
+      const credBtn = this.dlg.querySelector<HTMLButtonElement>("[data-fl-cred-submit]");
+      if (credBtn && !credBtn.disabled) { e.preventDefault(); void this.submitAppCredentials(credBtn); return; }
       const btn = this.dlg.querySelector<HTMLButtonElement>("[data-fl-submit]");
       if (btn && !btn.disabled) {
         e.preventDefault();
@@ -507,6 +568,11 @@ export class HaFlow {
     if (menuBtn && this.flowId) {
       menuBtn.disabled = true;
       void this.submit({ next_step_id: menuBtn.dataset.flMenu! }, menuBtn);
+      return;
+    }
+    const credBtn = t.closest<HTMLButtonElement>("[data-fl-cred-submit]");
+    if (credBtn) {
+      void this.submitAppCredentials(credBtn);
       return;
     }
     const subBtn = t.closest<HTMLButtonElement>("[data-fl-submit]");

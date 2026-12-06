@@ -269,6 +269,7 @@ async fn main() {
         .route("/api/homes/{id}/ha/service", post(api_home_ha_service))
         .route("/api/homes/{id}/ha/camera/{entity_id}", get(api_home_ha_camera))
         .route("/api/homes/{id}/ha/flow/start", post(api_home_ha_flow_start))
+        .route("/api/homes/{id}/ha/credentials", post(api_home_ha_create_credentials))
         .route("/api/homes/{id}/ha/catalog", get(api_home_ha_catalog))
         .route("/api/homes/{id}/ha/translations/{handler}", get(api_home_ha_translations))
         .route("/api/homes/{id}/ha/flow/{flow_id}", get(api_home_ha_flow_poll).post(api_home_ha_flow_submit).delete(api_home_ha_flow_abort))
@@ -1849,4 +1850,46 @@ async fn api_ha_oauth_callback(
         r#"<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>Dari · Erreur OAuth</title><style>body{background:#0c0c0d;color:#f3f2ee;font-family:system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;text-align:center}div{max-width:380px;padding:28px;border:1px solid #242427;border-radius:16px;background:#141416}h2{margin:0 0 8px;font-size:18px;color:#ff6b3d}p{margin:0;color:#b3b1aa;font-size:14px}</style></head><body><div><h2>Callback OAuth incomplet</h2><p>Retournez sur Dari et réessayez la connexion.</p></div></body></html>"#
     };
     (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")], html)
+}
+
+
+#[derive(Deserialize)]
+struct HaAppCredReq {
+    domain: String,
+    name: String,
+    client_id: String,
+    client_secret: String,
+}
+
+async fn api_home_ha_create_credentials(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<HaAppCredReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if !homes::can_manage(&role) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner ou admin requis."}))));
+    }
+    if req.client_id.trim().is_empty() || req.client_secret.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "ID client et secret client requis."}))));
+    }
+    let h = st.db.get_home(&id).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Maison introuvable."})))
+    })?;
+    let (url, tok, _) = resolve_home_ha(&st, &h).await;
+    match ha::create_app_credentials(
+        &url,
+        &tok,
+        req.domain.trim(),
+        if req.name.trim().is_empty() { req.domain.trim() } else { req.name.trim() },
+        req.client_id.trim(),
+        req.client_secret.trim(),
+    )
+    .await
+    {
+        Ok(v) => Ok(Json(serde_json::json!({"ok": true, "credential": v}))),
+        Err(msg) => Err((StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": msg})))),
+    }
 }
