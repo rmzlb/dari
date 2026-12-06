@@ -11,6 +11,10 @@ pub struct HomeRecord {
     pub power_kva: u32,
     pub enphase_ip: String,
     pub freebox_host: String,
+    #[serde(default)]
+    pub ha_url: String,
+    #[serde(default, skip_serializing)]
+    pub ha_token: String,
     pub created_at: i64,
 }
 
@@ -29,6 +33,7 @@ pub struct HomePublic {
     pub my_role: String,
     pub members_count: usize,
     pub is_primary: bool,
+    pub ha_configured: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -39,6 +44,8 @@ pub struct HomeCreateReq {
     pub power_kva: Option<u32>,
     pub enphase_ip: Option<String>,
     pub freebox_host: Option<String>,
+    pub ha_url: Option<String>,
+    pub ha_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -49,6 +56,8 @@ pub struct HomeUpdateReq {
     pub power_kva: Option<u32>,
     pub enphase_ip: Option<String>,
     pub freebox_host: Option<String>,
+    pub ha_url: Option<String>,
+    pub ha_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -65,36 +65,68 @@
   <div class="hm-modal" id="home-modal" hidden>
     <div class="hm-box" role="dialog" aria-modal="true" aria-label="Créer une maison">
       <div class="hm-hd">
-        <h3>Nouvelle maison (Organisation)</h3>
+        <h3>Nouvelle maison</h3>
         <button class="btn sm" id="hm-close" type="button">✕</button>
       </div>
-      <p class="hm-desc">Chaque maison dispose de sa météo locale Météo-France, sa grille tarifaire Open Data, ses propres sources et ses membres avec rôles.</p>
-      <div class="hm-fields">
-        <div class="fld"><label>Nom de la maison</label><input id="hm-name" type="text" placeholder="ex: Appartement Grenoble" /></div>
-        <div class="fld"><label>Ville (pour météo AROME &amp; ensoleillement)</label><input id="hm-city" type="text" value="Grenoble" placeholder="ex: Grenoble, Lyon, Paris…" /></div>
-        <div class="fgrid">
-          <div class="fld"><label>Grille tarifaire</label>
-            <select id="hm-prov">
-              <option value="trv_greenalp">TRV · GEG / GreenAlp (Grenoble)</option>
-              <option value="trv_edf">TRV · EDF Bleu (Enedis)</option>
-              <option value="custom">Personnalisé</option>
-            </select>
+      <div class="wz-steps" id="wz-steps">
+        <span class="on" data-wz="1">1 · Identité &amp; Tarif</span>
+        <span data-wz="2">2 · Home Assistant</span>
+        <span data-wz="3">3 · Membres</span>
+      </div>
+
+      <div class="wz-pane" data-wz-pane="1">
+        <p class="hm-desc">Définissez le lieu (météo Météo-France AROME automatique) et la grille tarifaire Open Data CRE.</p>
+        <div class="hm-fields">
+          <div class="fld"><label>Nom de la maison</label><input id="hm-name" type="text" placeholder="ex: Hut · Appartement Grenoble" /></div>
+          <div class="fld"><label>Ville</label><input id="hm-city" type="text" value="Grenoble" placeholder="ex: Grenoble, Lyon, Paris…" /></div>
+          <div class="fgrid">
+            <div class="fld"><label>Grille tarifaire</label>
+              <select id="hm-prov">
+                <option value="trv_greenalp">TRV · GEG / GreenAlp (Grenoble)</option>
+                <option value="trv_edf">TRV · EDF Bleu (Enedis)</option>
+                <option value="custom">Personnalisé</option>
+              </select>
+            </div>
+            <div class="fld"><label>Puissance</label>
+              <select id="hm-kva">
+                <option value="3">3 kVA</option>
+                <option value="6" selected>6 kVA</option>
+                <option value="9">9 kVA</option>
+                <option value="12">12 kVA</option>
+                <option value="15">15 kVA</option>
+              </select>
+            </div>
           </div>
-          <div class="fld"><label>Puissance compteur</label>
-            <select id="hm-kva">
-              <option value="3">3 kVA</option>
-              <option value="6" selected>6 kVA</option>
-              <option value="9">9 kVA</option>
-              <option value="12">12 kVA</option>
-              <option value="15">15 kVA</option>
+        </div>
+      </div>
+
+      <div class="wz-pane" data-wz-pane="2" hidden>
+        <p class="hm-desc">Connectez un <strong>Home Assistant</strong> existant (ex. mini-PC <code>teddy</code> via Tailscale ou HA Core sur <code>haros</code>) — ou passez cette étape pour configurer plus tard.</p>
+        <div class="hm-fields">
+          <div class="fld"><label>URL Home Assistant (optionnel)</label><input id="hm-ha-url" type="text" placeholder="ex: http://100.x.x.x:8123 ou http://127.0.0.1:8123" /></div>
+          <div class="fld"><label>Token longue durée HA (optionnel)</label><input id="hm-ha-tok" type="password" placeholder="Profil HA → Sécurité → Jetons d’accès longue durée" /></div>
+        </div>
+      </div>
+
+      <div class="wz-pane" data-wz-pane="3" hidden>
+        <p class="hm-desc">Vous êtes automatiquement <strong>Owner</strong> de cette maison. Ajoutez éventuellement d’autres emails autorisés (synchronisés avec Cloudflare Access OTP).</p>
+        <div class="hm-fields">
+          <div class="fld"><label>Emails à inviter (optionnel, séparés par virgule)</label><input id="hm-emails" type="text" placeholder="prenom@domaine.fr, autre@domaine.fr" /></div>
+          <div class="fld"><label>Rôle par défaut des invités</label>
+            <select id="hm-role">
+              <option value="member" selected>Membre (lecture)</option>
+              <option value="admin">Admin (pilotage &amp; réglages)</option>
             </select>
           </div>
         </div>
       </div>
+
       <div class="hm-foot">
         <span class="dr-msg" id="hm-msg"></span>
+        <button class="btn" id="hm-back" type="button" hidden>Retour</button>
         <button class="btn" id="hm-cancel" type="button">Annuler</button>
-        <button class="btn pri" id="hm-create" type="button">Créer la maison</button>
+        <button class="btn pri" id="hm-next" type="button">Suivant →</button>
+        <button class="btn pri" id="hm-create" type="button" hidden>Créer la maison</button>
       </div>
     </div>
   </div>

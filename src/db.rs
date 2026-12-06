@@ -286,6 +286,8 @@ impl Db {
             );
             ",
         )?;
+        let _ = conn.execute("ALTER TABLE homes ADD COLUMN ha_url TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE homes ADD COLUMN ha_token TEXT NOT NULL DEFAULT ''", []);
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -1161,7 +1163,7 @@ impl Db {
     pub fn list_homes_for_user(&self, email: Option<&str>) -> Vec<(HomeRecord, String, usize)> {
         let c = self.conn.lock().unwrap();
         let mut stmt = match c.prepare(
-            "SELECT id, name, city, lat, lon, tariff_provider, power_kva, enphase_ip, freebox_host, created_at FROM homes ORDER BY CASE WHEN id='bulle' THEN 0 ELSE 1 END, created_at ASC",
+            "SELECT id, name, city, lat, lon, tariff_provider, power_kva, enphase_ip, freebox_host, ha_url, ha_token, created_at FROM homes ORDER BY CASE WHEN id='bulle' THEN 0 ELSE 1 END, created_at ASC",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
@@ -1178,7 +1180,9 @@ impl Db {
                     power_kva: r.get::<_, i64>(6)? as u32,
                     enphase_ip: r.get(7)?,
                     freebox_host: r.get(8)?,
-                    created_at: r.get(9)?,
+                    ha_url: r.get(9)?,
+                    ha_token: r.get(10)?,
+                    created_at: r.get(11)?,
                 })
             })
             .ok()
@@ -1217,7 +1221,7 @@ impl Db {
     pub fn get_home(&self, id: &str) -> Option<HomeRecord> {
         let c = self.conn.lock().unwrap();
         c.query_row(
-            "SELECT id, name, city, lat, lon, tariff_provider, power_kva, enphase_ip, freebox_host, created_at FROM homes WHERE id = ?1",
+            "SELECT id, name, city, lat, lon, tariff_provider, power_kva, enphase_ip, freebox_host, ha_url, ha_token, created_at FROM homes WHERE id = ?1",
             params![id],
             |r| {
                 Ok(HomeRecord {
@@ -1230,7 +1234,9 @@ impl Db {
                     power_kva: r.get::<_, i64>(6)? as u32,
                     enphase_ip: r.get(7)?,
                     freebox_host: r.get(8)?,
-                    created_at: r.get(9)?,
+                    ha_url: r.get(9)?,
+                    ha_token: r.get(10)?,
+                    created_at: r.get(11)?,
                 })
             },
         )
@@ -1241,8 +1247,8 @@ impl Db {
     pub fn upsert_home(&self, h: &HomeRecord) -> rusqlite::Result<()> {
         let c = self.conn.lock().unwrap();
         c.execute(
-            "INSERT INTO homes (id, name, city, lat, lon, tariff_provider, power_kva, enphase_ip, freebox_host, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO homes (id, name, city, lat, lon, tariff_provider, power_kva, enphase_ip, freebox_host, ha_url, ha_token, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
                name = excluded.name,
                city = excluded.city,
@@ -1251,8 +1257,10 @@ impl Db {
                tariff_provider = excluded.tariff_provider,
                power_kva = excluded.power_kva,
                enphase_ip = excluded.enphase_ip,
-               freebox_host = excluded.freebox_host",
-            params![h.id, h.name, h.city, h.lat, h.lon, h.tariff_provider, h.power_kva as i64, h.enphase_ip, h.freebox_host, h.created_at],
+               freebox_host = excluded.freebox_host,
+               ha_url = excluded.ha_url,
+               ha_token = excluded.ha_token",
+            params![h.id, h.name, h.city, h.lat, h.lon, h.tariff_provider, h.power_kva as i64, h.enphase_ip, h.freebox_host, h.ha_url, h.ha_token, h.created_at],
         )?;
         Ok(())
     }

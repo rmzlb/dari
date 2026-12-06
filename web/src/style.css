@@ -668,3 +668,23 @@ table.dt tr:hover td { background: var(--pn2); color: var(--tx); }
 .hm-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--ln); }
 .hm-foot .dr-msg { margin-right: auto; }
 @media (max-width: 780px) { .wx-pill span { display: none; } }
+
+/* ── Sidebar Header Polish + HA Cards + 3-Step Wizard ───────────── */
+.sb-brand { padding-top: 10px !important; padding-bottom: 6px !important; align-items: center !important; min-height: 46px; }
+.sb-org-btn { display: flex; align-items: center; gap: 9px; padding: 5px 8px 5px 5px; }
+.sb-org-txt b { font-size: 13.5px; line-height: 1.25; }
+.sb-org-txt .sb-sub { font-size: 10.5px; line-height: 1.25; text-transform: none !important; letter-spacing: 0.01em !important; color: var(--tx3); }
+
+.wz-steps { display: flex; gap: 6px; margin: 10px 0 14px; }
+.wz-steps span { flex: 1; text-align: center; font-size: 11px; font-weight: 500; padding: 5px 6px; border-radius: 6px; background: var(--bg); border: 1px solid var(--ln); color: var(--tx3); }
+.wz-steps span.on { border-color: var(--grd); color: var(--tx); background: rgba(111,168,220,0.1); }
+.wz-steps span.done { border-color: rgba(125,211,160,0.35); color: var(--ok); }
+
+.ha-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; margin-top: 6px; }
+.ha-card { background: var(--pn2); border: 1px solid var(--ln); border-radius: 9px; padding: 11px 12px; }
+.ha-card.compact { padding: 9px 11px; }
+.ha-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ha-top strong { font-size: 12.5px; font-weight: 500; color: var(--tx); }
+.ha-temp { font-family: var(--fm); font-size: 20px; font-weight: 600; color: var(--tx); margin: 8px 0; }
+.ha-temp small { font-size: 11px; font-weight: 400; color: var(--tx3); margin-left: 4px; }
+.ha-acts { display: flex; gap: 6px; flex-wrap: wrap; }

@@ -6,6 +6,7 @@ mod enphase;
 mod enphase_csv;
 mod cameras;
 mod freebox;
+mod ha;
 mod homes;
 mod linky;
 mod tariffs;
@@ -233,6 +234,10 @@ async fn main() {
         .route("/api/homes", get(api_list_homes).post(api_create_home))
         .route("/api/homes/{id}", axum::routing::put(api_update_home).delete(api_delete_home))
         .route("/api/homes/{id}/weather", get(api_home_weather))
+        .route("/api/homes/{id}/ha", get(api_home_ha_overview).put(api_home_ha_config))
+        .route("/api/homes/{id}/ha/test", post(api_home_ha_test))
+        .route("/api/homes/{id}/ha/service", post(api_home_ha_service))
+        .route("/api/homes/{id}/ha/camera/{entity_id}", get(api_home_ha_camera))
         .route("/api/homes/{id}/members", get(api_list_home_members).post(api_add_home_member))
         .route("/api/homes/{id}/members/{email}", delete(api_remove_home_member))
         .route("/api/tariffs/cre", get(api_get_cre_tariffs))
@@ -761,11 +766,13 @@ async fn api_list_homes(
         .into_iter()
         .map(|(home, my_role, members_count)| {
             let is_primary = home.id == "bulle";
+            let ha_configured = !home.ha_url.trim().is_empty() && !home.ha_token.trim().is_empty();
             homes::HomePublic {
                 home,
                 my_role,
                 members_count,
                 is_primary,
+                ha_configured,
             }
         })
         .collect();
@@ -800,6 +807,8 @@ async fn api_create_home(
         power_kva: req.power_kva.unwrap_or(6),
         enphase_ip: req.enphase_ip.unwrap_or_default().trim().to_string(),
         freebox_host: req.freebox_host.unwrap_or_default().trim().to_string(),
+        ha_url: req.ha_url.unwrap_or_default().trim().to_string(),
+        ha_token: req.ha_token.unwrap_or_default().trim().to_string(),
         created_at: Utc::now().timestamp(),
     };
     st.db.upsert_home(&rec).map_err(|e| {
@@ -808,11 +817,13 @@ async fn api_create_home(
     let creator = current_user_email(&headers).unwrap_or_else(|| "owner@example.com".into());
     let _ = st.db.upsert_home_member(&id, &creator, "owner");
 
+    let ha_configured = !rec.ha_url.trim().is_empty() && !rec.ha_token.trim().is_empty();
     Ok(Json(homes::HomePublic {
         home: rec,
         my_role: "owner".into(),
         members_count: 1,
         is_primary: false,
+        ha_configured,
     }))
 }
 
@@ -849,6 +860,8 @@ async fn api_update_home(
     if let Some(kva) = req.power_kva { h.power_kva = kva; }
     if let Some(ip) = req.enphase_ip { h.enphase_ip = ip.trim().to_string(); }
     if let Some(fb) = req.freebox_host { h.freebox_host = fb.trim().to_string(); }
+    if let Some(hu) = req.ha_url { h.ha_url = hu.trim().to_string(); }
+    if let Some(ht) = req.ha_token { if !ht.trim().is_empty() { h.ha_token = ht.trim().to_string(); } }
     st.db.upsert_home(&h).map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")})))
     })?;
@@ -967,4 +980,92 @@ async fn api_sync_cre_tariffs(State(st): State<Arc<AppState>>) -> Json<tariffs::
     }
     *st.cre_tariffs.write().await = cat.clone();
     Json(cat)
+}
+
+
+async fn api_home_ha_overview(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<ha::HaOverview>, StatusCode> {
+    let cur = current_user_email(&headers);
+    if st.db.get_member_role(&id, cur.as_deref()).is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let h = st.db.get_home(&id).ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(ha::fetch_overview(&st.http, &h.ha_url, &h.ha_token).await))
+}
+
+async fn api_home_ha_config(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ha::HaConfigReq>,
+) -> Result<Json<ha::HaTestResult>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if !homes::can_manage(&role) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner ou admin requis."}))));
+    }
+    let mut h = st.db.get_home(&id).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Maison introuvable."})))
+    })?;
+    h.ha_url = req.ha_url.trim().to_string();
+    if let Some(tok) = req.ha_token {
+        if !tok.trim().is_empty() {
+            h.ha_token = tok.trim().to_string();
+        }
+    }
+    st.db.upsert_home(&h).map_err(|e| {
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")})))
+    })?;
+    Ok(Json(ha::test_connection(&st.http, &h.ha_url, &h.ha_token).await))
+}
+
+async fn api_home_ha_test(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ha::HaConfigReq>,
+) -> Result<Json<ha::HaTestResult>, StatusCode> {
+    let cur = current_user_email(&headers);
+    if st.db.get_member_role(&id, cur.as_deref()).is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let existing_tok = st.db.get_home(&id).map(|h| h.ha_token).unwrap_or_default();
+    let tok = req.ha_token.filter(|t| !t.trim().is_empty()).unwrap_or(existing_tok);
+    Ok(Json(ha::test_connection(&st.http, &req.ha_url, &tok).await))
+}
+
+async fn api_home_ha_service(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ha::HaServiceReq>,
+) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if !homes::can_manage(&role) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner ou admin requis pour piloter un appareil."}))));
+    }
+    let h = st.db.get_home(&id).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Maison introuvable."})))
+    })?;
+    match ha::call_service(&st.http, &h.ha_url, &h.ha_token, &req).await {
+        Ok(_) => Ok(StatusCode::NO_CONTENT),
+        Err(msg) => Err((StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": msg})))),
+    }
+}
+
+async fn api_home_ha_camera(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, entity_id)): Path<(String, String)>,
+) -> Result<Response, StatusCode> {
+    let cur = current_user_email(&headers);
+    if st.db.get_member_role(&id, cur.as_deref()).is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let h = st.db.get_home(&id).ok_or(StatusCode::NOT_FOUND)?;
+    ha::proxy_camera_snapshot(&st.http, &h.ha_url, &h.ha_token, &entity_id).await
 }
