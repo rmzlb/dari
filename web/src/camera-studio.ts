@@ -124,6 +124,10 @@ export class CameraStudio {
     if (this.statsTimer != null) { clearInterval(this.statsTimer); this.statsTimer = null; }
   }
 
+  public getViewportEl(): HTMLElement | null {
+    return this.host.querySelector<HTMLElement>('[data-st="viewport"]');
+  }
+
   public getStageSlot(): HTMLElement | null {
     return this.host.querySelector<HTMLElement>('[data-st="video-slot"]');
   }

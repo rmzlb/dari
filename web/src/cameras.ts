@@ -101,17 +101,23 @@ function startHaWebRtc(
         try {
           const caps = RTCRtpReceiver.getCapabilities?.("video");
           if (caps?.codecs?.length && typeof vtx.setCodecPreferences === "function") {
-            const rank = (c: { mimeType: string; sdpFmtpLine?: string }) => {
-              const m = c.mimeType.toLowerCase();
-              const f = (c.sdpFmtpLine || "").toLowerCase();
-              if (m === "video/h264" && f.includes("profile-level-id=6400")) return 0;
-              if (m === "video/h264" && f.includes("profile-level-id=42e0")) return 1;
-              if (m === "video/h264") return 2;
-              if (m === "video/rtx") return 3;
-              if (m === "video/vp9") return 4;
-              return 5;
-            };
-            const ordered = [...caps.codecs].sort((a, b) => rank(a) - rank(b));
+            const isH264High = (c: { mimeType: string; sdpFmtpLine?: string }) =>
+              c.mimeType.toLowerCase() === "video/h264" && (c.sdpFmtpLine || "").toLowerCase().includes("profile-level-id=6400");
+            const isH264 = (c: { mimeType: string }) => c.mimeType.toLowerCase() === "video/h264";
+            const isRtx = (c: { mimeType: string }) => c.mimeType.toLowerCase() === "video/rtx";
+            // Keep each codec with its immediately following rtx companion (RFC 4588)
+            const groups: (typeof caps.codecs)[] = [];
+            for (let i = 0; i < caps.codecs.length; i++) {
+              const cur = caps.codecs[i];
+              if (i + 1 < caps.codecs.length && isRtx(caps.codecs[i + 1])) {
+                groups.push([cur, caps.codecs[i + 1]]);
+                i++;
+              } else {
+                groups.push([cur]);
+              }
+            }
+            const grank = (g: typeof caps.codecs) => (isH264High(g[0]) ? 0 : isH264(g[0]) ? 1 : 2);
+            const ordered = groups.sort((a, b) => grank(a) - grank(b)).flat();
             vtx.setCodecPreferences(ordered);
           }
         } catch { /* browser rejected preference ordering — keep default */ }
@@ -274,6 +280,7 @@ export class CamerasPage implements Page {
     window.addEventListener("wheel", this.onActivity, { passive: true });
     window.addEventListener("touchstart", this.onActivity, { passive: true });
     this.timers.push(window.setInterval(() => this.checkIdleBattery(), 5_000));
+    this.timers.push(window.setInterval(() => { if (!document.hidden) void this.refreshCardQuality(); }, 2_500));
     this.pt = new PlaceTwin(root.querySelector<HTMLElement>('[data-b="twin"]')!, "camera");
     this.flow = new HaFlow(S.homeId, () => loadHa());
     this.timers.push(window.setInterval(() => this.refreshSnapshots(), 10_000));
@@ -324,6 +331,42 @@ export class CamerasPage implements Page {
       }
     }
   };
+
+  private prevCardStats = new Map<string, { bytes: number; ts: number }>();
+
+  private async refreshCardQuality(): Promise<void> {
+    if (this.studio || this.rtcSessions.size === 0) return;
+    for (const [eid, handle] of this.rtcSessions.entries()) {
+      const card = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(eid)}"]`);
+      const pill = card?.querySelector<HTMLElement>("[data-rtc-qual]");
+      const v = card?.querySelector<HTMLVideoElement>("video");
+      if (!pill || !v || !v.videoWidth || !v.videoHeight) continue;
+      const parts = [`${v.videoHeight}p`];
+      const pc = handle.getPc();
+      if (pc && pc.connectionState === "connected") {
+        try {
+          const st = await pc.getStats();
+          let bytes = 0, fps = 0, ts = 0;
+          st.forEach((rep) => {
+            if (rep.type === "inbound-rtp" && rep.kind === "video") {
+              bytes = Number(rep.bytesReceived || 0);
+              fps = Number(rep.framesPerSecond || 0);
+              ts = Number(rep.timestamp || 0);
+            }
+          });
+          if (fps > 0) parts.push(`${Math.round(fps)} fps`);
+          const prev = this.prevCardStats.get(eid);
+          if (prev && bytes >= prev.bytes && ts > prev.ts) {
+            const kbps = ((bytes - prev.bytes) * 8) / (ts - prev.ts);
+            parts.push(kbps >= 1000 ? `${(kbps / 1000).toFixed(1)} Mb/s` : `${Math.round(kbps)} kb/s`);
+          }
+          if (ts > 0) this.prevCardStats.set(eid, { bytes, ts });
+        } catch { /* ignore */ }
+      }
+      pill.textContent = parts.join(" · ");
+      pill.hidden = false;
+    }
+  }
 
   private checkIdleBattery(): void {
     if (document.hidden || this.rtcSessions.size === 0) return;
@@ -510,8 +553,12 @@ export class CamerasPage implements Page {
           : "";
         return `<figure class="cam" data-ha-cam="${esc(c.entity_id)}">
           <div class="cam-v">
-            <video autoplay muted playsinline controls${paused ? " hidden" : ""}></video>
+            <video autoplay muted playsinline controls controlsList="nofullscreen"${paused ? " hidden" : ""}></video>
             <img alt="${esc(c.name)}" data-snap="${esc(url)}" src="${esc(url)}?t=${t}"${paused ? "" : " hidden"} />
+            <div class="cam-v-hud">
+              <span class="cam-v-q" data-rtc-qual hidden></span>
+              <button type="button" data-open-fs="${esc(c.entity_id)}" title="Plein écran 16:9 entier (sans rognage) + zoom & clarté nuit">⛶ Plein écran</button>
+            </div>
             <div class="cam-wake" data-rtc-wake${paused ? " hidden" : ""}><span class="fl-spin"></span><span>Réveil caméra WebRTC…</span></div>
           </div>
           <figcaption>
@@ -768,6 +815,14 @@ export class CamerasPage implements Page {
       const target = camTab.dataset.camTab || "";
       if (!target) this.closeStudio();
       else this.openStudio(target);
+      return;
+    }
+    const fsBtn = t.closest<HTMLButtonElement>("[data-open-fs]");
+    if (fsBtn) {
+      const eid = fsBtn.dataset.openFs!;
+      this.openStudio(eid);
+      const vp = this.studio?.getViewportEl();
+      if (vp?.requestFullscreen) void vp.requestFullscreen().catch(() => {});
       return;
     }
     const openBtn = t.closest<HTMLButtonElement>("[data-open-cam]");
