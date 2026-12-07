@@ -1,0 +1,472 @@
+/* Per-camera 10/10 Cockpit:
+   - Tab 1: Direct & Zoom (smooth 1x-4x digital pan/zoom, instant HD frame capture, live zone overlay)
+   - Tab 2: Zones d'alerte (click-and-drag visual zone editor over the camera frame, saved in SQLite)
+   - Tab 3: Triggers & Alertes (per-camera person/motion/sound, Paris night schedule, cooldown, HA action, webhook, 1-click test)
+   - Tab 4: Événements 3 mois (pre-filtered to this camera) */
+import { getJSON, homeApi, send } from "./api";
+import { activeHa, canManage, loadNotifs, S } from "./store";
+import type { NotificationItem, NotificationsResponse } from "./types";
+import { esc, ic, say } from "./ui";
+
+export interface CameraZone {
+  id: string;
+  name: string;
+  color: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  active: boolean;
+}
+
+export interface CameraConfig {
+  entity_id: string;
+  home_id: string;
+  enabled: boolean;
+  notify_person: boolean;
+  notify_motion: boolean;
+  notify_sound: boolean;
+  save_snapshots: boolean;
+  schedule_enabled: boolean;
+  schedule_start: string;
+  schedule_end: string;
+  cooldown_sec: number;
+  webhook_url: string;
+  ha_action_entity: string;
+  zones: CameraZone[];
+}
+
+type StudioTab = "live" | "zones" | "triggers" | "events";
+const ZONE_COLORS = ["#ff6b3d", "#e8b53e", "#8cc07a", "#60a5fa", "#c084fc"];
+
+export class CameraStudio {
+  private tab: StudioTab = "live";
+  private cfg: CameraConfig | null = null;
+  private events: NotificationItem[] = [];
+  private zoom = 1;
+  private panX = 0;
+  private panY = 0;
+  private showZones = true;
+  private draggingPan = false;
+  private panStart = { x: 0, y: 0, ox: 0, oy: 0 };
+  private drawingZone = false;
+  private zStart = { x: 0, y: 0 };
+  private zDraft: { x: number; y: number; w: number; h: number } | null = null;
+
+  constructor(
+    private host: HTMLElement,
+    public readonly entityId: string,
+    public readonly name: string,
+    private getVideoEl: () => HTMLVideoElement | null,
+    private onRequestRtc: (paused: boolean) => void,
+  ) {
+    host.addEventListener("click", this.onClick);
+    host.addEventListener("input", this.onInput);
+    host.addEventListener("change", this.onChange);
+    host.addEventListener("wheel", this.onWheel, { passive: false });
+    host.addEventListener("pointerdown", this.onPointerDown);
+    window.addEventListener("pointermove", this.onPointerMove);
+    window.addEventListener("pointerup", this.onPointerUp);
+    this.renderShell();
+    void this.loadConfig();
+    void this.loadCamEvents();
+  }
+
+  destroy(): void {
+    this.host.removeEventListener("click", this.onClick);
+    this.host.removeEventListener("input", this.onInput);
+    this.host.removeEventListener("change", this.onChange);
+    this.host.removeEventListener("wheel", this.onWheel);
+    this.host.removeEventListener("pointerdown", this.onPointerDown);
+    window.removeEventListener("pointermove", this.onPointerMove);
+    window.removeEventListener("pointerup", this.onPointerUp);
+  }
+
+  public getStageSlot(): HTMLElement | null {
+    return this.host.querySelector<HTMLElement>('[data-st="video-slot"]');
+  }
+
+  public setLiveStatus(txt: string): void {
+    const el = this.host.querySelector<HTMLElement>('[data-st="live-status"]');
+    if (el) el.textContent = txt;
+  }
+
+  private async loadConfig(): Promise<void> {
+    const r = await getJSON<CameraConfig>(homeApi(S.homeId, `/camera-config/${encodeURIComponent(this.entityId)}`));
+    if (r) {
+      this.cfg = r;
+      this.renderZoneOverlays();
+      this.renderPanel();
+    }
+  }
+
+  private async loadCamEvents(): Promise<void> {
+    const r = await getJSON<NotificationsResponse>(homeApi(S.homeId, `/notifications?category=camera&days=90&limit=300`));
+    if (r?.items) {
+      this.events = r.items.filter((x) => !x.entity_id || x.entity_id === this.entityId);
+      if (this.tab === "events") this.renderPanel();
+    }
+  }
+
+  private renderShell(): void {
+    this.host.innerHTML = `
+      <div class="zone cs-wrap">
+        <div class="cs-top">
+          <div>
+            <h2 class="cs-h2">${esc(this.name)}</h2>
+            <small class="cs-sub" data-st="live-status">Connexion WebRTC…</small>
+          </div>
+          <div class="seg sm" data-st="tabs">
+            <button type="button" data-stab="live" aria-pressed="true">Direct & Zoom</button>
+            <button type="button" data-stab="zones" aria-pressed="false">Zones d’alerte</button>
+            <button type="button" data-stab="triggers" aria-pressed="false">Triggers & Alertes</button>
+            <button type="button" data-stab="events" aria-pressed="false">Événements (3 mois)</button>
+          </div>
+        </div>
+
+        <div class="cs-stage-wrap" data-st="stage-wrap">
+          <div class="cs-viewport" data-st="viewport">
+            <div class="cs-panzoom" data-st="panzoom">
+              <div class="cs-vslot" data-st="video-slot"></div>
+              <div class="cs-zlayer" data-st="zlayer"></div>
+            </div>
+            <div class="cs-hud-top">
+              <span class="cs-pill-live" data-st="zoom-readout">1.0×</span>
+              <span class="cs-hud-hint" data-st="hud-hint">Molette pour zoomer · glisser pour déplacer</span>
+            </div>
+            <div class="cs-hud-bar">
+              <button type="button" class="cs-hbtn" data-stact="zout" title="Dézoomer">−</button>
+              <button type="button" class="cs-hbtn" data-stact="zreset" title="Réinitialiser le zoom">1×</button>
+              <button type="button" class="cs-hbtn" data-stact="zin" title="Zoomer">+</button>
+              <span class="cs-hsep"></span>
+              <button type="button" class="cs-hbtn" data-stact="toggle-zones" title="Afficher/masquer les zones">Zones</button>
+              <button type="button" class="cs-hbtn" data-stact="snap-hd" title="Capturer une image HD">Photo HD</button>
+              <button type="button" class="cs-hbtn" data-stact="mute" data-st="mute-btn" title="Son">Muet</button>
+              <button type="button" class="cs-hbtn" data-stact="pause" data-st="pause-btn">Pause</button>
+              <button type="button" class="cs-hbtn" data-stact="fs" title="Plein écran">⛶</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="cs-panel" data-st="panel"></div>
+      </div>`;
+    this.applyTransform();
+    this.renderPanel();
+  }
+
+  private applyTransform(): void {
+    const pz = this.host.querySelector<HTMLElement>('[data-st="panzoom"]');
+    const zr = this.host.querySelector<HTMLElement>('[data-st="zoom-readout"]');
+    const vp = this.host.querySelector<HTMLElement>('[data-st="viewport"]');
+    if (this.zoom <= 1) { this.zoom = 1; this.panX = 0; this.panY = 0; }
+    const maxPan = ((this.zoom - 1) / (2 * this.zoom)) * 100;
+    this.panX = Math.max(-maxPan, Math.min(maxPan, this.panX));
+    this.panY = Math.max(-maxPan, Math.min(maxPan, this.panY));
+    if (pz) pz.style.transform = `scale(${this.zoom.toFixed(2)}) translate(${this.panX.toFixed(2)}%, ${this.panY.toFixed(2)}%)`;
+    if (zr) zr.textContent = `${this.zoom.toFixed(1)}×`;
+    if (vp) vp.classList.toggle("is-draw", this.tab === "zones");
+    if (vp) vp.classList.toggle("is-zoomed", this.zoom > 1 && this.tab !== "zones");
+  }
+
+  private renderZoneOverlays(): void {
+    const layer = this.host.querySelector<HTMLElement>('[data-st="zlayer"]');
+    if (!layer) return;
+    const zones = this.cfg?.zones ?? [];
+    const show = this.tab === "zones" || this.showZones;
+    layer.hidden = !show;
+    const boxes = zones
+      .filter((z) => z.active || this.tab === "zones")
+      .map((z) => `<div class="cs-zone-box${z.active ? "" : " off"}" style="left:${(z.x * 100).toFixed(2)}%;top:${(z.y * 100).toFixed(2)}%;width:${(z.w * 100).toFixed(2)}%;height:${(z.h * 100).toFixed(2)}%;--zc:${esc(z.color)}"><span>${esc(z.name)}</span></div>`)
+      .join("");
+    const draft = this.zDraft
+      ? `<div class="cs-zone-box draft" style="left:${(this.zDraft.x * 100).toFixed(2)}%;top:${(this.zDraft.y * 100).toFixed(2)}%;width:${(this.zDraft.w * 100).toFixed(2)}%;height:${(this.zDraft.h * 100).toFixed(2)}%;--zc:#e8b53e"><span>Nouvelle zone</span></div>`
+      : "";
+    layer.innerHTML = boxes + draft;
+  }
+
+  private renderPanel(): void {
+    const panel = this.host.querySelector<HTMLElement>('[data-st="panel"]');
+    const stageWrap = this.host.querySelector<HTMLElement>('[data-st="stage-wrap"]');
+    const hint = this.host.querySelector<HTMLElement>('[data-st="hud-hint"]');
+    if (!panel) return;
+
+    // Keep live video visible on Live & Zones tabs, compact/hidden on Triggers & Events so video stays alive without re-negotiating WebRTC!
+    if (stageWrap) stageWrap.hidden = this.tab === "triggers" || this.tab === "events";
+    if (hint) {
+      hint.textContent = this.tab === "zones"
+        ? "Cliquez et glissez sur l’image pour tracer une zone d’alerte"
+        : "Molette pour zoomer (1×–4×) · glisser pour déplacer";
+    }
+    this.renderZoneOverlays();
+    this.applyTransform();
+
+    if (this.tab === "live") {
+      const zCnt = (this.cfg?.zones ?? []).filter((z) => z.active).length;
+      const trigState = this.cfg ? (this.cfg.enabled ? "Actifs" : "En pause") : "…";
+      panel.innerHTML = `<div class="cs-info-row">
+        <div class="cs-mini-card"><span class="cap">Zoom & Pan</span><b>Numérique 1× → 4×</b><small>Capture HD locale instantanée (PNG) · zéro latence</small></div>
+        <div class="cs-mini-card"><span class="cap">Zones actives</span><b>${zCnt} zone${zCnt > 1 ? "s" : ""}</b><small>Cliquez sur « Zones d’alerte » pour dessiner sur l’image</small></div>
+        <div class="cs-mini-card"><span class="cap">Triggers IA</span><b>${trigState}</b><small>${this.cfg?.schedule_enabled ? `Plage ${esc(this.cfg.schedule_start)} → ${esc(this.cfg.schedule_end)}` : "Actifs 24h/24"} · cooldown ${this.cfg?.cooldown_sec ?? 30} s</small></div>
+      </div>`;
+      return;
+    }
+
+    if (this.tab === "zones") {
+      const zones = this.cfg?.zones ?? [];
+      const edit = canManage();
+      panel.innerHTML = `<div class="cs-zones-ed">
+        <div class="dt-h"><span class="cap">Zones dessinées sur ${esc(this.name)}</span><span class="cap">${zones.length}</span></div>
+        ${edit ? `<p class="s" style="margin-bottom:10px">Tracez un rectangle directement sur l’image ci-dessus (ex. Portail, Terrasse, Allée), renommez-le puis cliquez sur Enregistrer.</p>` : ""}
+        <div class="cs-zlist">
+          ${zones.length ? zones.map((z) => `
+            <div class="cs-zrow">
+              <span class="cs-zdot" style="background:${esc(z.color)}"></span>
+              <input type="text" data-zname="${esc(z.id)}" value="${esc(z.name)}" ${edit ? "" : "disabled"} />
+              <label class="cs-ztog"><input type="checkbox" data-zact="${esc(z.id)}" ${z.active ? "checked" : ""} ${edit ? "" : "disabled"} /><span>Active</span></label>
+              ${edit ? `<button type="button" class="ibtn" data-zdel="${esc(z.id)}" aria-label="Supprimer">${ic("x", 14)}</button>` : ""}
+            </div>`).join("") : `<span class="empty">Aucune zone définie — cliquez-glissez sur la vidéo ci-dessus pour en créer une.</span>`}
+        </div>
+        ${edit ? `<div class="acts" style="margin-top:12px"><button type="button" class="btn pri sm" data-stact="save-cfg">Enregistrer les zones</button><span class="msg" data-st="cfg-msg"></span></div>` : ""}
+      </div>`;
+      return;
+    }
+
+    if (this.tab === "triggers") {
+      const c = this.cfg;
+      if (!c) { panel.innerHTML = '<span class="empty">Chargement des règles…</span>'; return; }
+      const edit = canManage();
+      const ha = activeHa();
+      const actEntities = [...(ha?.switches_lights ?? []), ...(ha?.locks ?? [])];
+      panel.innerHTML = `<div class="cs-trig">
+        <div class="cs-trig-grid">
+          <div class="cs-tcard">
+            <div class="cap" style="margin-bottom:10px">Déclencheurs IA sur cette caméra</div>
+            <label class="fl-chk"><input type="checkbox" data-cf="enabled" ${c.enabled ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Surveillance active</b><small class="fl-hint">Coupe ou active toutes les notifications de cette caméra</small></span></label>
+            <label class="fl-chk"><input type="checkbox" data-cf="notify_person" ${c.notify_person ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Personne détectée</b><small class="fl-hint">Alerte prioritaire (badge rouge)</small></span></label>
+            <label class="fl-chk"><input type="checkbox" data-cf="notify_motion" ${c.notify_motion ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Mouvement</b><small class="fl-hint">Tout mouvement détecté par la caméra</small></span></label>
+            <label class="fl-chk"><input type="checkbox" data-cf="notify_sound" ${c.notify_sound ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Son / Sonnette</b><small class="fl-hint">Bruit inhabituel ou appui sonnette</small></span></label>
+            <label class="fl-chk"><input type="checkbox" data-cf="save_snapshots" ${c.save_snapshots ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Archiver la photo (90 jours)</b><small class="fl-hint">Stockage local sur votre serveur Dari</small></span></label>
+          </div>
+
+          <div class="cs-tcard">
+            <div class="cap" style="margin-bottom:10px">Plage horaire, Cooldown & Actions</div>
+            <label class="fl-chk" style="margin-bottom:10px"><input type="checkbox" data-cf="schedule_enabled" ${c.schedule_enabled ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Uniquement sur plage horaire (Mode Nuit)</b><small class="fl-hint">Heure de Paris · gère le passage de minuit</small></span></label>
+            <div class="cs-time-row">
+              <label class="fl-fld"><span>De</span><input type="time" data-cf="schedule_start" value="${esc(c.schedule_start)}" ${edit ? "" : "disabled"} /></label>
+              <label class="fl-fld"><span>À</span><input type="time" data-cf="schedule_end" value="${esc(c.schedule_end)}" ${edit ? "" : "disabled"} /></label>
+              <label class="fl-fld"><span>Anti-spam</span>
+                <select data-cf="cooldown_sec" ${edit ? "" : "disabled"}>
+                  ${[[0, "Aucun"], [15, "15 s"], [30, "30 s"], [60, "1 min"], [300, "5 min"], [900, "15 min"]].map(([v, l]) => `<option value="${v}"${c.cooldown_sec === v ? " selected" : ""}>${l}</option>`).join("")}
+                </select>
+              </label>
+            </div>
+            <label class="fl-fld" style="margin-top:10px"><span>Action Home Assistant automatique (allumer sur détection)</span>
+              <select data-cf="ha_action_entity" ${edit ? "" : "disabled"}>
+                <option value="">Aucune action HA</option>
+                ${actEntities.map((e) => `<option value="${esc(e.entity_id)}"${c.ha_action_entity === e.entity_id ? " selected" : ""}>${esc(e.name)} (${esc(e.domain)})</option>`).join("")}
+              </select>
+            </label>
+            <label class="fl-fld" style="margin-top:10px"><span>Webhook push externe (ntfy.sh, Discord, Slack, Telegram…)</span>
+              <input type="url" data-cf="webhook_url" value="${esc(c.webhook_url)}" placeholder="https://ntfy.sh/mon-topic-prive" autocomplete="off" spellcheck="false" ${edit ? "" : "disabled"} />
+            </label>
+          </div>
+        </div>
+        ${edit ? `<div class="acts" style="margin-top:14px">
+          <button type="button" class="btn pri" data-stact="save-cfg">Enregistrer les triggers</button>
+          <button type="button" class="btn" data-stact="test-trig">${ic("bell", 13)} Tester ce trigger</button>
+          <span class="msg" data-st="cfg-msg"></span>
+        </div>` : ""}
+      </div>`;
+      return;
+    }
+
+    // Tab 4: Events strictly filtered to THIS camera
+    if (!this.events.length) {
+      panel.innerHTML = `<div class="empty-big">${ic("cam", 18)}<span>Aucun événement IA enregistré pour ${esc(this.name)} sur les 90 derniers jours.</span></div>`;
+      return;
+    }
+    panel.innerHTML = `<div class="ca-ev-grid">${this.events.map((it) => {
+      const hhmm = new Date(it.ts * 1000).toLocaleString("fr-FR", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+      const imgUrl = it.has_image ? homeApi(S.homeId, `/notifications/${it.id}/image`) : "";
+      return `<div class="sentry-card">
+        ${imgUrl ? `<img src="${esc(imgUrl)}" alt="" loading="lazy" />` : `<div class="sentry-ph">${ic("cam", 22)}</div>`}
+        <span class="sentry-badge${it.severity === "alert" ? " alr" : ""}">${esc(it.title)}</span>
+        <div class="sentry-meta"><b>${esc(it.detail.split("·")[0].trim())}</b><span>${esc(hhmm)}</span></div>
+      </div>`;
+    }).join("")}</div>`;
+  }
+
+  private async saveConfig(): Promise<void> {
+    if (!this.cfg) return;
+    const msg = this.host.querySelector('[data-st="cfg-msg"]');
+    say(msg, "Enregistrement…");
+    const r = await send<CameraConfig>("PUT", homeApi(S.homeId, `/camera-config/${encodeURIComponent(this.entityId)}`), this.cfg);
+    if (!r.ok || !r.data) return say(msg, r.error ?? "Échec", "err");
+    this.cfg = r.data;
+    say(msg, "Configuration enregistrée ✓", "ok");
+  }
+
+  private async testTrigger(): Promise<void> {
+    const msg = this.host.querySelector('[data-st="cfg-msg"]');
+    say(msg, "Envoi du test…");
+    const r = await send<{ ok: boolean; webhook_sent?: boolean }>("POST", homeApi(S.homeId, `/camera-config/${encodeURIComponent(this.entityId)}/test`), {});
+    if (!r.ok) return say(msg, r.error ?? "Échec test", "err");
+    void loadNotifs();
+    void this.loadCamEvents();
+    say(msg, r.data?.webhook_sent ? "Notif créée + Webhook envoyé ✓" : "Notification test créée dans la cloche 🔔 ✓", "ok");
+  }
+
+  private captureHdFrame(): void {
+    const v = this.getVideoEl();
+    if (!v || !v.videoWidth) return;
+    const c = document.createElement("canvas");
+    c.width = v.videoWidth;
+    c.height = v.videoHeight;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    ctx.drawImage(v, 0, 0, c.width, c.height);
+    const a = document.createElement("a");
+    a.href = c.toDataURL("image/png");
+    a.download = `dari-${this.entityId.replace(/[^a-z0-9_-]/gi, "_")}-${Date.now()}.png`;
+    a.click();
+  }
+
+  private onClick = (e: Event) => {
+    const t = e.target as HTMLElement;
+    const tb = t.closest<HTMLButtonElement>("[data-stab]");
+    if (tb) {
+      this.tab = tb.dataset.stab as StudioTab;
+      this.host.querySelectorAll<HTMLButtonElement>("[data-stab]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.stab === this.tab)));
+      if (this.tab === "events") void this.loadCamEvents();
+      this.renderPanel();
+      return;
+    }
+    const zdel = t.closest<HTMLButtonElement>("[data-zdel]");
+    if (zdel && this.cfg) {
+      this.cfg.zones = this.cfg.zones.filter((z) => z.id !== zdel.dataset.zdel);
+      this.renderZoneOverlays();
+      this.renderPanel();
+      return;
+    }
+    const act = t.closest<HTMLElement>("[data-stact]")?.dataset.stact;
+    if (!act) return;
+    if (act === "zin") { this.zoom = Math.min(4, +(this.zoom + 0.5).toFixed(2)); this.applyTransform(); }
+    else if (act === "zout") { this.zoom = Math.max(1, +(this.zoom - 0.5).toFixed(2)); this.applyTransform(); }
+    else if (act === "zreset") { this.zoom = 1; this.panX = 0; this.panY = 0; this.applyTransform(); }
+    else if (act === "toggle-zones") { this.showZones = !this.showZones; this.renderZoneOverlays(); }
+    else if (act === "snap-hd") this.captureHdFrame();
+    else if (act === "mute") {
+      const v = this.getVideoEl();
+      const b = this.host.querySelector<HTMLElement>('[data-st="mute-btn"]');
+      if (v) { v.muted = !v.muted; if (b) b.textContent = v.muted ? "Muet" : "Son ON"; }
+    } else if (act === "pause") {
+      const b = this.host.querySelector<HTMLElement>('[data-st="pause-btn"]');
+      const nowPaused = b?.textContent === "Pause";
+      if (b) b.textContent = nowPaused ? "Direct" : "Pause";
+      this.onRequestRtc(nowPaused);
+    } else if (act === "fs") {
+      const vp = this.host.querySelector<HTMLElement>('[data-st="viewport"]');
+      if (document.fullscreenElement) void document.exitFullscreen();
+      else void vp?.requestFullscreen?.();
+    } else if (act === "save-cfg") void this.saveConfig();
+    else if (act === "test-trig") void this.testTrigger();
+  };
+
+  private onInput = (e: Event) => {
+    if (!this.cfg) return;
+    const t = e.target as HTMLInputElement;
+    if (t.dataset.zname) {
+      const z = this.cfg.zones.find((x) => x.id === t.dataset.zname);
+      if (z) { z.name = t.value; this.renderZoneOverlays(); }
+    } else if (t.dataset.cf === "webhook_url") {
+      this.cfg.webhook_url = t.value;
+    }
+  };
+
+  private onChange = (e: Event) => {
+    if (!this.cfg) return;
+    const t = e.target as HTMLInputElement | HTMLSelectElement;
+    if (t.dataset.zact) {
+      const z = this.cfg.zones.find((x) => x.id === t.dataset.zact);
+      if (z) { z.active = (t as HTMLInputElement).checked; this.renderZoneOverlays(); }
+      return;
+    }
+    const k = t.dataset.cf;
+    if (!k) return;
+    if (t.type === "checkbox") (this.cfg as unknown as Record<string, unknown>)[k] = (t as HTMLInputElement).checked;
+    else if (k === "cooldown_sec") this.cfg.cooldown_sec = Number(t.value);
+    else (this.cfg as unknown as Record<string, unknown>)[k] = t.value;
+  };
+
+  private onWheel = (e: WheelEvent) => {
+    if (this.tab !== "live") return;
+    const vp = (e.target as HTMLElement).closest<HTMLElement>('[data-st="viewport"]');
+    if (!vp) return;
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? 0.25 : -0.25;
+    this.zoom = Math.max(1, Math.min(4, +(this.zoom + delta).toFixed(2)));
+    this.applyTransform();
+  };
+
+  private onPointerDown = (e: PointerEvent) => {
+    const vp = (e.target as HTMLElement).closest<HTMLElement>('[data-st="viewport"]');
+    if (!vp || (e.target as HTMLElement).closest(".cs-hud-bar")) return;
+    const rect = vp.getBoundingClientRect();
+    if (this.tab === "zones" && canManage()) {
+      this.drawingZone = true;
+      this.zStart = { x: (e.clientX - rect.left) / rect.width, y: (e.clientY - rect.top) / rect.height };
+      this.zDraft = { x: this.zStart.x, y: this.zStart.y, w: 0, h: 0 };
+      e.preventDefault();
+    } else if (this.tab === "live" && this.zoom > 1) {
+      this.draggingPan = true;
+      this.panStart = { x: e.clientX, y: e.clientY, ox: this.panX, oy: this.panY };
+      e.preventDefault();
+    }
+  };
+
+  private onPointerMove = (e: PointerEvent) => {
+    const vp = this.host.querySelector<HTMLElement>('[data-st="viewport"]');
+    if (!vp) return;
+    const rect = vp.getBoundingClientRect();
+    if (this.drawingZone && this.zDraft) {
+      const cx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const cy = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+      this.zDraft = {
+        x: Math.min(this.zStart.x, cx),
+        y: Math.min(this.zStart.y, cy),
+        w: Math.abs(cx - this.zStart.x),
+        h: Math.abs(cy - this.zStart.y),
+      };
+      this.renderZoneOverlays();
+    } else if (this.draggingPan) {
+      const dxPct = ((e.clientX - this.panStart.x) / rect.width) * (100 / this.zoom);
+      const dyPct = ((e.clientY - this.panStart.y) / rect.height) * (100 / this.zoom);
+      this.panX = this.panStart.ox + dxPct;
+      this.panY = this.panStart.oy + dyPct;
+      this.applyTransform();
+    }
+  };
+
+  private onPointerUp = () => {
+    if (this.drawingZone && this.zDraft && this.cfg) {
+      this.drawingZone = false;
+      if (this.zDraft.w > 0.04 && this.zDraft.h > 0.04) {
+        const idx = this.cfg.zones.length;
+        this.cfg.zones.push({
+          id: `z_${Date.now()}`,
+          name: `Zone ${idx + 1}`,
+          color: ZONE_COLORS[idx % ZONE_COLORS.length],
+          x: +this.zDraft.x.toFixed(4),
+          y: +this.zDraft.y.toFixed(4),
+          w: +this.zDraft.w.toFixed(4),
+          h: +this.zDraft.h.toFixed(4),
+          active: true,
+        });
+        this.renderPanel();
+      }
+      this.zDraft = null;
+      this.renderZoneOverlays();
+    }
+    this.draggingPan = false;
+  };
+}

@@ -231,11 +231,43 @@ async fn main() {
                 if target_home == "__hidden__" {
                     return;
                 }
+                // Evaluate per-camera trigger rules (enabled, event types, Paris schedule, cooldown)
+                let cam_cfg = db_state.db.get_camera_config(&target_home, &hit.entity_id);
+                if hit.category == "camera" && !hit.title.starts_with("Batterie") {
+                    if !cam_cfg.enabled {
+                        return;
+                    }
+                    let tl = hit.title.to_lowercase();
+                    if tl.contains("personne") && !cam_cfg.notify_person { return; }
+                    if tl.contains("mouvement") && !cam_cfg.notify_motion { return; }
+                    if (tl.contains("son") || tl.contains("sonnette")) && !cam_cfg.notify_sound { return; }
+                    if cam_cfg.schedule_enabled && !in_paris_schedule(&cam_cfg.schedule_start, &cam_cfg.schedule_end) {
+                        return;
+                    }
+                    let now_s = Utc::now().timestamp();
+                    let last_s = db_state.db.last_notification_ts(&target_home, &hit.entity_id);
+                    if cam_cfg.cooldown_sec > 0 && now_s - last_s < cam_cfg.cooldown_sec {
+                        return;
+                    }
+                }
                 if let Ok(nid) = db_state.db.add_notification(&target_home, &hit.category, &hit.severity, &hit.title, &hit.detail, Some(&hit.entity_id)) {
                     if nid > 0 {
                         info!("Notif #{nid} [{target_home}] {} — {}", hit.title, hit.name);
-                        // Archive event image snapshot locally onto disk for permanent history!
-                        if hit.category == "camera" && (hit.nest_event_id.is_some() || hit.entity_id.starts_with("camera.")) {
+                        // Fire configured per-camera trigger actions (HA light/switch + optional webhook)
+                        if !cam_cfg.webhook_url.trim().is_empty() || !cam_cfg.ha_action_entity.trim().is_empty() {
+                            let st_act = db_state.clone();
+                            let cfg_act = cam_cfg.clone();
+                            let title_act = hit.title.clone();
+                            let detail_act = hit.detail.clone();
+                            let home_act = target_home.clone();
+                            let u_act = ha_url_cb.clone();
+                            let t_act = ha_tok_cb.clone();
+                            tokio::spawn(async move {
+                                execute_camera_trigger_actions(&st_act.http, &u_act, &t_act, &home_act, &cfg_act, &title_act, &detail_act).await;
+                            });
+                        }
+                        // Archive event image snapshot locally onto disk for permanent 90-day history!
+                        if cam_cfg.save_snapshots && hit.category == "camera" && (hit.nest_event_id.is_some() || hit.entity_id.starts_with("camera.")) {
                             let st_img = db_state.clone();
                             let u = ha_url_cb.clone();
                             let t = ha_tok_cb.clone();
@@ -338,6 +370,8 @@ async fn main() {
         .route("/api/homes/{id}/notifications/read", post(api_home_notifications_read))
         .route("/api/homes/{id}/notifications/{nid}", delete(api_home_notification_delete))
         .route("/api/homes/{id}/notifications/{nid}/image", get(api_home_notification_image))
+        .route("/api/homes/{id}/camera-config/{entity_id}", get(api_home_camera_config_get).put(api_home_camera_config_put))
+        .route("/api/homes/{id}/camera-config/{entity_id}/test", post(api_home_camera_config_test))
         .route("/api/homes/{id}/ha/flow/start", post(api_home_ha_flow_start))
         .route("/api/homes/{id}/ha/credentials", post(api_home_ha_create_credentials))
         .route("/api/homes/{id}/ha/catalog", get(api_home_ha_catalog))
@@ -2183,4 +2217,156 @@ async fn api_home_notification_image(
         .header(axum::http::header::CACHE_CONTROL, "private, max-age=86400")
         .body(axum::body::Body::from(bytes))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+
+fn parse_hhmm(s: &str) -> Option<u32> {
+    let mut parts = s.trim().split(':');
+    let h: u32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    if h < 24 && m < 60 { Some(h * 60 + m) } else { None }
+}
+
+fn in_paris_schedule(start_hhmm: &str, end_hhmm: &str) -> bool {
+    let (Some(start), Some(end)) = (parse_hhmm(start_hhmm), parse_hhmm(end_hhmm)) else {
+        return true;
+    };
+    let paris = Utc::now().with_timezone(&Paris);
+    let now_min = paris.hour() * 60 + paris.minute();
+    if start <= end {
+        now_min >= start && now_min <= end
+    } else {
+        // Overnight window e.g. 22:00 -> 07:00
+        now_min >= start || now_min <= end
+    }
+}
+
+async fn execute_camera_trigger_actions(
+    http: &reqwest::Client,
+    ha_url: &str,
+    ha_token: &str,
+    home_id: &str,
+    cfg: &db::CameraConfigRecord,
+    title: &str,
+    detail: &str,
+) {
+    // 1. Optional Home Assistant action (e.g. turn on exterior light or siren switch)
+    let act_eid = cfg.ha_action_entity.trim();
+    if !act_eid.is_empty() && act_eid.contains('.') && !ha_url.is_empty() && !ha_token.is_empty() {
+        let dom = act_eid.split('.').next().unwrap_or("homeassistant").to_string();
+        let req = ha::HaServiceReq {
+            domain: dom,
+            service: "turn_on".to_string(),
+            entity_id: act_eid.to_string(),
+            data: None,
+        };
+        let _ = ha::call_service(http, ha_url, ha_token, &req).await;
+    }
+    // 2. Optional external Webhook POST (ntfy.sh, Slack, Discord, Telegram relay, custom)
+    let wh = cfg.webhook_url.trim();
+    if wh.starts_with("https://") || wh.starts_with("http://") {
+        let payload = serde_json::json!({
+            "source": "dari",
+            "home_id": home_id,
+            "entity_id": cfg.entity_id,
+            "title": title,
+            "message": detail,
+            "text": format!("[Dari · {home_id}] {title} — {detail}"),
+            "content": format!("**Dari · {home_id}** — {title}\n{detail}"),
+            "ts": Utc::now().timestamp(),
+        });
+        let _ = http
+            .post(wh)
+            .header("Title", format!("Dari · {title}"))
+            .json(&payload)
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await;
+    }
+}
+
+async fn api_home_camera_config_get(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, entity_id)): Path<(String, String)>,
+) -> Result<Json<db::CameraConfigRecord>, StatusCode> {
+    let cur = current_user_email(&headers);
+    if st.db.get_member_role(&id, cur.as_deref()).is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let h = st.db.get_home(&id).ok_or(StatusCode::NOT_FOUND)?;
+    let (url, tok, is_builtin) = resolve_home_ha(&st, &h).await;
+    if entity_id.starts_with("camera.") {
+        let integrations = st.db.list_home_integrations(&id);
+        let assignments = st.db.list_entity_assignments();
+        if !ha::entity_belongs_to_home(&st.http, &url, &tok, is_builtin, &id, &entity_id, &integrations, &assignments).await {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    Ok(Json(st.db.get_camera_config(&id, &entity_id)))
+}
+
+async fn api_home_camera_config_put(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, entity_id)): Path<(String, String)>,
+    Json(mut cfg): Json<db::CameraConfigRecord>,
+) -> Result<Json<db::CameraConfigRecord>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if !homes::can_manage(&role) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner ou admin requis."}))));
+    }
+    let h = st.db.get_home(&id).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Maison introuvable."})))
+    })?;
+    let (url, tok, is_builtin) = resolve_home_ha(&st, &h).await;
+    if entity_id.starts_with("camera.") {
+        let integrations = st.db.list_home_integrations(&id);
+        let assignments = st.db.list_entity_assignments();
+        if !ha::entity_belongs_to_home(&st.http, &url, &tok, is_builtin, &id, &entity_id, &integrations, &assignments).await {
+            return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Caméra non rattachée à cette maison."}))));
+        }
+    }
+    cfg.home_id = id.clone();
+    cfg.entity_id = entity_id.clone();
+    cfg.cooldown_sec = cfg.cooldown_sec.clamp(0, 3600);
+    st.db.upsert_camera_config(&cfg).map_err(|e| {
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")})))
+    })?;
+    Ok(Json(cfg))
+}
+
+async fn api_home_camera_config_test(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, entity_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if !homes::can_manage(&role) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner ou admin requis."}))));
+    }
+    let h = st.db.get_home(&id).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Maison introuvable."})))
+    })?;
+    let (url, tok, is_builtin) = resolve_home_ha(&st, &h).await;
+    if entity_id.starts_with("camera.") {
+        let integrations = st.db.list_home_integrations(&id);
+        let assignments = st.db.list_entity_assignments();
+        if !ha::entity_belongs_to_home(&st.http, &url, &tok, is_builtin, &id, &entity_id, &integrations, &assignments).await {
+            return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Caméra non rattachée à cette maison."}))));
+        }
+    }
+    let cfg = st.db.get_camera_config(&id, &entity_id);
+    let title = "Test trigger · Personne détectée";
+    let detail = format!("Test manuel depuis le cockpit caméra ({})", h.name);
+    let nid = st.db.add_notification(&id, "camera", "alert", title, &detail, Some(&entity_id)).unwrap_or(0);
+    execute_camera_trigger_actions(&st.http, &url, &tok, &id, &cfg, title, &detail).await;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "notification_id": nid,
+        "webhook_sent": !cfg.webhook_url.trim().is_empty(),
+        "ha_action_sent": !cfg.ha_action_entity.trim().is_empty(),
+    })))
 }

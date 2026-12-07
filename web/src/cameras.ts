@@ -2,6 +2,7 @@
    WebRTC sessions run ONLY while this page is active and the browser tab is visible; leaving the
    page or hiding the tab immediately closes the WebSocket so HA tears down the cloud stream. */
 import { getJSON, homeApi, send } from "./api";
+import { CameraStudio } from "./camera-studio";
 import { HaFlow } from "./ha-flow";
 import { pinButton, placementOf, PlaceTwin } from "./place";
 import { activeHa, activeHome, canManage, canManagePrimary, isPrimary, loadCameras, loadHa, S, type Page, type Topic } from "./store";
@@ -169,6 +170,8 @@ export class CamerasPage implements Page {
   private evQuery = "";
   private lbIdx = -1;
   private lbFiltered: NotificationItem[] = [];
+  private selectedCam: string | null = null;
+  private studio: CameraStudio | null = null;
   private flow!: HaFlow;
   private pt: PlaceTwin | null = null;
 
@@ -182,6 +185,8 @@ export class CamerasPage implements Page {
           <div class="en-twin" data-b="twin"></div>
           <div class="en-gaps" data-b="side"></div>
         </div>
+        <div class="cam-tabs" data-b="cam-tabs" hidden></div>
+        <div data-b="studio-host" hidden></div>
         <div class="cams" data-b="grid"></div>
         <section class="zone ca-ev" data-b="events-sec">
           <div class="ca-ev-hd">
@@ -260,6 +265,7 @@ export class CamerasPage implements Page {
     this.stopAllRtc();
     this.timers.forEach(clearInterval);
     this.timers = [];
+    this.closeStudio();
     this.flow.destroy();
     this.pt?.destroy();
     this.pt = null;
@@ -310,7 +316,7 @@ export class CamerasPage implements Page {
     this.stopRtc(entityId);
     const card = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(entityId)}"]`);
     if (!card) return;
-    const video = card.querySelector<HTMLVideoElement>("video");
+    const video = (this.studio?.entityId === entityId ? this.studio.getStageSlot()?.querySelector<HTMLVideoElement>("video") : null) ?? card.querySelector<HTMLVideoElement>("video");
     const img = card.querySelector<HTMLImageElement>("img");
     const st = card.querySelector<HTMLElement>("[data-rtc-status]");
     if (!video) return;
@@ -320,8 +326,10 @@ export class CamerasPage implements Page {
     const handle = startHaWebRtc(S.homeId, entityId, video, (state, detail) => {
       if (state === "connecting") {
         if (st) st.textContent = "Connexion WebRTC…";
+        if (this.studio?.entityId === entityId) this.studio.setLiveStatus("Connexion WebRTC…");
       } else if (state === "live") {
         if (st) st.textContent = "En direct · WebRTC";
+        if (this.studio?.entityId === entityId) this.studio.setLiveStatus("En direct · WebRTC");
         video.hidden = false;
         if (img) img.hidden = true;
       } else {
@@ -421,12 +429,14 @@ export class CamerasPage implements Page {
             ${batt}
             ${assignSel}
             ${pinButton("camera", c.entity_id, c.name)}
+            <button type="button" class="btn sm" data-open-cam="${esc(c.entity_id)}">Réglages</button>
             <button type="button" class="btn sm" data-rtc-toggle="${esc(c.entity_id)}">${paused ? "Direct" : "Pause"}</button>
           </figcaption>
         </figure>`;
       }),
     ];
     this.set("grid", cards.length ? cards.join("") : `<div class="zone empty-big">${ic("cam", 20)}<span>Aucune caméra</span></div>`);
+    this.renderCamTabs();
     this.startActiveRtc();
   }
 
@@ -444,6 +454,92 @@ export class CamerasPage implements Page {
   }
 
 
+
+
+  private renderCamTabs(): void {
+    const bar = this.root.querySelector<HTMLElement>('[data-b="cam-tabs"]');
+    if (!bar) return;
+    const ha = this.haCams();
+    if (!ha.length) {
+      bar.hidden = true;
+      this.closeStudio();
+      return;
+    }
+    if (this.selectedCam && !ha.some((c) => c.entity_id === this.selectedCam)) {
+      this.closeStudio();
+    }
+    bar.hidden = false;
+    bar.innerHTML = `<button type="button" class="dm-pill${!this.selectedCam ? " on" : ""}" data-cam-tab="">Vue d’ensemble</button>`
+      + ha.map((c) => `<button type="button" class="dm-pill${this.selectedCam === c.entity_id ? " on" : ""}" data-cam-tab="${esc(c.entity_id)}">${ic("cam", 13)} ${esc(c.name)}</button>`).join("");
+  }
+
+  private closeStudio(): void {
+    if (this.studio) {
+      // Reparent the live <video> back into its overview card seamlessly (ZERO WebRTC reconnect!)
+      const eid = this.studio.entityId;
+      const slot = this.studio.getStageSlot();
+      const video = slot?.querySelector("video");
+      const cardV = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(eid)}"] .cam-v`);
+      if (video && cardV) {
+        video.controls = true;
+        cardV.prepend(video);
+      }
+      this.studio.destroy();
+      this.studio = null;
+    }
+    this.selectedCam = null;
+    const host = this.root.querySelector<HTMLElement>('[data-b="studio-host"]');
+    const grid = this.root.querySelector<HTMLElement>('[data-b="grid"]');
+    const evSec = this.root.querySelector<HTMLElement>('[data-b="events-sec"]');
+    if (host) { host.hidden = true; host.innerHTML = ""; }
+    if (grid) grid.hidden = false;
+    if (evSec) evSec.hidden = false;
+    this.renderCamTabs();
+  }
+
+  private openStudio(entityId: string): void {
+    const cam = this.haCams().find((c) => c.entity_id === entityId);
+    if (!cam) return this.closeStudio();
+    if (this.studio?.entityId === entityId) return;
+    this.closeStudio();
+    this.selectedCam = entityId;
+    const host = this.root.querySelector<HTMLElement>('[data-b="studio-host"]');
+    const grid = this.root.querySelector<HTMLElement>('[data-b="grid"]');
+    const evSec = this.root.querySelector<HTMLElement>('[data-b="events-sec"]');
+    if (!host) return;
+    if (grid) grid.hidden = true;
+    if (evSec) evSec.hidden = true;
+    host.hidden = false;
+
+    const card = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(entityId)}"]`);
+    const video = card?.querySelector<HTMLVideoElement>("video") ?? null;
+    const stTxt = card?.querySelector<HTMLElement>("[data-rtc-status]")?.textContent ?? "En direct · WebRTC";
+
+    this.studio = new CameraStudio(
+      host,
+      entityId,
+      cam.name,
+      () => this.studio?.getStageSlot()?.querySelector<HTMLVideoElement>("video") ?? video,
+      (paused) => {
+        this.pausedRtc[entityId] = paused;
+        if (paused) {
+          this.stopRtc(entityId);
+          this.studio?.setLiveStatus("En pause · éco");
+        } else {
+          this.startOneRtc(entityId);
+        }
+      },
+    );
+    const slot = this.studio.getStageSlot();
+    if (slot && video) {
+      video.controls = false; // Studio provides custom HUD bar with Zoom, Pan, HD Snap, Mute & Fullscreen
+      video.hidden = false;
+      slot.appendChild(video);
+      void video.play().catch(() => {});
+    }
+    this.studio.setLiveStatus(stTxt);
+    this.renderCamTabs();
+  }
 
   private async loadEvents(): Promise<void> {
     const r = await getJSON<NotificationsResponse>(
@@ -567,6 +663,18 @@ export class CamerasPage implements Page {
 
   private onClick = async (e: Event) => {
     const t = e.target as HTMLElement;
+    const camTab = t.closest<HTMLButtonElement>("[data-cam-tab]");
+    if (camTab) {
+      const target = camTab.dataset.camTab || "";
+      if (!target) this.closeStudio();
+      else this.openStudio(target);
+      return;
+    }
+    const openBtn = t.closest<HTMLButtonElement>("[data-open-cam]");
+    if (openBtn) {
+      this.openStudio(openBtn.dataset.openCam!);
+      return;
+    }
     const evOpen = t.closest<HTMLElement>("[data-ev-open]");
     if (evOpen) { this.openLightbox(Number(evOpen.dataset.evOpen)); return; }
     const evtBtn = t.closest<HTMLButtonElement>("[data-evt]");

@@ -118,6 +118,60 @@ pub struct HourlyHabit {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CameraZone {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    #[serde(default = "default_true_db")]
+    pub active: bool,
+}
+
+fn default_true_db() -> bool { true }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CameraConfigRecord {
+    pub entity_id: String,
+    pub home_id: String,
+    pub enabled: bool,
+    pub notify_person: bool,
+    pub notify_motion: bool,
+    pub notify_sound: bool,
+    pub save_snapshots: bool,
+    pub schedule_enabled: bool,
+    pub schedule_start: String,   // "22:00"
+    pub schedule_end: String,     // "07:00"
+    pub cooldown_sec: i64,        // 15, 60, 300, 900
+    pub webhook_url: String,      // optional ntfy/Discord/Telegram/custom POST webhook
+    pub ha_action_entity: String, // optional light.*/switch.* to turn_on on trigger
+    pub zones: Vec<CameraZone>,
+}
+
+impl CameraConfigRecord {
+    pub fn default_for(home_id: &str, entity_id: &str) -> Self {
+        Self {
+            entity_id: entity_id.to_string(),
+            home_id: home_id.to_string(),
+            enabled: true,
+            notify_person: true,
+            notify_motion: true,
+            notify_sound: true,
+            save_snapshots: true,
+            schedule_enabled: false,
+            schedule_start: "22:00".to_string(),
+            schedule_end: "07:00".to_string(),
+            cooldown_sec: 30,
+            webhook_url: String::new(),
+            ha_action_entity: String::new(),
+            zones: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotificationRecord {
     pub id: i64,
     pub ts: i64,
@@ -348,6 +402,12 @@ impl Db {
                 read INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_notifications_home_ts ON notifications(home_id, ts DESC);
+            CREATE TABLE IF NOT EXISTS camera_configs (
+                entity_id TEXT PRIMARY KEY,
+                home_id TEXT NOT NULL,
+                config_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS cameras (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -1927,4 +1987,46 @@ impl Db {
         c.execute("DELETE FROM notifications WHERE home_id = ?1 AND id = ?2", params![home_id, id])?;
         Ok(())
     }
+
+    pub fn get_camera_config(&self, home_id: &str, entity_id: &str) -> CameraConfigRecord {
+        let c = self.conn.lock().unwrap();
+        let raw: Option<String> = c
+            .query_row(
+                "SELECT config_json FROM camera_configs WHERE entity_id = ?1",
+                params![entity_id],
+                |r| r.get(0),
+            )
+            .ok();
+        raw.and_then(|s| serde_json::from_str::<CameraConfigRecord>(&s).ok())
+            .map(|mut cfg| {
+                cfg.home_id = home_id.to_string();
+                cfg.entity_id = entity_id.to_string();
+                cfg
+            })
+            .unwrap_or_else(|| CameraConfigRecord::default_for(home_id, entity_id))
+    }
+
+    pub fn upsert_camera_config(&self, cfg: &CameraConfigRecord) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        let now = Utc::now().timestamp();
+        let json = serde_json::to_string(cfg).unwrap_or_else(|_| "{}".to_string());
+        c.execute(
+            "INSERT INTO camera_configs (entity_id, home_id, config_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(entity_id) DO UPDATE SET home_id = excluded.home_id, config_json = excluded.config_json, updated_at = excluded.updated_at",
+            params![cfg.entity_id, cfg.home_id, json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn last_notification_ts(&self, home_id: &str, entity_id: &str) -> i64 {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT COALESCE(MAX(ts), 0) FROM notifications WHERE home_id = ?1 AND entity_id = ?2",
+            params![home_id, entity_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+    }
+
 }

@@ -774,3 +774,41 @@ details.zone > :not(summary) { padding: 0 16px 16px; }
 .sentry-meta { position: absolute; left: 0; right: 0; bottom: 0; padding: 18px 10px 8px; background: linear-gradient(transparent, rgba(0,0,0,0.82)); display: flex; align-items: baseline; justify-content: space-between; gap: 8px; color: #f3f2ee; font-size: 12px; }
 .sentry-meta b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 550; }
 .sentry-meta span { font-family: var(--fm); font-size: 11px; color: rgba(255,255,255,0.78); flex-shrink: 0; }
+
+/* Per-camera 10/10 Studio Cockpit (tabs, digital zoom/pan HUD, visual zone editor, triggers) */
+.cam-tabs { display: flex; gap: 8px; flex-wrap: wrap; margin: 4px 0 14px; }
+.cam-tabs .dm-pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 13px; }
+.cs-wrap { padding: 18px; display: flex; flex-direction: column; gap: 16px; }
+.cs-top { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+.cs-h2 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -0.02em; }
+.cs-sub { display: block; font-size: 12px; color: var(--ink3); margin-top: 2px; }
+.cs-viewport { position: relative; aspect-ratio: 16 / 9; max-height: 62vh; width: 100%; border-radius: 14px; overflow: hidden; background: #000; border: 1px solid var(--zline); user-select: none; touch-action: none; }
+.cs-viewport.is-zoomed { cursor: grab; }
+.cs-viewport.is-zoomed:active { cursor: grabbing; }
+.cs-viewport.is-draw { cursor: crosshair; }
+.cs-panzoom { position: relative; width: 100%; height: 100%; transform-origin: center center; transition: transform 0.06s linear; }
+.cs-vslot, .cs-vslot video { width: 100%; height: 100%; object-fit: cover; display: block; background: #000; }
+.cs-zlayer { position: absolute; inset: 0; pointer-events: none; }
+.cs-zone-box { position: absolute; border: 2px solid var(--zc, var(--sol)); background: color-mix(in oklab, var(--zc, var(--sol)) 18%, transparent); border-radius: 8px; }
+.cs-zone-box.off { border-style: dashed; opacity: 0.45; }
+.cs-zone-box.draft { border-style: dashed; }
+.cs-zone-box span { position: absolute; top: 4px; left: 6px; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 5px; background: rgba(12,12,13,0.78); color: #fff; }
+.cs-hud-top { position: absolute; top: 10px; left: 12px; right: 12px; display: flex; align-items: center; justify-content: space-between; pointer-events: none; gap: 8px; }
+.cs-pill-live { padding: 3px 9px; border-radius: 999px; background: rgba(12,12,13,0.75); backdrop-filter: blur(8px); border: 1px solid rgba(255,255,255,0.14); font: 600 11px/1.3 var(--fm); color: #fff; }
+.cs-hud-hint { padding: 3px 9px; border-radius: 999px; background: rgba(12,12,13,0.65); backdrop-filter: blur(8px); font-size: 11px; color: rgba(255,255,255,0.78); }
+.cs-hud-bar { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); display: flex; align-items: center; gap: 4px; padding: 5px 8px; border-radius: 999px; background: rgba(12,12,13,0.82); backdrop-filter: blur(10px); border: 1px solid rgba(255,255,255,0.14); max-width: calc(100% - 20px); overflow-x: auto; }
+.cs-hbtn { padding: 5px 10px; border-radius: 999px; color: #f3f2ee; font-size: 12px; font-weight: 500; white-space: nowrap; transition: background 0.12s; }
+.cs-hbtn:hover { background: rgba(255,255,255,0.14); }
+.cs-hsep { width: 1px; height: 16px; background: rgba(255,255,255,0.16); margin: 0 2px; }
+.cs-info-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+.cs-mini-card { padding: 12px 14px; border-radius: 12px; border: 1px solid var(--zline); background: var(--bg); display: flex; flex-direction: column; gap: 3px; }
+.cs-mini-card b { font-size: 14px; color: var(--ink); }
+.cs-mini-card small { font-size: 11.5px; color: var(--ink3); }
+.cs-zlist { display: flex; flex-direction: column; gap: 8px; }
+.cs-zrow { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--zline); background: var(--bg); }
+.cs-zdot { width: 12px; height: 12px; border-radius: 999px; flex-shrink: 0; }
+.cs-zrow input[type="text"] { flex: 1; height: 32px; }
+.cs-ztog { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink2); cursor: pointer; }
+.cs-trig-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
+.cs-tcard { padding: 14px 16px; border-radius: 12px; border: 1px solid var(--zline); background: var(--bg); display: flex; flex-direction: column; gap: 10px; }
+.cs-time-row { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
