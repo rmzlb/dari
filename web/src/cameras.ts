@@ -198,6 +198,7 @@ export class CamerasPage implements Page {
   private lbIdx = -1;
   private lbFiltered: NotificationItem[] = [];
   private selectedCam: string | null = null;
+  private userChoseOverview = false;
   private studio: CameraStudio | null = null;
   private flow!: HaFlow;
   private pt: PlaceTwin | null = null;
@@ -298,6 +299,7 @@ export class CamerasPage implements Page {
   unmount(): void {
     if (this.hideTimer != null) { window.clearTimeout(this.hideTimer); this.hideTimer = null; }
     this.stopAllRtc();
+    if (this.studio) { this.studio.destroy(); this.studio = null; }
     this.timers.forEach(clearInterval);
     this.timers = [];
     this.closeStudio(true);
@@ -573,7 +575,14 @@ export class CamerasPage implements Page {
       }),
     ];
     this.set("grid", cards.length ? cards.join("") : `<div class="zone empty-big">${ic("cam", 20)}<span>Aucune caméra</span></div>`);
-    this.renderCamTabs();
+    if (ha.length > 0 && !this.userChoseOverview && local.length === 0) {
+      const target = this.selectedCam && ha.some((c) => c.entity_id === this.selectedCam)
+        ? this.selectedCam
+        : ha[0].entity_id;
+      this.openStudio(target);
+    } else {
+      this.renderCamTabs();
+    }
     this.startActiveRtc();
   }
 
@@ -813,8 +822,13 @@ export class CamerasPage implements Page {
     const camTab = t.closest<HTMLButtonElement>("[data-cam-tab]");
     if (camTab) {
       const target = camTab.dataset.camTab || "";
-      if (!target) this.closeStudio();
-      else this.openStudio(target);
+      if (!target) {
+        this.userChoseOverview = true;
+        this.closeStudio();
+      } else {
+        this.userChoseOverview = false;
+        this.openStudio(target);
+      }
       return;
     }
     const fsBtn = t.closest<HTMLButtonElement>("[data-open-fs]");
@@ -827,6 +841,7 @@ export class CamerasPage implements Page {
     }
     const openBtn = t.closest<HTMLButtonElement>("[data-open-cam]");
     if (openBtn) {
+      this.userChoseOverview = false;
       this.openStudio(openBtn.dataset.openCam!);
       return;
     }
