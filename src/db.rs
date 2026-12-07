@@ -399,6 +399,7 @@ impl Db {
                 title TEXT NOT NULL,
                 detail TEXT NOT NULL DEFAULT '',
                 entity_id TEXT,
+                image_path TEXT,
                 read INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_notifications_home_ts ON notifications(home_id, ts DESC);
@@ -443,6 +444,7 @@ impl Db {
             );
             ",
         )?;
+        let _ = conn.execute("ALTER TABLE notifications ADD COLUMN image_path TEXT", []);
         let _ = conn.execute("ALTER TABLE homes ADD COLUMN ha_url TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE homes ADD COLUMN ha_token TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE homes ADD COLUMN address TEXT NOT NULL DEFAULT ''", []);
