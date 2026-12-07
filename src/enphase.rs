@@ -68,7 +68,7 @@ impl EnphaseClient {
             .danger_accept_invalid_certs(true)
             .timeout(Duration::from_secs(10))
             .pool_max_idle_per_host(1)
-            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_idle_timeout(Duration::from_secs(45))
             .user_agent("MaisonTelemetry/1.0")
             .build()
             .expect("reqwest enphase client");
@@ -200,7 +200,7 @@ impl EnphaseClient {
         // Gentle backoff when Envoy is offline so its Wi-Fi chip can re-associate cleanly
         if self.consecutive_failures >= 2 {
             if let Some(ts) = self.last_attempt {
-                if ts.elapsed() < Duration::from_secs(25) {
+                if ts.elapsed() < Duration::from_secs(60) {
                     return self.offline_response(ip, 0);
                 }
             }
@@ -259,7 +259,7 @@ impl EnphaseClient {
 
                     // Extra metadata (today/7d solar kWh + 9 micro-inverters) only every 120s
                     let need_extra = match &self.extra_cache {
-                        Some((ts, t, _, invs)) => ts.elapsed() > Duration::from_secs(120) || invs.is_empty() || t.is_none(),
+                        Some((ts, _, _, invs)) => ts.elapsed() > Duration::from_secs(300) || invs.is_empty(),
                         None => true,
                     };
                     if need_extra {

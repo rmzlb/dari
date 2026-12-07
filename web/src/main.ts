@@ -49,8 +49,15 @@ function route(): void {
   window.scrollTo(0, 0);
 }
 
+let hideTimer: number | null = null;
+function disconnect(): void {
+  if (!stream) return;
+  stream.close();
+  stream = null;
+}
+
 function connect(): void {
-  if (stream) return;
+  if (stream || document.hidden) return;
   S.sse = "connecting";
   emit("sse");
   stream = new EventSource("/api/stream");
@@ -104,6 +111,19 @@ async function start(): Promise<void> {
   loadTariffs();
   loadMembers();
   loadPlacements();
+  document.addEventListener("visibilitychange", () => {
+    if (!hasPrimaryAccess() && S.homesLoaded) return;
+    if (document.hidden) {
+      if (hideTimer != null) window.clearTimeout(hideTimer);
+      hideTimer = window.setTimeout(() => { hideTimer = null; disconnect(); }, 15_000);
+    } else {
+      if (hideTimer != null) { window.clearTimeout(hideTimer); hideTimer = null; }
+      void getJSON<TelemetrySnapshot>("/api/overview").then((d) => {
+        if (d) { S.snap = d; emit("snap"); }
+      });
+      connect();
+    }
+  });
   const invTok = qs.get("invite");
   if (invTok) void shell.openInvite(invTok);
 }

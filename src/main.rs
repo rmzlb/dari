@@ -356,7 +356,7 @@ async fn collector_loop(state: Arc<AppState>) {
         // - 10s when at least one dashboard client is watching SSE
         // - 60s when idle (night/background) -> ~30x less TLS load on Envoy Wi-Fi chip!
         let viewers = state.tx.receiver_count();
-        let envoy_interval = if viewers > 0 { 12 } else { 60 };
+        let envoy_interval = if viewers > 0 { 30 } else { 60 };
         let enphase = if last_enphase_poll == 0 || (now_ts - last_enphase_poll) >= envoy_interval {
             last_enphase_poll = now_ts;
             let polled = enphase_client.poll(&sec.envoy_ip, &sec.enphase_token).await;
