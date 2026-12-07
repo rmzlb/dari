@@ -66,7 +66,7 @@ export interface HaEntity {
   entity_id: string; domain: string; name: string; state: string;
   unit: string | null; device_class: string | null;
   current_temp: number | null; target_temp: number | null;
-  hvac_modes: string[]; brightness_pct: number | null; last_changed: string;
+  hvac_modes: string[]; brightness_pct: number | null; battery_pct?: number | null; last_changed: string;
 }
 export interface HomeIntegration { entry_id: string; home_id: string; domain: string; title: string; created_at: number; }
 export interface HaOverview {
@@ -189,3 +189,19 @@ export interface SeenLoad { key: LoadKey; count: number; kwh: number; eur: numbe
 export interface LoadsReport { available: boolean; from: number; to: number; seen: SeenLoad[]; episode: Episode | null; base_kw: number | null; }
 export type PlaceKind = "lan" | "camera" | "ha";
 export interface Placement { kind: PlaceKind; key: string; level: number; x: number | null; y: number | null; angle: number | null; owner: string; }
+
+export interface NotificationItem {
+  id: number;
+  ts: number;
+  home_id: string;
+  category: string;
+  severity: string;
+  title: string;
+  detail: string;
+  entity_id: string | null;
+  read: boolean;
+}
+export interface NotificationsResponse {
+  items: NotificationItem[];
+  unread_count: number;
+}

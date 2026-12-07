@@ -5,7 +5,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tracing::info;
 
@@ -30,6 +30,7 @@ pub struct HaEntity {
     pub target_temp: Option<f64>,
     pub hvac_modes: Vec<String>,
     pub brightness_pct: Option<u8>,
+    pub battery_pct: Option<u8>,
     pub last_changed: String,
 }
 
@@ -203,7 +204,9 @@ pub async fn fetch_overview(
     url: &str,
     token: &str,
     is_builtin_hub: bool,
+    home_id: &str,
     integrations: Vec<HomeIntegration>,
+    assignments: &HashMap<String, String>,
 ) -> HaOverview {
     let base = clean_base(url);
     let tok = token.trim();
@@ -279,8 +282,14 @@ pub async fn fetch_overview(
         }
     };
 
-    // On shared built-in hub, if this home has 0 integrations linked yet, return clean empty state (no noise!)
-    if is_builtin_hub && integrations.is_empty() {
+    let assigned_to_this: HashSet<String> = assignments
+        .iter()
+        .filter(|(_, hid)| hid.as_str() == home_id)
+        .map(|(eid, _)| eid.clone())
+        .collect();
+
+    // On shared built-in hub, if this home has 0 integrations AND 0 assigned entities, return clean empty state
+    if is_builtin_hub && integrations.is_empty() && assigned_to_this.is_empty() {
         return HaOverview {
             configured: true,
             reachable: true,
@@ -301,7 +310,18 @@ pub async fn fetch_overview(
     }
 
     let allowed: Option<HashSet<String>> = if is_builtin_hub {
-        Some(allowed_entities_for_entries(client, &base, tok, &integrations).await)
+        let mut set = if integrations.is_empty() {
+            HashSet::new()
+        } else {
+            allowed_entities_for_entries(client, &base, tok, &integrations).await
+        };
+        // Remove entities explicitly reassigned to another home (or "__hidden__")
+        set.retain(|eid| assignments.get(eid).map(|h| h.as_str() == home_id).unwrap_or(true));
+        // Add entities explicitly assigned to this home
+        for eid in assigned_to_this {
+            set.insert(eid);
+        }
+        Some(set)
     } else {
         None
     };
@@ -316,6 +336,25 @@ pub async fn fetch_overview(
         Ok(r) if r.status().is_success() => r.json::<Vec<Value>>().await.unwrap_or_default(),
         _ => Vec::new(),
     };
+
+    // Pre-index battery sensors (e.g. Blink / Reolink / Ring / Tapo) by entity slug prefix
+    let mut battery_by_slug: HashMap<String, u8> = HashMap::new();
+    for st in &raw_states {
+        let Some(eid) = st.get("entity_id").and_then(|s| s.as_str()) else { continue };
+        let attrs = st.get("attributes").unwrap_or(&Value::Null);
+        let dc = attrs.get("device_class").and_then(|s| s.as_str()).unwrap_or("");
+        if eid.starts_with("sensor.") && (dc == "battery" || eid.ends_with("_battery") || eid.ends_with("_batterie")) {
+            if let Ok(v) = st.get("state").and_then(|s| s.as_str()).unwrap_or("").parse::<f64>() {
+                let pct = v.clamp(0.0, 100.0).round() as u8;
+                let slug = eid.trim_start_matches("sensor.")
+                    .trim_end_matches("_battery_level")
+                    .trim_end_matches("_battery")
+                    .trim_end_matches("_batterie")
+                    .to_string();
+                battery_by_slug.insert(slug, pct);
+            }
+        }
+    }
 
     let mut matched_count = 0usize;
     let mut climates = Vec::new();
@@ -373,6 +412,19 @@ pub async fn fetch_overview(
             target_temp,
             hvac_modes,
             brightness_pct,
+            battery_pct: attrs
+                .get("battery_level")
+                .or_else(|| attrs.get("battery"))
+                .and_then(|x| x.as_f64())
+                .map(|v| v.clamp(0.0, 100.0).round() as u8)
+                .or_else(|| {
+                    if domain == "camera" {
+                        let slug = eid.trim_start_matches("camera.");
+                        battery_by_slug.get(slug).copied()
+                    } else {
+                        None
+                    }
+                }),
             last_changed,
         };
 
@@ -1355,4 +1407,143 @@ pub async fn bridge_camera_webrtc(
         }
     }
     let _ = ha_tx.close().await;
+}
+
+
+/// Strict server-side authorization check: verifies `entity_id` belongs to `home_id`.
+/// Enforces HTTP 403 across snapshot proxy, WebRTC signaling, and HA service calls.
+pub async fn entity_belongs_to_home(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    is_builtin_hub: bool,
+    home_id: &str,
+    entity_id: &str,
+    integrations: &[HomeIntegration],
+    assignments: &HashMap<String, String>,
+) -> bool {
+    if !is_builtin_hub {
+        return true;
+    }
+    if let Some(assigned_home) = assignments.get(entity_id) {
+        return assigned_home == home_id;
+    }
+    if integrations.is_empty() {
+        return false;
+    }
+    let allowed = allowed_entities_for_entries(client, &clean_base(url), token.trim(), integrations).await;
+    allowed.contains(entity_id)
+}
+
+fn format_camera_event_fr(ev_type: &str) -> Option<(&'static str, &'static str)> {
+    match ev_type {
+        "camera_person" | "person" => Some(("Personne détectée", "alert")),
+        "doorbell_chime" | "ring" | "doorbell" => Some(("Sonnette déclenchée", "alert")),
+        "camera_package" | "package" => Some(("Colis détecté", "info")),
+        "camera_vehicle" | "vehicle" => Some(("Véhicule détecté", "info")),
+        "camera_animal" | "animal" => Some(("Animal détecté", "info")),
+        "camera_motion" | "motion" => Some(("Mouvement détecté", "info")),
+        "camera_sound" | "sound" => Some(("Son détecté", "info")),
+        _ => None,
+    }
+}
+
+/// Long-running background subscriber on Home Assistant's `state_changed` bus.
+/// Captures AI camera events (`event.*` from Google Nest Pub/Sub, Blink, Reolink, etc.)
+/// and stores them strictly under the owning home's notifications feed.
+pub async fn run_event_listener(
+    ha_url: String,
+    ha_token: String,
+    on_event: impl Fn(String, String, String, String, String) + Send + Sync + 'static,
+) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as TgMsg;
+
+    let ws_url = format!(
+        "{}/api/websocket",
+        clean_base(&ha_url)
+            .replacen("https://", "wss://", 1)
+            .replacen("http://", "ws://", 1)
+    );
+
+    loop {
+        if ha_url.trim().is_empty() || ha_token.trim().is_empty() {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            continue;
+        }
+        let Ok((stream, _)) = tokio_tungstenite::connect_async(&ws_url).await else {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            continue;
+        };
+        let (mut tx, mut rx) = stream.split();
+        let _ = rx.next().await; // auth_required
+        if tx
+            .send(TgMsg::Text(json!({"type":"auth","access_token": ha_token.trim()}).to_string().into()))
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            continue;
+        }
+        match rx.next().await {
+            Some(Ok(TgMsg::Text(t))) if t.contains("\"auth_ok\"") => {}
+            _ => {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                continue;
+            }
+        }
+        if tx
+            .send(TgMsg::Text(json!({"id": 1, "type": "subscribe_events", "event_type": "state_changed"}).to_string().into()))
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            continue;
+        }
+        info!("HA real-time camera event listener connected ({ws_url})");
+
+        while let Some(Ok(msg)) = rx.next().await {
+            let TgMsg::Text(txt) = msg else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
+            if v.get("type").and_then(|s| s.as_str()) != Some("event") {
+                continue;
+            }
+            let Some(eid) = v.pointer("/event/data/entity_id").and_then(|s| s.as_str()) else { continue };
+            if !eid.starts_with("event.") {
+                continue;
+            }
+            let Some(new_state) = v.pointer("/event/data/new_state") else { continue };
+            let state_str = new_state.get("state").and_then(|s| s.as_str()).unwrap_or("");
+            if state_str.is_empty() || state_str == "unknown" || state_str == "unavailable" {
+                continue;
+            }
+            // Only fire when state actually changed from a previous value (avoid startup replay spam)
+            let old_state_str = v.pointer("/event/data/old_state/state").and_then(|s| s.as_str()).unwrap_or("");
+            if old_state_str.is_empty() || old_state_str == state_str {
+                continue;
+            }
+            let ev_type = new_state
+                .pointer("/attributes/event_type")
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            let Some((label_fr, sev)) = format_camera_event_fr(ev_type) else { continue };
+            let friendly = new_state
+                .pointer("/attributes/friendly_name")
+                .and_then(|s| s.as_str())
+                .unwrap_or(eid)
+                .trim_end_matches(" Mouvement")
+                .trim_end_matches(" Motion")
+                .to_string();
+
+            // Map `event.<slug>_mouvement` back to `camera.<slug>` for clean assignment resolution
+            let cam_eid = format!(
+                "camera.{}",
+                eid.trim_start_matches("event.")
+                    .trim_end_matches("_mouvement")
+                    .trim_end_matches("_motion")
+            );
+            on_event(cam_eid, eid.to_string(), friendly, label_fr.to_string(), sev.to_string());
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
 }

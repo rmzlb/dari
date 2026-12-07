@@ -1,0 +1,165 @@
+/* Dedicated Notifications center (#notifs): per-home AI camera events (Nest/Blink/Reolink),
+   LAN security alerts, energy events, plus optional native browser/OS push alerts. */
+import { homeApi, send } from "./api";
+import { activeHome, activeNotifs, loadNotifs, S, type Page, type Topic } from "./store";
+import type { NotificationItem } from "./types";
+import { esc, ic } from "./ui";
+
+type Cat = "all" | "camera" | "network" | "energy";
+const CATS: [Cat, string][] = [
+  ["all", "Toutes"],
+  ["camera", "Caméras IA"],
+  ["network", "Réseau"],
+  ["energy", "Énergie"],
+];
+
+function relTime(ts: number): string {
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+  const d = new Date(ts * 1000);
+  const hhmm = d.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+  if (diff < 60) return `à l’instant · ${hhmm}`;
+  if (diff < 3600) return `il y a ${Math.floor(diff / 60)} min · ${hhmm}`;
+  if (diff < 86400) return `il y a ${Math.floor(diff / 3600)} h · ${hhmm}`;
+  return `${d.toLocaleDateString("fr-FR", { day: "numeric", month: "short" })} · ${hhmm}`;
+}
+
+function catIcon(cat: string): string {
+  if (cat === "camera") return ic("cam", 15);
+  if (cat === "network") return ic("wifi", 15);
+  return ic("zap", 15);
+}
+
+function catHref(cat: string): string {
+  if (cat === "camera") return "#cameras";
+  if (cat === "network") return "#network";
+  return "#energy";
+}
+
+export class NotifsPage implements Page {
+  private root!: HTMLElement;
+  private cat: Cat = "all";
+
+  mount(root: HTMLElement): void {
+    this.root = root;
+    const h = activeHome();
+    root.innerHTML = `<div class="page">
+      <div class="dm-hd">
+        <div>
+          <h1 class="dm-h1">Notifications · ${esc(h?.name ?? "Maison")}</h1>
+          <p class="dm-lead" data-b="sub">Événements IA caméras, sécurité réseau et alertes isolés sur ${esc(h?.name ?? "cette maison")}.</p>
+        </div>
+        <div class="dm-hd-acts">
+          <button type="button" class="btn sm" data-act="os-push" data-b="os-btn"></button>
+          <button type="button" class="btn sm" data-act="read-all">Tout marquer lu</button>
+          <button type="button" class="btn sm" data-act="refresh">${ic("refresh", 13)} Actualiser</button>
+        </div>
+      </div>
+      <div class="dm-pills" data-b="pills">
+        ${CATS.map(([k, lbl]) => `<button type="button" class="dm-pill${this.cat === k ? " on" : ""}" data-ncat="${k}">${lbl}</button>`).join("")}
+      </div>
+      <div class="zone nf-list" data-b="list"></div>
+    </div>`;
+    root.addEventListener("click", this.onClick);
+    void loadNotifs();
+    this.render();
+  }
+
+  update(t: Topic): void {
+    if (t === "notifs" || t === "homes") this.render();
+  }
+
+  unmount(): void {
+    this.root.removeEventListener("click", this.onClick);
+  }
+
+  private renderOsBtn(): void {
+    const btn = this.root.querySelector<HTMLButtonElement>('[data-b="os-btn"]');
+    if (!btn) return;
+    if (typeof Notification === "undefined") {
+      btn.hidden = true;
+      return;
+    }
+    const enabled = localStorage.getItem("dari_browser_notifs") === "1" && Notification.permission === "granted";
+    btn.classList.toggle("pri", enabled);
+    btn.innerHTML = `${ic("bell", 13)} ${enabled ? "Alertes navigateur actives" : "Activer alertes navigateur"}`;
+  }
+
+  private render(): void {
+    this.renderOsBtn();
+    const data = activeNotifs();
+    const h = activeHome();
+    const sub = this.root.querySelector('[data-b="sub"]');
+    const listEl = this.root.querySelector('[data-b="list"]');
+    if (!listEl) return;
+
+    const all = data?.items ?? [];
+    const unread = data?.unread_count ?? 0;
+    if (sub) {
+      sub.textContent = unread > 0
+        ? `${unread} non lue${unread > 1 ? "s" : ""} · flux temps réel isolé sur ${h?.name ?? "cette maison"}`
+        : `Tout est à jour · événements IA caméras & réseau isolés sur ${h?.name ?? "cette maison"}`;
+    }
+
+    const items: NotificationItem[] = this.cat === "all" ? all : all.filter((x) => x.category === this.cat);
+    if (!items.length) {
+      listEl.innerHTML = `<div class="empty-big">${ic("bell", 20)}<span>Aucune notification${this.cat !== "all" ? " dans cette catégorie" : ""} pour le moment</span></div>`;
+      return;
+    }
+
+    listEl.innerHTML = items.map((n) => `
+      <div class="nf-row${n.read ? "" : " unread"}${n.severity === "alert" ? " sev-alert" : ""}">
+        <span class="nf-ico">${catIcon(n.category)}</span>
+        <div class="nf-main">
+          <div class="nf-top"><b>${esc(n.title)}</b><span class="nf-time">${esc(relTime(n.ts))}</span></div>
+          ${n.detail ? `<p class="nf-det">${esc(n.detail)}</p>` : ""}
+        </div>
+        <div class="nf-acts">
+          <a class="btn sm" href="${catHref(n.category)}">Voir</a>
+          ${!n.read ? `<button type="button" class="btn sm" data-read="${n.id}" title="Marquer lu">${ic("check", 13)}</button>` : ""}
+          <button type="button" class="ibtn" data-del="${n.id}" aria-label="Supprimer">${ic("x", 14)}</button>
+        </div>
+      </div>`).join("");
+  }
+
+  private onClick = async (e: Event) => {
+    const t = e.target as HTMLElement;
+    const pill = t.closest<HTMLButtonElement>("[data-ncat]");
+    if (pill) {
+      this.cat = pill.dataset.ncat as Cat;
+      this.root.querySelectorAll<HTMLButtonElement>("[data-ncat]").forEach((b) => b.classList.toggle("on", b.dataset.ncat === this.cat));
+      this.render();
+      return;
+    }
+    const readBtn = t.closest<HTMLButtonElement>("[data-read]");
+    if (readBtn) {
+      await send("POST", homeApi(S.homeId, "/notifications/read"), { id: Number(readBtn.dataset.read) });
+      void loadNotifs();
+      return;
+    }
+    const delBtn = t.closest<HTMLButtonElement>("[data-del]");
+    if (delBtn) {
+      await send("DELETE", homeApi(S.homeId, `/notifications/${Number(delBtn.dataset.del)}`));
+      void loadNotifs();
+      return;
+    }
+    const act = t.closest<HTMLButtonElement>("[data-act]")?.dataset.act;
+    if (act === "refresh") {
+      void loadNotifs();
+    } else if (act === "read-all") {
+      await send("POST", homeApi(S.homeId, "/notifications/read"), {});
+      void loadNotifs();
+    } else if (act === "os-push" && typeof Notification !== "undefined") {
+      const enabled = localStorage.getItem("dari_browser_notifs") === "1" && Notification.permission === "granted";
+      if (enabled) {
+        localStorage.setItem("dari_browser_notifs", "0");
+      } else {
+        const perm = await Notification.requestPermission();
+        if (perm === "granted") {
+          localStorage.setItem("dari_browser_notifs", "1");
+          new Notification("Dari · Alertes activées", { body: `Vous recevrez les alertes IA en direct pour ${activeHome()?.name ?? "votre maison"}.` });
+        }
+      }
+      this.renderOsBtn();
+    }
+  };
+}

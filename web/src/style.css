@@ -730,3 +730,21 @@ details.zone > :not(summary) { padding: 0 16px 16px; }
 .fl-radio { display: flex; align-items: center; gap: 9px; padding: 8px 10px; border-radius: 9px; border: 1px solid var(--zline); background: var(--bg); cursor: pointer; font-size: 13px; color: var(--ink); }
 .fl-radio:hover { background: var(--tip); }
 .fl-radio input { width: 16px; height: 16px; accent-color: var(--ink); }
+
+/* Notifications top-bar badge, #notifs center & per-camera home selector */
+.nf-bell { position: relative; }
+.nf-badge { position: absolute; top: -4px; right: -4px; min-width: 17px; height: 17px; padding: 0 4px; border-radius: 999px; background: var(--alert); color: #fff; font: 650 10px/17px var(--fm); text-align: center; box-shadow: 0 0 0 2px var(--bg); }
+.nf-list { padding: 6px; display: flex; flex-direction: column; gap: 4px; }
+.nf-row { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 12px; border: 1px solid transparent; transition: background 0.12s; }
+.nf-row:hover { background: var(--tip); }
+.nf-row.unread { background: color-mix(in oklab, var(--sol) 7%, var(--zone)); border-color: color-mix(in oklab, var(--sol) 26%, var(--zline)); }
+.nf-row.unread.sev-alert { background: color-mix(in oklab, var(--alert) 8%, var(--zone)); border-color: color-mix(in oklab, var(--alert) 30%, var(--zline)); }
+.nf-ico { width: 34px; height: 34px; border-radius: 10px; background: var(--bg); border: 1px solid var(--zline); display: grid; place-items: center; flex-shrink: 0; color: var(--ink2); }
+.nf-row.sev-alert .nf-ico { color: var(--alert); border-color: color-mix(in oklab, var(--alert) 35%, var(--zline)); }
+.nf-main { flex: 1; min-width: 0; }
+.nf-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.nf-top b { font-size: 13.5px; color: var(--ink); }
+.nf-time { font: 400 11px/1.2 var(--fm); color: var(--ink3); }
+.nf-det { margin: 3px 0 0; font-size: 12.5px; color: var(--ink2); }
+.nf-acts { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.cam-home-sel { width: auto !important; height: 28px !important; padding: 0 8px !important; font-size: 11.5px !important; border-radius: 8px !important; background: var(--zone) !important; color: var(--ink2) !important; border: 1px solid var(--zline) !important; cursor: pointer; }

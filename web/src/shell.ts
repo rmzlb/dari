@@ -1,14 +1,14 @@
 /* App chrome: top bar (home switcher, live state, weather), mobile dock, alert bar, ⌘K palette, new-home dialog. */
 import { getJSON, homeApi, send } from "./api";
-import { activeHa, activeHome, activeWeather, canManagePrimary, emit, isPrimary, loadHomes, S, SECTIONS, switchHome, type Section, type Topic } from "./store";
+import { activeHa, activeHome, activeNotifs, activeWeather, canManagePrimary, emit, isPrimary, loadHomes, S, SECTIONS, switchHome, type Section, type Topic } from "./store";
 import type { AnomalyRecord, HomePublic } from "./types";
 import { esc, hm, ic, nf, say, val } from "./ui";
 
 /* Dari emblem: two interlaced squares (eight-point star) around the hearth. */
 const DARI_MARK = `<svg width="30" height="30" viewBox="0 0 64 64" fill="none" aria-hidden="true"><path d="M19.5 64V42.43A20.5 20.5 0 0 1 32 14A20.5 20.5 0 0 1 44.5 42.43V64Z" fill="currentColor"/><path d="M32 26.9L33.52 28.43L35.68 28.43L35.68 30.58L37.2 32.1L35.68 33.63L35.68 35.78L33.52 35.78L32 37.3L30.48 35.78L28.32 35.78L28.32 33.63L26.8 32.1L28.32 30.58L28.32 28.43L30.48 28.43Z" fill="var(--sol)"/></svg>`;
 
-export const SECTION_LABEL: Record<Section, string> = { energy: "Énergie", network: "Réseau", cameras: "Caméras", domotique: "Domotique", settings: "Réglages" };
-const SECTION_ICON: Record<Section, string> = { energy: "zap", network: "wifi", cameras: "cam", domotique: "bulb", settings: "sliders" };
+export const SECTION_LABEL: Record<Section, string> = { energy: "Énergie", network: "Réseau", cameras: "Caméras", domotique: "Domotique", notifs: "Notifs", settings: "Réglages" };
+const SECTION_ICON: Record<Section, string> = { energy: "zap", network: "wifi", cameras: "cam", domotique: "bulb", notifs: "bell", settings: "sliders" };
 const NET_KINDS = ["new_mac", "freebox_cpu", "freebox_upload", "freebox_offline"];
 const SETTINGS_TABS: [string, string, boolean][] = [["maison", "Maison", false], ["acces", "Accès", false], ["tarifs", "Tarifs et alertes", true], ["historique", "Historique", true], ["sources", "Sources", true], ["appareils", "Appareils", true]];
 
@@ -33,6 +33,7 @@ export class Shell {
         <div class="tools">
           <span class="wx" data-b="wx"></span>
           <button type="button" class="kbtn" data-act="ck" aria-label="Rechercher">${ic("search", 14)}<span class="kk">⌘K</span></button>
+          <a class="kbtn nf-bell" href="#notifs" data-nav="notifs" aria-label="Notifications">${ic("bell", 14)}<span class="nf-badge" data-b="nf-badge" hidden></span></a>
           <a class="kbtn" href="#settings" data-nav="settings" aria-label="Réglages">${ic("sliders", 14)}</a>
         </div>
       </header>
@@ -86,7 +87,8 @@ export class Shell {
   }
 
   update(t: Topic): void {
-    if (t === "homes" || t === "home") { this.renderHome(); this.renderLive(); this.renderAlerts(); this.renderWx(); }
+    if (t === "homes" || t === "home") { this.renderHome(); this.renderLive(); this.renderAlerts(); this.renderWx(); this.renderNotifBadge(); }
+    if (t === "notifs") this.renderNotifBadge();
     if (t === "snap" || t === "sse" || t === "ha") { this.renderLive(); this.renderAlerts(); }
     if (t === "weather" || t === "snap") this.renderWx();
   }
@@ -96,6 +98,14 @@ export class Shell {
       if (a.dataset.nav === s) a.setAttribute("aria-current", "page");
       else a.removeAttribute("aria-current");
     });
+  }
+
+  private renderNotifBadge(): void {
+    const el = this.root.querySelector<HTMLElement>('[data-b="nf-badge"]');
+    if (!el) return;
+    const n = activeNotifs()?.unread_count ?? 0;
+    el.hidden = n <= 0;
+    el.textContent = n > 99 ? "99+" : String(n);
   }
 
   private renderHome(): void {

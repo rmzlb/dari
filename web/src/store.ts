@@ -1,12 +1,12 @@
 /* App state shared by the shell and the pages, with a tiny topic bus. */
 import { getJSON, homeApi } from "./api";
 import type {
-  AccessEmailsResponse, CamerasOverview, CreTariffCatalog, HaOverview, HomeMember, HomePublic, Placement, TelemetrySnapshot, WeatherData,
+  AccessEmailsResponse, CamerasOverview, CreTariffCatalog, HaOverview, HomeMember, HomePublic, NotificationsResponse, Placement, TelemetrySnapshot, WeatherData,
 } from "./types";
 
-export type Section = "energy" | "network" | "cameras" | "domotique" | "settings";
-export const SECTIONS: Section[] = ["energy", "network", "cameras", "domotique", "settings"];
-export type Topic = "snap" | "sse" | "homes" | "home" | "ha" | "weather" | "members" | "cameras" | "access" | "tariffs" | "query" | "placements";
+export type Section = "energy" | "network" | "cameras" | "domotique" | "notifs" | "settings";
+export const SECTIONS: Section[] = ["energy", "network", "cameras", "domotique", "notifs", "settings"];
+export type Topic = "snap" | "sse" | "homes" | "home" | "ha" | "weather" | "members" | "cameras" | "access" | "tariffs" | "query" | "placements" | "notifs";
 
 export const S = {
   section: "energy" as Section,
@@ -27,6 +27,8 @@ export const S = {
   netQuery: "",
   /** Where devices sit on the plan of the active home, and who they belong to. */
   placements: [] as Placement[],
+  notifs: {} as Record<string, NotificationsResponse>,
+  lastNotifId: {} as Record<string, number>,
 };
 
 const listeners = new Set<(t: Topic) => void>();
@@ -51,6 +53,9 @@ export function hasPrimaryAccess(): boolean {
 }
 export function activeHa(): HaOverview | null {
   return S.ha[S.homeId] ?? null;
+}
+export function activeNotifs(): NotificationsResponse | null {
+  return S.notifs[S.homeId] ?? null;
 }
 export function role(): string {
   return activeHome()?.my_role ?? "member";
@@ -135,6 +140,28 @@ export async function loadPlacements(id = S.homeId): Promise<void> {
   }
 }
 
+
+export async function loadNotifs(id = S.homeId): Promise<void> {
+  const r = await getJSON<NotificationsResponse>(homeApi(id, "/notifications"));
+  if (!r || !Array.isArray(r.items)) return;
+  const prevMax = S.lastNotifId[id];
+  const top = r.items[0];
+  if (top) {
+    if (prevMax != null && top.id > prevMax && !top.read) {
+      if (typeof Notification !== "undefined" && Notification.permission === "granted" && localStorage.getItem("dari_browser_notifs") === "1") {
+        const hName = S.homes.find((h) => h.id === id)?.name ?? id;
+        const n = new Notification(`Dari · ${hName} — ${top.title}`, { body: top.detail });
+        n.onclick = () => { window.focus(); location.hash = top.category === "camera" ? "#cameras" : "#notifs"; };
+      }
+    }
+    S.lastNotifId[id] = top.id;
+  } else if (prevMax == null) {
+    S.lastNotifId[id] = 0;
+  }
+  S.notifs[id] = r;
+  emit("notifs");
+}
+
 export function switchHome(id: string): void {
   if (id === S.homeId) return;
   S.homeId = id;
@@ -146,6 +173,7 @@ export function switchHome(id: string): void {
   loadHa(id);
   loadWeather(id);
   loadPlacements(id);
+  loadNotifs(id);
 }
 
 export interface Page {

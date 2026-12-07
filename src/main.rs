@@ -208,6 +208,38 @@ async fn main() {
         ha_import_staging: RwLock::new(std::collections::HashMap::new()),
     });
 
+    // Spawn real-time Home Assistant AI camera event listener (Nest Pub/Sub, Blink, Reolink...)
+    {
+        let ev_state = state.clone();
+        tokio::spawn(async move {
+            let sec = ev_state.secrets.read().await.clone();
+            let ha_url = sec.ha_internal_url.clone();
+            let ha_tok = sec.ha_internal_token.clone();
+            let db_state = ev_state.clone();
+            ha::run_event_listener(ha_url, ha_tok, move |cam_eid, ev_eid, cam_name, label, sev| {
+                let assignments = db_state.db.list_entity_assignments();
+                let target_home = assignments
+                    .get(&cam_eid)
+                    .or_else(|| assignments.get(&ev_eid))
+                    .cloned()
+                    .or_else(|| {
+                        // Fallback to the first home that owns any integration (primary home)
+                        db_state.db.list_all_home_integrations().first().map(|i| i.home_id.clone())
+                    })
+                    .unwrap_or_else(|| "bulle".to_string());
+                if target_home == "__hidden__" {
+                    return;
+                }
+                let detail = format!("{cam_name} · détection IA en temps réel");
+                if let Ok(nid) = db_state.db.add_notification(&target_home, "camera", &sev, &label, &detail, Some(&cam_eid)) {
+                    if nid > 0 {
+                        info!("Notif #{nid} [{target_home}] {label} — {cam_name}");
+                    }
+                }
+            }).await;
+        });
+    }
+
     // Sync saved local cameras into go2rtc on startup
     {
         let sync_state = state.clone();
@@ -270,6 +302,10 @@ async fn main() {
         .route("/api/homes/{id}/ha/service", post(api_home_ha_service))
         .route("/api/homes/{id}/ha/camera/{entity_id}", get(api_home_ha_camera))
         .route("/api/homes/{id}/ha/camera/{entity_id}/webrtc", get(api_home_ha_camera_webrtc))
+        .route("/api/homes/{id}/ha/entities/assign", axum::routing::put(api_home_ha_assign_entity))
+        .route("/api/homes/{id}/notifications", get(api_home_notifications))
+        .route("/api/homes/{id}/notifications/read", post(api_home_notifications_read))
+        .route("/api/homes/{id}/notifications/{nid}", delete(api_home_notification_delete))
         .route("/api/homes/{id}/ha/flow/start", post(api_home_ha_flow_start))
         .route("/api/homes/{id}/ha/credentials", post(api_home_ha_create_credentials))
         .route("/api/homes/{id}/ha/catalog", get(api_home_ha_catalog))
@@ -373,6 +409,16 @@ async fn collector_loop(state: Arc<AppState>) {
             let mut fbx = freebox_client.poll(&sec.freebox_host, &sec.freebox_app_token).await;
             if !fbx.hosts.is_empty() {
                 newly_untrusted = state.db.sync_lan_devices(&mut fbx.hosts, now_ts);
+                for dev in &newly_untrusted {
+                    let _ = state.db.add_notification(
+                        "bulle",
+                        "network",
+                        "alert",
+                        &format!("Nouvel appareil sur le Wi-Fi : {}", dev.name),
+                        &format!("IP {} · MAC {} ({})", dev.ip, dev.mac, dev.vendor),
+                        Some(&dev.mac),
+                    );
+                }
                 freebox::compute_security_audit(&mut fbx);
                 // Auto-discover Envoy IP if DHCP assigned a new address
                 if let Some(ev) = fbx.hosts.iter().find(|h| {
@@ -1076,7 +1122,8 @@ async fn api_home_ha_overview(
     let h = st.db.get_home(&id).ok_or(StatusCode::NOT_FOUND)?;
     let (url, tok, is_builtin) = resolve_home_ha(&st, &h).await;
     let integrations = st.db.list_home_integrations(&id);
-    Ok(Json(ha::fetch_overview(&st.http, &url, &tok, is_builtin, integrations).await))
+    let assignments = st.db.list_entity_assignments();
+    Ok(Json(ha::fetch_overview(&st.http, &url, &tok, is_builtin, &id, integrations, &assignments).await))
 }
 
 async fn api_home_ha_config(
@@ -1138,7 +1185,14 @@ async fn api_home_ha_service(
     let h = st.db.get_home(&id).ok_or_else(|| {
         (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Maison introuvable."})))
     })?;
-    let (url, tok, _) = resolve_home_ha(&st, &h).await;
+    let (url, tok, is_builtin) = resolve_home_ha(&st, &h).await;
+    if !req.entity_id.is_empty() {
+        let integrations = st.db.list_home_integrations(&id);
+        let assignments = st.db.list_entity_assignments();
+        if !ha::entity_belongs_to_home(&st.http, &url, &tok, is_builtin, &id, &req.entity_id, &integrations, &assignments).await {
+            return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Cet appareil n'appartient pas à cette maison."}))));
+        }
+    }
     match ha::call_service(&st.http, &url, &tok, &req).await {
         Ok(_) => Ok(StatusCode::NO_CONTENT),
         Err(msg) => Err((StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": msg})))),
@@ -1155,7 +1209,12 @@ async fn api_home_ha_camera(
         return Err(StatusCode::FORBIDDEN);
     }
     let h = st.db.get_home(&id).ok_or(StatusCode::NOT_FOUND)?;
-    let (url, tok, _) = resolve_home_ha(&st, &h).await;
+    let (url, tok, is_builtin) = resolve_home_ha(&st, &h).await;
+    let integrations = st.db.list_home_integrations(&id);
+    let assignments = st.db.list_entity_assignments();
+    if !ha::entity_belongs_to_home(&st.http, &url, &tok, is_builtin, &id, &entity_id, &integrations, &assignments).await {
+        return Err(StatusCode::FORBIDDEN);
+    }
     ha::proxy_camera_snapshot(&st.http, &url, &tok, &entity_id).await
 }
 
@@ -1952,6 +2011,106 @@ async fn api_home_ha_camera_webrtc(
     let Some(h) = st.db.get_home(&id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let (url, tok, _) = resolve_home_ha(&st, &h).await;
+    let (url, tok, is_builtin) = resolve_home_ha(&st, &h).await;
+    let integrations = st.db.list_home_integrations(&id);
+    let assignments = st.db.list_entity_assignments();
+    if !ha::entity_belongs_to_home(&st.http, &url, &tok, is_builtin, &id, &entity_id, &integrations, &assignments).await {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     ws.on_upgrade(move |socket| ha::bridge_camera_webrtc(socket, url, tok, entity_id))
+}
+
+
+#[derive(Deserialize)]
+struct AssignEntityReq {
+    entity_id: String,
+    target_home_id: String,
+}
+
+async fn api_home_ha_assign_entity(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<AssignEntityReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if role != "owner" {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner requis pour déplacer un appareil entre maisons."}))));
+    }
+    let target = req.target_home_id.trim();
+    if target != "__hidden__" {
+        let tgt_role = st.db.get_member_role(target, cur.as_deref()).unwrap_or_default();
+        if !homes::can_manage(&tgt_role) {
+            return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Vous devez aussi gérer la maison de destination."}))));
+        }
+    }
+    let eid = req.entity_id.trim();
+    if eid.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "entity_id requis."}))));
+    }
+    st.db.set_entity_assignment(eid, target).map_err(|e| {
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")})))
+    })?;
+    // If moving a camera, automatically move its paired motion/AI event entities too!
+    if let Some(slug) = eid.strip_prefix("camera.") {
+        let _ = st.db.set_entity_assignment(&format!("event.{slug}_mouvement"), target);
+        let _ = st.db.set_entity_assignment(&format!("event.{slug}_motion"), target);
+    }
+    Ok(Json(serde_json::json!({"ok": true, "entity_id": eid, "target_home_id": target})))
+}
+
+async fn api_home_notifications(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let cur = current_user_email(&headers);
+    if st.db.get_member_role(&id, cur.as_deref()).is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let (items, unread_count) = st.db.list_notifications(&id, 100);
+    Ok(Json(serde_json::json!({
+        "items": items,
+        "unread_count": unread_count,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ReadNotifReq {
+    id: Option<i64>,
+}
+
+async fn api_home_notifications_read(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Option<Json<ReadNotifReq>>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let cur = current_user_email(&headers);
+    if st.db.get_member_role(&id, cur.as_deref()).is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let nid = body.and_then(|Json(b)| b.id);
+    let _ = st.db.mark_notifications_read(&id, nid);
+    let (items, unread_count) = st.db.list_notifications(&id, 100);
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "items": items,
+        "unread_count": unread_count,
+    })))
+}
+
+async fn api_home_notification_delete(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, nid)): Path<(String, i64)>,
+) -> Result<StatusCode, StatusCode> {
+    let cur = current_user_email(&headers);
+    let role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if role.is_empty() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let _ = st.db.delete_notification(&id, nid);
+    Ok(StatusCode::NO_CONTENT)
 }

@@ -118,6 +118,19 @@ pub struct HourlyHabit {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationRecord {
+    pub id: i64,
+    pub ts: i64,
+    pub home_id: String,
+    pub category: String,
+    pub severity: String,
+    pub title: String,
+    pub detail: String,
+    pub entity_id: Option<String>,
+    pub read: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnomalyRecord {
     pub id: i64,
     pub ts: i64,
@@ -317,6 +330,23 @@ impl Db {
                 title TEXT NOT NULL,
                 created_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS home_entity_assignments (
+                entity_id TEXT PRIMARY KEY,
+                home_id TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL,
+                home_id TEXT NOT NULL,
+                category TEXT NOT NULL,
+                severity TEXT NOT NULL DEFAULT 'info',
+                title TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                entity_id TEXT,
+                read INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_notifications_home_ts ON notifications(home_id, ts DESC);
             CREATE TABLE IF NOT EXISTS cameras (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -1674,6 +1704,143 @@ impl Db {
         let c = self.conn.lock().unwrap();
         let now = Utc::now().timestamp();
         c.execute("UPDATE home_invites SET accepted_at = ?1 WHERE token = ?2", params![now, token])?;
+        Ok(())
+    }
+
+    pub fn list_entity_assignments(&self) -> std::collections::HashMap<String, String> {
+        let c = self.conn.lock().unwrap();
+        let mut out = std::collections::HashMap::new();
+        if let Ok(mut stmt) = c.prepare("SELECT entity_id, home_id FROM home_entity_assignments") {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for row in rows.flatten() {
+                    out.insert(row.0, row.1);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn set_entity_assignment(&self, entity_id: &str, home_id: &str) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        let now = Utc::now().timestamp();
+        c.execute(
+            "INSERT INTO home_entity_assignments (entity_id, home_id, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(entity_id) DO UPDATE SET home_id = excluded.home_id, updated_at = excluded.updated_at",
+            params![entity_id, home_id, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_all_home_integrations(&self) -> Vec<HomeIntegration> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = match c.prepare(
+            "SELECT entry_id, home_id, domain, title, created_at FROM home_integrations ORDER BY created_at ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map([], |r| {
+            Ok(HomeIntegration {
+                entry_id: r.get(0)?,
+                home_id: r.get(1)?,
+                domain: r.get(2)?,
+                title: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn add_notification(
+        &self,
+        home_id: &str,
+        category: &str,
+        severity: &str,
+        title: &str,
+        detail: &str,
+        entity_id: Option<&str>,
+    ) -> rusqlite::Result<i64> {
+        let c = self.conn.lock().unwrap();
+        let now = Utc::now().timestamp();
+        // Deduplicate identical unread/recent notification within 15 seconds
+        let recent: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM notifications WHERE home_id = ?1 AND title = ?2 AND COALESCE(entity_id, '') = COALESCE(?3, '') AND ts >= ?4",
+                params![home_id, title, entity_id, now - 15],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if recent > 0 {
+            return Ok(0);
+        }
+        c.execute(
+            "INSERT INTO notifications (ts, home_id, category, severity, title, detail, entity_id, read)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+            params![now, home_id, category, severity, title, detail, entity_id],
+        )?;
+        let id = c.last_insert_rowid();
+        // Keep last 250 notifications per home
+        let _ = c.execute(
+            "DELETE FROM notifications WHERE home_id = ?1 AND id NOT IN (
+                SELECT id FROM notifications WHERE home_id = ?1 ORDER BY ts DESC, id DESC LIMIT 250
+             )",
+            params![home_id],
+        );
+        Ok(id)
+    }
+
+    pub fn list_notifications(&self, home_id: &str, limit: usize) -> (Vec<NotificationRecord>, usize) {
+        let c = self.conn.lock().unwrap();
+        let unread: usize = c
+            .query_row(
+                "SELECT COUNT(*) FROM notifications WHERE home_id = ?1 AND read = 0",
+                params![home_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize;
+        let mut stmt = match c.prepare(
+            "SELECT id, ts, home_id, category, severity, title, detail, entity_id, read
+             FROM notifications WHERE home_id = ?1 ORDER BY ts DESC, id DESC LIMIT ?2",
+        ) {
+            Ok(s) => s,
+            Err(_) => return (Vec::new(), unread),
+        };
+        let list = stmt
+            .query_map(params![home_id, limit as i64], |r| {
+                Ok(NotificationRecord {
+                    id: r.get(0)?,
+                    ts: r.get(1)?,
+                    home_id: r.get(2)?,
+                    category: r.get(3)?,
+                    severity: r.get(4)?,
+                    title: r.get(5)?,
+                    detail: r.get(6)?,
+                    entity_id: r.get(7)?,
+                    read: r.get::<_, i64>(8)? != 0,
+                })
+            })
+            .ok()
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default();
+        (list, unread)
+    }
+
+    pub fn mark_notifications_read(&self, home_id: &str, id: Option<i64>) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        if let Some(nid) = id {
+            c.execute("UPDATE notifications SET read = 1 WHERE home_id = ?1 AND id = ?2", params![home_id, nid])?;
+        } else {
+            c.execute("UPDATE notifications SET read = 1 WHERE home_id = ?1", params![home_id])?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_notification(&self, home_id: &str, id: i64) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute("DELETE FROM notifications WHERE home_id = ?1 AND id = ?2", params![home_id, id])?;
         Ok(())
     }
 }

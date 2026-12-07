@@ -189,6 +189,7 @@ export class CamerasPage implements Page {
         </details>` : ""}
       </section>`;
     root.addEventListener("click", this.onClick);
+    root.addEventListener("change", this.onChange);
     document.addEventListener("visibilitychange", this.onVisibility);
     this.pt = new PlaceTwin(root.querySelector<HTMLElement>('[data-b="twin"]')!, "camera");
     this.flow = new HaFlow(S.homeId, () => loadHa());
@@ -211,6 +212,7 @@ export class CamerasPage implements Page {
     this.pt = null;
     document.removeEventListener("visibilitychange", this.onVisibility);
     this.root.removeEventListener("click", this.onClick);
+    this.root.removeEventListener("change", this.onChange);
     this.root.querySelectorAll("video").forEach((v) => { v.pause(); v.removeAttribute("src"); v.srcObject = null; v.load(); });
   }
 
@@ -329,6 +331,14 @@ export class CamerasPage implements Page {
       ...ha.map((c) => {
         const url = homeApi(S.homeId, `/ha/camera/${encodeURIComponent(c.entity_id)}`);
         const paused = !!this.pausedRtc[c.entity_id];
+        const isOwner = activeHome()?.my_role === "owner";
+        const batt = c.battery_pct != null ? `<span class="tag${c.battery_pct <= 20 ? " alr" : ""}" title="Batterie">${ic("battery", 12)} ${c.battery_pct}%</span>` : "";
+        const assignSel = isOwner && S.homes.length > 1
+          ? `<select class="cam-home-sel" data-assign-cam="${esc(c.entity_id)}" title="Maison autorisée à voir cette caméra">
+              ${S.homes.map((hm) => `<option value="${esc(hm.id)}"${hm.id === S.homeId ? " selected" : ""}>${esc(hm.name)}</option>`).join("")}
+              <option value="__hidden__">Masquer</option>
+            </select>`
+          : "";
         return `<figure class="cam" data-ha-cam="${esc(c.entity_id)}">
           <div class="cam-v">
             <video autoplay muted playsinline controls${paused ? " hidden" : ""}></video>
@@ -336,6 +346,8 @@ export class CamerasPage implements Page {
           </div>
           <figcaption>
             <span><b>${esc(c.name)}</b><small data-rtc-status>${paused ? "En pause · éco" : "Connexion WebRTC…"}</small></span>
+            ${batt}
+            ${assignSel}
             ${pinButton("camera", c.entity_id, c.name)}
             <button type="button" class="btn sm" data-rtc-toggle="${esc(c.entity_id)}">${paused ? "Direct" : "Pause"}</button>
           </figcaption>
@@ -358,6 +370,25 @@ export class CamerasPage implements Page {
       if (!img.hidden && img.dataset.snap) img.src = `${img.dataset.snap}?t=${t}`;
     });
   }
+
+
+  private onChange = async (e: Event) => {
+    const sel = (e.target as HTMLElement).closest<HTMLSelectElement>("[data-assign-cam]");
+    if (!sel) return;
+    const entity_id = sel.dataset.assignCam!;
+    const target_home_id = sel.value;
+    sel.disabled = true;
+    const r = await send("PUT", homeApi(S.homeId, "/ha/entities/assign"), { entity_id, target_home_id });
+    sel.disabled = false;
+    if (r.ok) {
+      this.stopRtc(entity_id);
+      this.drawn = "";
+      await loadHa(S.homeId);
+      if (target_home_id !== "__hidden__" && target_home_id !== S.homeId) {
+        void loadHa(target_home_id);
+      }
+    }
+  };
 
   private onClick = async (e: Event) => {
     const t = e.target as HTMLElement;

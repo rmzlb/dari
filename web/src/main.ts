@@ -7,10 +7,11 @@ import { CamerasPage } from "./cameras";
 import { DomotiquePage } from "./domotique";
 import { EnergyPage } from "./energy";
 import { NetworkPage } from "./network";
+import { NotifsPage } from "./notifs";
 import { SettingsPage } from "./settings";
 import { Shell } from "./shell";
 import {
-  emit, hasPrimaryAccess, isPrimary, loadCameras, loadHa, loadHomes, loadMembers, loadPlacements, loadTariffs, loadWeather, S, SECTIONS, subscribe, type Page, type Section,
+  emit, hasPrimaryAccess, isPrimary, loadCameras, loadHa, loadHomes, loadMembers, loadNotifs, loadPlacements, loadTariffs, loadWeather, S, SECTIONS, subscribe, type Page, type Section,
 } from "./store";
 import type { TelemetrySnapshot } from "./types";
 
@@ -19,6 +20,7 @@ const PAGES: Record<Section, () => Page> = {
   network: () => new NetworkPage(),
   cameras: () => new CamerasPage(),
   domotique: () => new DomotiquePage(),
+  notifs: () => new NotifsPage(),
   settings: () => new SettingsPage(),
 };
 
@@ -111,6 +113,8 @@ async function start(): Promise<void> {
   loadTariffs();
   loadMembers();
   loadPlacements();
+  loadNotifs();
+  window.setInterval(() => { if (!document.hidden) void loadNotifs(); }, 15_000);
   document.addEventListener("visibilitychange", () => {
     if (!hasPrimaryAccess() && S.homesLoaded) return;
     if (document.hidden) {
