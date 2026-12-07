@@ -554,6 +554,7 @@ pub async fn call_service(
     let resp = client
         .post(format!("{base}/api/services/{}/{}", req.domain, req.service))
         .bearer_auth(tok)
+        .header("HA-Frontend-Base", "https://dari.example.com")
         .json(&payload)
         .timeout(Duration::from_secs(8))
         .send()
