@@ -315,7 +315,7 @@ where
                                 seen.insert(k.to_string());
                             }
                         }
-                        if score >= 0.50 {
+                        if score >= 0.40 {
                             on_hit(FrigateHit {
                                 event_id: id.to_string(),
                                 camera: camera.to_string(),
