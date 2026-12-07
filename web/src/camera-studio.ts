@@ -64,8 +64,9 @@ interface FrigateStatusResp {
 }
 
 type StudioTab = "live" | "zones" | "triggers" | "events";
-type ClarityMode = "off" | "night" | "max";
-const CLARITY_LABELS: Record<ClarityMode, string> = { off: "Image: Brut", night: "Clarté Nuit+", max: "Netteté Max" };
+type ClarityMode = "auto" | "night" | "max" | "off";
+type AppliedClarity = "off" | "day" | "night" | "max";
+const CLARITY_LABELS: Record<ClarityMode, string> = { auto: "Image: Auto", night: "Clarté Nuit+", max: "Netteté Max", off: "Image: Brut" };
 const ZONE_COLORS = ["#ff6b3d", "#e8b53e", "#8cc07a", "#60a5fa", "#c084fc"];
 
 export class CameraStudio {
@@ -77,7 +78,12 @@ export class CameraStudio {
   private statsTimer: number | null = null;
   private prevBytes = 0;
   private prevStatsAt = 0;
-  private clarity: ClarityMode = (localStorage.getItem("dari_cam_clarity") as ClarityMode) || "off";
+  private clarity: ClarityMode = (["auto", "night", "max", "off"].includes(localStorage.getItem("dari_cam_clarity") || "")
+    ? (localStorage.getItem("dari_cam_clarity") as ClarityMode)
+    : "auto");
+  private isNightIr = false;
+  private sampleCanvas: HTMLCanvasElement | null = null;
+  private lastSampleAt = 0;
   private zoom = 1;
   private panX = 0;
   private panY = 0;
@@ -104,6 +110,7 @@ export class CameraStudio {
     host.addEventListener("pointerdown", this.onPointerDown);
     window.addEventListener("pointermove", this.onPointerMove);
     window.addEventListener("pointerup", this.onPointerUp);
+    document.addEventListener("fullscreenchange", this.onFsChange);
     this.renderShell();
     void this.loadConfig();
     void this.loadCamEvents();
@@ -122,6 +129,7 @@ export class CameraStudio {
     this.host.removeEventListener("pointerdown", this.onPointerDown);
     window.removeEventListener("pointermove", this.onPointerMove);
     window.removeEventListener("pointerup", this.onPointerUp);
+    document.removeEventListener("fullscreenchange", this.onFsChange);
     if (this.frigateTimer != null) { clearInterval(this.frigateTimer); this.frigateTimer = null; }
     if (this.statsTimer != null) { clearInterval(this.statsTimer); this.statsTimer = null; }
   }
@@ -315,7 +323,7 @@ export class CameraStudio {
               <button type="button" class="cs-hbtn" data-stact="zin" title="Zoomer">+</button>
               <span class="cs-hsep"></span>
               <button type="button" class="cs-hbtn" data-stact="toggle-zones" title="Afficher/masquer les zones">Zones</button>
-              <button type="button" class="cs-hbtn" data-stact="clarity" data-st="clarity-btn" title="Amélioration GPU contraste nuit & netteté (0 % batterie)">Image: Brut</button>
+              <button type="button" class="cs-hbtn" data-stact="clarity" data-st="clarity-btn" title="Qualité adaptative auto (jour / nuit IR / zoom / plein écran) · 0 % batterie">Image: Auto</button>
               <button type="button" class="cs-hbtn" data-stact="snap-hd" title="Capturer une image HD">Photo HD</button>
               <button type="button" class="cs-hbtn" data-stact="mute" data-st="mute-btn" title="Son">Muet</button>
               <button type="button" class="cs-hbtn" data-stact="pause" data-st="pause-btn">Pause</button>
@@ -342,6 +350,7 @@ export class CameraStudio {
     if (zr) zr.textContent = `${this.zoom.toFixed(1)}×`;
     if (vp) vp.classList.toggle("is-draw", this.tab === "zones");
     if (vp) vp.classList.toggle("is-zoomed", this.zoom > 1 && this.tab !== "zones");
+    if (this.clarity === "auto") this.applyClarity();
   }
 
   private renderZoneOverlays(): void {
@@ -518,16 +527,67 @@ export class CameraStudio {
     say(msg, r.data?.webhook_sent ? "Notif créée + Webhook envoyé ✓" : "Notification test créée dans la cloche 🔔 ✓", "ok");
   }
 
+  private onFsChange = () => {
+    this.applyClarity();
+  };
+
+  private sampleSceneLighting(v: HTMLVideoElement): void {
+    if (!v.videoWidth || !v.videoHeight || v.readyState < 2) return;
+    const now = Date.now();
+    if (now - this.lastSampleAt < 4_000) return;
+    this.lastSampleAt = now;
+    try {
+      if (!this.sampleCanvas) {
+        this.sampleCanvas = document.createElement("canvas");
+        this.sampleCanvas.width = 32;
+        this.sampleCanvas.height = 18;
+      }
+      const ctx = this.sampleCanvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) return;
+      ctx.drawImage(v, 0, 0, 32, 18);
+      const data = ctx.getImageData(0, 0, 32, 18).data;
+      let satSum = 0;
+      let lumSum = 0;
+      const n = data.length / 4;
+      for (let i = 0; i < data.length; i += 4) {
+        const r = data[i], g = data[i + 1], b = data[i + 2];
+        satSum += Math.max(r, g, b) - Math.min(r, g, b);
+        lumSum += 0.299 * r + 0.587 * g + 0.114 * b;
+      }
+      const avgSat = satSum / n;
+      const avgLum = lumSum / n;
+      // Low-saturation grayscale IR or very dark night scene
+      this.isNightIr = avgSat < 10 || avgLum < 68;
+    } catch { /* ignore cross-origin or decode race */ }
+  }
+
+  private resolveClarity(): AppliedClarity {
+    if (this.clarity !== "auto") return this.clarity;
+    const doc = document as Document & { webkitFullscreenElement?: Element };
+    const inFs = Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+    if (this.isNightIr) {
+      return (this.zoom >= 1.75 || inFs) ? "max" : "night";
+    }
+    return this.zoom >= 2.25 ? "day" : "off";
+  }
+
   private applyClarity(): void {
     const v = this.getVideoEl();
+    if (v && this.clarity === "auto") this.sampleSceneLighting(v);
+    const applied = this.resolveClarity();
     if (v) {
-      v.classList.toggle("cl-night", this.clarity === "night");
-      v.classList.toggle("cl-max", this.clarity === "max");
+      v.classList.toggle("cl-day", applied === "day");
+      v.classList.toggle("cl-night", applied === "night");
+      v.classList.toggle("cl-max", applied === "max");
     }
     const b = this.host.querySelector<HTMLElement>('[data-st="clarity-btn"]');
     if (b) {
-      b.textContent = CLARITY_LABELS[this.clarity] || CLARITY_LABELS.off;
-      b.classList.toggle("on", this.clarity !== "off");
+      if (this.clarity === "auto") {
+        b.textContent = applied === "max" ? "Auto · Max" : applied === "night" ? "Auto · Nuit+" : applied === "day" ? "Auto · Net+" : "Auto · Jour";
+      } else {
+        b.textContent = CLARITY_LABELS[this.clarity] || CLARITY_LABELS.auto;
+      }
+      b.classList.toggle("on", applied !== "off");
     }
   }
 
@@ -536,6 +596,7 @@ export class CameraStudio {
     const v = this.getVideoEl();
     if (!badge || !v) return;
     if (!v.videoWidth || !v.videoHeight) { badge.hidden = true; return; }
+    if (this.clarity === "auto") this.applyClarity();
     const parts: string[] = [`${v.videoHeight}p`];
     const pc = this.getPc();
     if (pc && pc.connectionState === "connected") {
@@ -601,7 +662,7 @@ export class CameraStudio {
     else if (act === "zreset") { this.zoom = 1; this.panX = 0; this.panY = 0; this.applyTransform(); }
     else if (act === "toggle-zones") { this.showZones = !this.showZones; this.renderZoneOverlays(); }
     else if (act === "clarity") {
-      this.clarity = this.clarity === "off" ? "night" : this.clarity === "night" ? "max" : "off";
+      this.clarity = this.clarity === "auto" ? "night" : this.clarity === "night" ? "max" : this.clarity === "max" ? "off" : "auto";
       localStorage.setItem("dari_cam_clarity", this.clarity);
       this.applyClarity();
     }

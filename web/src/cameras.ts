@@ -79,6 +79,10 @@ function startHaWebRtc(
         video.srcObject = media;
 
         pc.ontrack = (e) => {
+          try {
+            const rx = e.receiver as RTCRtpReceiver & { playoutDelayHint?: number };
+            if (rx && "playoutDelayHint" in rx) rx.playoutDelayHint = 0;
+          } catch { /* noop */ }
           if (e.streams?.[0]) {
             video.srcObject = e.streams[0];
           } else {
@@ -493,7 +497,13 @@ export class CamerasPage implements Page {
   private startActiveRtc(): void {
     if (document.hidden) return;
     for (const c of this.haCams()) {
-      if (!this.pausedRtc[c.entity_id]) this.startOneRtc(c.entity_id);
+      if (this.selectedCam && c.entity_id !== this.selectedCam) {
+        if (this.rtcSessions.has(c.entity_id)) this.stopRtc(c.entity_id);
+        continue;
+      }
+      if (!this.pausedRtc[c.entity_id] && !this.rtcSessions.has(c.entity_id)) {
+        this.startOneRtc(c.entity_id);
+      }
     }
   }
 
@@ -554,8 +564,8 @@ export class CamerasPage implements Page {
             </select>`
           : "";
         return `<figure class="cam" data-ha-cam="${esc(c.entity_id)}">
-          <div class="cam-v">
-            <video autoplay muted playsinline controls controlsList="nofullscreen"${paused ? " hidden" : ""}></video>
+          <div class="cam-v" data-open-cam="${esc(c.entity_id)}" title="Cliquer pour ouvrir la caméra en grand (zoom, clarté nuit, zones & réglages)">
+            <video autoplay muted playsinline${paused ? " hidden" : ""}></video>
             <img alt="${esc(c.name)}" data-snap="${esc(url)}" src="${esc(url)}?t=${t}"${paused ? "" : " hidden"} />
             <div class="cam-v-hud">
               <span class="cam-v-q" data-rtc-qual hidden></span>
@@ -564,7 +574,7 @@ export class CamerasPage implements Page {
             <div class="cam-wake" data-rtc-wake${paused ? " hidden" : ""}><span class="fl-spin"></span><span>Réveil caméra WebRTC…</span></div>
           </div>
           <figcaption>
-            <span><b>${esc(c.name)}</b><small data-rtc-status>${paused ? "En pause · éco" : "Connexion WebRTC…"}</small></span>
+            <span><b data-open-cam="${esc(c.entity_id)}">${esc(c.name)}</b><small data-rtc-status>${paused ? "En pause · éco" : "Connexion WebRTC…"}</small></span>
             ${batt}
             ${assignSel}
             ${pinButton("camera", c.entity_id, c.name)}
@@ -575,7 +585,7 @@ export class CamerasPage implements Page {
       }),
     ];
     this.set("grid", cards.length ? cards.join("") : `<div class="zone empty-big">${ic("cam", 20)}<span>Aucune caméra</span></div>`);
-    if (ha.length > 0 && !this.userChoseOverview && local.length === 0) {
+    if (ha.length > 0 && !this.userChoseOverview) {
       const target = this.selectedCam && ha.some((c) => c.entity_id === this.selectedCam)
         ? this.selectedCam
         : ha[0].entity_id;
@@ -627,7 +637,7 @@ export class CamerasPage implements Page {
       const video = slot?.querySelector("video");
       const cardV = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(eid)}"] .cam-v`);
       if (video && cardV) {
-        video.controls = true;
+        video.controls = false;
         cardV.prepend(video);
       }
       this.studio.destroy();
@@ -649,6 +659,9 @@ export class CamerasPage implements Page {
     if (this.studio?.entityId === entityId) return;
     this.closeStudio(true);
     this.selectedCam = entityId;
+    for (const eid of Array.from(this.rtcSessions.keys())) {
+      if (eid !== entityId) this.stopRtc(eid);
+    }
     const host = this.root.querySelector<HTMLElement>('[data-b="studio-host"]');
     const grid = this.root.querySelector<HTMLElement>('[data-b="grid"]');
     const evSec = this.root.querySelector<HTMLElement>('[data-b="events-sec"]');
@@ -827,9 +840,11 @@ export class CamerasPage implements Page {
       if (!target) {
         this.userChoseOverview = true;
         this.closeStudio();
+        this.startActiveRtc();
       } else {
         this.userChoseOverview = false;
         this.openStudio(target);
+        if (!this.pausedRtc[target] && !this.rtcSessions.has(target)) this.startOneRtc(target);
       }
       return;
     }
@@ -847,10 +862,17 @@ export class CamerasPage implements Page {
       this.studio?.toggleFullscreen(true);
       return;
     }
-    const openBtn = t.closest<HTMLButtonElement>("[data-open-cam]");
-    if (openBtn) {
+    const openEl = t.closest<HTMLElement>("[data-open-cam]");
+    if (openEl) {
+      const eid = openEl.dataset.openCam!;
       this.userChoseOverview = false;
-      this.openStudio(openBtn.dataset.openCam!);
+      this.openStudio(eid);
+      if (this.pausedRtc[eid] || !this.rtcSessions.has(eid)) {
+        this.pausedRtc[eid] = false;
+        const pb = this.studio?.getPauseBtn();
+        if (pb) pb.textContent = "Pause";
+        this.startOneRtc(eid);
+      }
       return;
     }
     const evOpen = t.closest<HTMLElement>("[data-ev-open]");
