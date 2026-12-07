@@ -1867,14 +1867,25 @@ async fn api_ha_oauth_callback(
     } else {
         format!("{}/auth/external/callback?{qs}", base.trim_end_matches('/'))
     };
-    let ok = st
+    let (ok, detail) = match st
         .http
         .get(&target)
         .timeout(std::time::Duration::from_secs(15))
         .send()
         .await
-        .map(|r| r.status().is_success())
-        .unwrap_or(false);
+    {
+        Ok(r) => {
+            let st_code = r.status();
+            let txt = r.text().await.unwrap_or_default();
+            info!("HA OAuth callback proxied (qs_len={}) -> HTTP {}", qs.len(), st_code);
+            (st_code.is_success(), txt)
+        }
+        Err(e) => {
+            warn!("HA OAuth callback proxy error: {e}");
+            (false, format!("{e}"))
+        }
+    };
+    let _ = &detail;
     let html = if ok {
         r#"<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>Dari · Connexion réussie</title><style>body{background:#0c0c0d;color:#f3f2ee;font-family:system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;text-align:center}div{max-width:360px;padding:28px;border:1px solid #242427;border-radius:16px;background:#141416}h2{margin:0 0 8px;font-size:18px}p{margin:0;color:#b3b1aa;font-size:14px}</style></head><body><div><h2>Autorisation reçue ✓</h2><p>Vous pouvez fermer cet onglet et revenir sur Dari.</p></div><script>setTimeout(()=>window.close(),1400)</script></body></html>"#
     } else {

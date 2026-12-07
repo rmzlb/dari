@@ -250,13 +250,29 @@ export class HaFlow {
       );
     }
 
+    if (step.type === "external_done" || step.type === "progress_done") {
+      this.paint(
+        stepTitle,
+        '<div class="fl-load"><span class="fl-spin"></span><span>Finalisation de la connexion…</span></div>',
+        '<button type="button" class="btn" data-fl-close>Annuler</button>',
+      );
+      if (this.flowId) {
+        void send<FlowStep>("POST", homeApi(this.homeId, `/ha/flow/${encodeURIComponent(this.flowId)}`), {}).then((r) => {
+          if (r.ok && r.data) this.renderStep(r.data);
+        });
+      }
+      return;
+    }
+
     if (step.type === "external") {
       const url = step.url ?? "";
+      const origin = location.origin;
       this.paint(
         stepTitle,
         `${descHtml || '<p class="fl-desc">Ce fabricant utilise une authentification OAuth sécurisée. Autorisez l’accès dans le nouvel onglet : Dari détectera automatiquement la validation.</p>'}
          <a class="btn pri fl-ext" href="${esc(url)}" target="_blank" rel="noopener">Ouvrir la connexion ${esc(this.title)} ↗</a>
-         <div class="fl-load" style="margin-top:8px"><span class="fl-spin"></span><span>En attente du retour OAuth…</span></div>`,
+         <p class="fl-hint" style="margin-top:6px">Sur la page <b>my.home-assistant.io</b> juste après l’accord, vérifiez que l’URL de votre instance est bien <code class="fl-code">${esc(origin)}</code> (icône crayon ✎) puis cliquez sur <b>Ouvrir le lien</b>.</p>
+         <div class="fl-load" style="margin-top:4px"><span class="fl-spin"></span><span>En attente du retour OAuth…</span></div>`,
         '<button type="button" class="btn" data-fl-close>Annuler</button>',
       );
       this.schedulePoll();
