@@ -8,6 +8,7 @@ mod enphase;
 mod enphase_csv;
 mod energy;
 mod cameras;
+mod frigate;
 mod freebox;
 mod geo;
 mod geg;
@@ -303,6 +304,96 @@ async fn main() {
         });
     }
 
+    // Spawn local Frigate NVR AI event poller (real-time person/car/pet detection + bounding-box snapshots)
+    {
+        let fr_state = state.clone();
+        tokio::spawn(async move {
+            let sec = fr_state.secrets.read().await.clone();
+            let ha_url = sec.ha_internal_url.clone();
+            let ha_tok = sec.ha_internal_token.clone();
+            let http = fr_state.http.clone();
+            let db_state = fr_state.clone();
+            frigate::run_event_poller(http, move |hit| {
+                let assignments = db_state.db.list_entity_assignments();
+                let default_home = db_state
+                    .db
+                    .list_all_home_integrations()
+                    .first()
+                    .map(|i| i.home_id.clone())
+                    .unwrap_or_else(|| "bulle".to_string());
+                let (target_home, entity_id) = frigate::map_camera(&hit.camera, &assignments, &default_home);
+                if target_home == "__hidden__" {
+                    return;
+                }
+                let cam_cfg = db_state.db.get_camera_config(&target_home, &entity_id);
+                if !cam_cfg.enabled {
+                    return;
+                }
+                let (title, severity) = frigate::label_fr(&hit.label);
+                if hit.label.eq_ignore_ascii_case("person") && !cam_cfg.notify_person {
+                    return;
+                }
+                if !hit.label.eq_ignore_ascii_case("person") && !cam_cfg.notify_motion {
+                    return;
+                }
+                if cam_cfg.schedule_enabled && !in_paris_schedule(&cam_cfg.schedule_start, &cam_cfg.schedule_end) {
+                    return;
+                }
+                let now_s = Utc::now().timestamp();
+                let last_s = db_state.db.last_notification_ts(&target_home, &entity_id);
+                if cam_cfg.cooldown_sec > 0 && now_s - last_s < cam_cfg.cooldown_sec {
+                    return;
+                }
+                let pct = (hit.score * 100.0).round() as i64;
+                let nice_cam = hit.camera.replace('_', " ");
+                let detail = format!("IA locale Frigate · {pct} % · {nice_cam}");
+                if let Ok(nid) = db_state.db.add_notification(&target_home, "camera", severity, title, &detail, Some(&entity_id)) {
+                    if nid > 0 {
+                        info!("Frigate Notif #{nid} [{target_home}] {title} — {detail}");
+                        if !cam_cfg.webhook_url.trim().is_empty() || !cam_cfg.ha_action_entity.trim().is_empty() {
+                            let st_act = db_state.clone();
+                            let cfg_act = cam_cfg.clone();
+                            let title_act = title.to_string();
+                            let detail_act = detail.clone();
+                            let home_act = target_home.clone();
+                            let u_act = ha_url.clone();
+                            let t_act = ha_tok.clone();
+                            tokio::spawn(async move {
+                                execute_camera_trigger_actions(&st_act.http, &u_act, &t_act, &home_act, &cfg_act, &title_act, &detail_act).await;
+                            });
+                        }
+                        if cam_cfg.save_snapshots && hit.has_snapshot {
+                            let st_img = db_state.clone();
+                            let home_dir = target_home.clone();
+                            let feid = hit.event_id.clone();
+                            let fcam = hit.camera.clone();
+                            tokio::spawn(async move {
+                                let base_dir = st_img.config_path.parent().unwrap_or(std::path::Path::new(".")).join("events").join(&home_dir);
+                                let dest = base_dir.join(format!("{nid}.jpg"));
+                                if frigate::save_event_snapshot(&st_img.http, &feid, &fcam, &dest).await {
+                                    let _ = st_img.db.set_notification_image(nid, &dest.to_string_lossy());
+                                    info!("Archived Frigate bbox snapshot #{nid} -> {}", dest.display());
+                                    let max_age = std::time::Duration::from_secs(90 * 86400);
+                                    if let Ok(rd) = std::fs::read_dir(&base_dir) {
+                                        for entry in rd.flatten() {
+                                            if let Ok(meta) = entry.metadata() {
+                                                if let Ok(modified) = meta.modified() {
+                                                    if modified.elapsed().unwrap_or_default() > max_age {
+                                                        let _ = std::fs::remove_file(entry.path());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            }).await;
+        });
+    }
+
     // Sync saved local cameras into go2rtc on startup
     {
         let sync_state = state.clone();
@@ -372,6 +463,8 @@ async fn main() {
         .route("/api/homes/{id}/notifications/{nid}/image", get(api_home_notification_image))
         .route("/api/homes/{id}/camera-config/{entity_id}", get(api_home_camera_config_get).put(api_home_camera_config_put))
         .route("/api/homes/{id}/camera-config/{entity_id}/test", post(api_home_camera_config_test))
+        .route("/api/homes/{id}/frigate/status", get(api_home_frigate_status))
+        .route("/api/homes/{id}/frigate/camera/{name}", axum::routing::put(api_home_frigate_camera_toggle))
         .route("/api/homes/{id}/ha/flow/start", post(api_home_ha_flow_start))
         .route("/api/homes/{id}/ha/credentials", post(api_home_ha_create_credentials))
         .route("/api/homes/{id}/ha/catalog", get(api_home_ha_catalog))
@@ -2335,6 +2428,56 @@ async fn api_home_camera_config_put(
         (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")})))
     })?;
     Ok(Json(cfg))
+}
+
+async fn api_home_frigate_status(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<frigate::FrigateStatusResp>, StatusCode> {
+    let cur = current_user_email(&headers);
+    if st.db.get_member_role(&id, cur.as_deref()).is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let assignments = st.db.list_entity_assignments();
+    let default_home = st
+        .db
+        .list_all_home_integrations()
+        .first()
+        .map(|i| i.home_id.clone())
+        .unwrap_or_else(|| "bulle".to_string());
+    Ok(Json(frigate::get_home_status(&st.http, &id, &assignments, &default_home).await))
+}
+
+async fn api_home_frigate_camera_toggle(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, name)): Path<(String, String)>,
+    Json(req): Json<frigate::FrigateToggleReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if !homes::can_manage(&role) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner ou admin requis."}))));
+    }
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Nom de caméra Frigate invalide."}))));
+    }
+    let assignments = st.db.list_entity_assignments();
+    let default_home = st
+        .db
+        .list_all_home_integrations()
+        .first()
+        .map(|i| i.home_id.clone())
+        .unwrap_or_else(|| "bulle".to_string());
+    let (mapped_home, _) = frigate::map_camera(&name, &assignments, &default_home);
+    if mapped_home != id {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Caméra Frigate non rattachée à cette maison."}))));
+    }
+    frigate::set_camera_enabled(&st.http, &name, req.enabled)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": e}))))?;
+    Ok(Json(serde_json::json!({ "ok": true, "camera": name, "enabled": req.enabled })))
 }
 
 async fn api_home_camera_config_test(

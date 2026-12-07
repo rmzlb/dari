@@ -36,6 +36,22 @@ export interface CameraConfig {
   zones: CameraZone[];
 }
 
+interface FrigateCamStatus {
+  frigate_name: string;
+  entity_id: string;
+  enabled: boolean;
+  detection_enabled: boolean;
+  camera_fps: number;
+  detection_fps: number;
+  connection_quality: string;
+}
+
+interface FrigateStatusResp {
+  online: boolean;
+  inference_ms?: number | null;
+  cameras: FrigateCamStatus[];
+}
+
 type StudioTab = "live" | "zones" | "triggers" | "events";
 const ZONE_COLORS = ["#ff6b3d", "#e8b53e", "#8cc07a", "#60a5fa", "#c084fc"];
 
@@ -43,6 +59,8 @@ export class CameraStudio {
   private tab: StudioTab = "live";
   private cfg: CameraConfig | null = null;
   private events: NotificationItem[] = [];
+  private frigate: { online: boolean; inference_ms?: number | null; cam: FrigateCamStatus | null } | null = null;
+  private frigateTimer: number | null = null;
   private zoom = 1;
   private panX = 0;
   private panY = 0;
@@ -70,6 +88,8 @@ export class CameraStudio {
     this.renderShell();
     void this.loadConfig();
     void this.loadCamEvents();
+    void this.loadFrigate();
+    this.frigateTimer = window.setInterval(() => { if (!document.hidden) void this.loadFrigate(); }, 15_000);
   }
 
   destroy(): void {
@@ -80,6 +100,7 @@ export class CameraStudio {
     this.host.removeEventListener("pointerdown", this.onPointerDown);
     window.removeEventListener("pointermove", this.onPointerMove);
     window.removeEventListener("pointerup", this.onPointerUp);
+    if (this.frigateTimer != null) { clearInterval(this.frigateTimer); this.frigateTimer = null; }
   }
 
   public getStageSlot(): HTMLElement | null {
@@ -98,6 +119,56 @@ export class CameraStudio {
       this.renderZoneOverlays();
       this.renderPanel();
     }
+  }
+
+  private async loadFrigate(): Promise<void> {
+    const r = await getJSON<FrigateStatusResp>(homeApi(S.homeId, "/frigate/status"));
+    if (!r) return;
+    const cam = r.cameras.find((c) => c.entity_id === this.entityId) ?? null;
+    this.frigate = { online: r.online, inference_ms: r.inference_ms, cam };
+    if (this.tab === "live" || this.tab === "triggers") this.renderPanel();
+  }
+
+  private async toggleFrigate(): Promise<void> {
+    const cam = this.frigate?.cam;
+    if (!cam) return;
+    const next = !cam.enabled;
+    const msg = this.host.querySelector('[data-st="frigate-msg"]');
+    say(msg, next ? "Activation IA Frigate…" : "Mise en veille IA…");
+    const r = await send<{ ok: boolean; enabled: boolean }>("PUT", homeApi(S.homeId, `/frigate/camera/${encodeURIComponent(cam.frigate_name)}`), { enabled: next });
+    if (!r.ok) return say(msg, r.error ?? "Échec Frigate", "err");
+    cam.enabled = next;
+    if (!next) { cam.camera_fps = 0; cam.detection_fps = 0; }
+    this.renderPanel();
+    say(this.host.querySelector('[data-st="frigate-msg"]'), next ? "Frigate IA activée ✓ (flux en reprise ~5 s)" : "Frigate IA en veille · batterie préservée ✓", "ok");
+    window.setTimeout(() => void this.loadFrigate(), 6000);
+  }
+
+  private renderFrigateCard(compact: boolean): string {
+    const f = this.frigate;
+    if (!f || !f.online || !f.cam) return "";
+    const c = f.cam;
+    const edit = canManage();
+    const ms = f.inference_ms != null ? `${Math.round(f.inference_ms)} ms` : "CPU";
+    const statusTxt = c.enabled
+      ? (c.camera_fps > 0 ? `Active · ${c.camera_fps.toFixed(1)} fps · ${ms}` : "Démarrage du flux…")
+      : "En veille · batterie éco";
+    if (compact) {
+      return `<div class="cs-mini-card">
+        <span class="cap">IA locale Frigate</span>
+        <b style="color:${c.enabled ? "var(--ok)" : "var(--muted)"}">${esc(statusTxt)}</b>
+        <small>${c.enabled ? "Détection personnes, véhicules & animaux + photo encadrée" : "Aucune analyse continue — zéro conso batterie"}</small>
+        ${edit ? `<div style="margin-top:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap"><button type="button" class="btn sm${c.enabled ? "" : " pri"}" data-stact="toggle-frigate">${c.enabled ? "Mettre en veille" : "Activer Frigate IA"}</button><span class="msg" data-st="frigate-msg"></span></div>` : ""}
+      </div>`;
+    }
+    return `<div class="cs-tcard" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap">
+      <div>
+        <div class="cap" style="margin-bottom:4px">Moteur IA local · Frigate NVR</div>
+        <b style="color:${c.enabled ? "var(--ok)" : "var(--muted)"}">${esc(statusTxt)}</b>
+        <div class="fl-hint" style="margin-top:3px">Analyse vidéo 100 % locale sur votre serveur (personnes, véhicules, animaux + capture encadrée). Sur caméra sur batterie, mettez en veille hors surveillance pour économiser la batterie.</div>
+      </div>
+      ${edit ? `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><span class="msg" data-st="frigate-msg"></span><button type="button" class="btn sm${c.enabled ? "" : " pri"}" data-stact="toggle-frigate">${c.enabled ? "Mettre en veille IA" : "Activer Frigate IA"}</button></div>` : ""}
+    </div>`;
   }
 
   private async loadCamEvents(): Promise<void> {
@@ -207,6 +278,7 @@ export class CameraStudio {
         <div class="cs-mini-card"><span class="cap">Zoom & Pan</span><b>Numérique 1× → 4×</b><small>Capture HD locale instantanée (PNG) · zéro latence</small></div>
         <div class="cs-mini-card"><span class="cap">Zones actives</span><b>${zCnt} zone${zCnt > 1 ? "s" : ""}</b><small>Cliquez sur « Zones d’alerte » pour dessiner sur l’image</small></div>
         <div class="cs-mini-card"><span class="cap">Triggers IA</span><b>${trigState}</b><small>${this.cfg?.schedule_enabled ? `Plage ${esc(this.cfg.schedule_start)} → ${esc(this.cfg.schedule_end)}` : "Actifs 24h/24"} · cooldown ${this.cfg?.cooldown_sec ?? 30} s</small></div>
+        ${this.renderFrigateCard(true)}
       </div>`;
       return;
     }
@@ -238,6 +310,7 @@ export class CameraStudio {
       const ha = activeHa();
       const actEntities = [...(ha?.switches_lights ?? []), ...(ha?.locks ?? [])];
       panel.innerHTML = `<div class="cs-trig">
+        ${this.renderFrigateCard(false)}
         <div class="cs-trig-grid">
           <div class="cs-tcard">
             <div class="cap" style="margin-bottom:10px">Déclencheurs IA sur cette caméra</div>
@@ -370,6 +443,7 @@ export class CameraStudio {
       else void vp?.requestFullscreen?.();
     } else if (act === "save-cfg") void this.saveConfig();
     else if (act === "test-trig") void this.testTrigger();
+    else if (act === "toggle-frigate") void this.toggleFrigate();
   };
 
   private onInput = (e: Event) => {
