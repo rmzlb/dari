@@ -64,6 +64,8 @@ interface FrigateStatusResp {
 }
 
 type StudioTab = "live" | "zones" | "triggers" | "events";
+type ClarityMode = "off" | "night" | "max";
+const CLARITY_LABELS: Record<ClarityMode, string> = { off: "Image: Brut", night: "Clarté Nuit+", max: "Netteté Max" };
 const ZONE_COLORS = ["#ff6b3d", "#e8b53e", "#8cc07a", "#60a5fa", "#c084fc"];
 
 export class CameraStudio {
@@ -72,6 +74,10 @@ export class CameraStudio {
   private events: NotificationItem[] = [];
   private frigate: { online: boolean; inference_ms?: number | null; cam: FrigateCamStatus | null } | null = null;
   private frigateTimer: number | null = null;
+  private statsTimer: number | null = null;
+  private prevBytes = 0;
+  private prevStatsAt = 0;
+  private clarity: ClarityMode = (localStorage.getItem("dari_cam_clarity") as ClarityMode) || "off";
   private zoom = 1;
   private panX = 0;
   private panY = 0;
@@ -87,6 +93,7 @@ export class CameraStudio {
     public readonly entityId: string,
     public readonly name: string,
     private getVideoEl: () => HTMLVideoElement | null,
+    private getPc: () => RTCPeerConnection | null,
     private onRequestRtc: (paused: boolean) => void,
   ) {
     host.addEventListener("click", this.onClick);
@@ -101,6 +108,8 @@ export class CameraStudio {
     void this.loadCamEvents();
     void this.loadFrigate();
     this.frigateTimer = window.setInterval(() => { if (!document.hidden) void this.loadFrigate(); }, 15_000);
+    this.statsTimer = window.setInterval(() => { if (!document.hidden) void this.updateQualityBadge(); }, 2_000);
+    window.setTimeout(() => { this.applyClarity(); void this.updateQualityBadge(); }, 200);
   }
 
   destroy(): void {
@@ -112,6 +121,7 @@ export class CameraStudio {
     window.removeEventListener("pointermove", this.onPointerMove);
     window.removeEventListener("pointerup", this.onPointerUp);
     if (this.frigateTimer != null) { clearInterval(this.frigateTimer); this.frigateTimer = null; }
+    if (this.statsTimer != null) { clearInterval(this.statsTimer); this.statsTimer = null; }
   }
 
   public getStageSlot(): HTMLElement | null {
@@ -254,8 +264,17 @@ export class CameraStudio {
               <div class="cs-vslot" data-st="video-slot"></div>
               <div class="cs-zlayer" data-st="zlayer"></div>
             </div>
+            <svg width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true">
+              <defs>
+                <filter id="dari-sharp-soft"><feConvolveMatrix order="3" kernelMatrix="0 -0.35 0 -0.35 2.4 -0.35 0 -0.35 0" preserveAlpha="true"/></filter>
+                <filter id="dari-sharp-max"><feConvolveMatrix order="3" kernelMatrix="0 -0.7 0 -0.7 3.8 -0.7 0 -0.7 0" preserveAlpha="true"/></filter>
+              </defs>
+            </svg>
             <div class="cs-hud-top">
-              <span class="cs-pill-live" data-st="zoom-readout">1.0×</span>
+              <span style="display:flex;align-items:center;gap:6px">
+                <span class="cs-pill-live" data-st="zoom-readout">1.0×</span>
+                <span class="cs-pill-live" data-st="qual-readout" hidden></span>
+              </span>
               <span class="cs-hud-hint" data-st="hud-hint">Molette pour zoomer · glisser pour déplacer</span>
             </div>
             <div class="cs-hud-bar">
@@ -264,6 +283,7 @@ export class CameraStudio {
               <button type="button" class="cs-hbtn" data-stact="zin" title="Zoomer">+</button>
               <span class="cs-hsep"></span>
               <button type="button" class="cs-hbtn" data-stact="toggle-zones" title="Afficher/masquer les zones">Zones</button>
+              <button type="button" class="cs-hbtn" data-stact="clarity" data-st="clarity-btn" title="Amélioration GPU contraste nuit & netteté (0 % batterie)">Image: Brut</button>
               <button type="button" class="cs-hbtn" data-stact="snap-hd" title="Capturer une image HD">Photo HD</button>
               <button type="button" class="cs-hbtn" data-stact="mute" data-st="mute-btn" title="Son">Muet</button>
               <button type="button" class="cs-hbtn" data-stact="pause" data-st="pause-btn">Pause</button>
@@ -464,6 +484,49 @@ export class CameraStudio {
     say(msg, r.data?.webhook_sent ? "Notif créée + Webhook envoyé ✓" : "Notification test créée dans la cloche 🔔 ✓", "ok");
   }
 
+  private applyClarity(): void {
+    const v = this.getVideoEl();
+    if (v) {
+      v.classList.toggle("cl-night", this.clarity === "night");
+      v.classList.toggle("cl-max", this.clarity === "max");
+    }
+    const b = this.host.querySelector<HTMLElement>('[data-st="clarity-btn"]');
+    if (b) {
+      b.textContent = CLARITY_LABELS[this.clarity] || CLARITY_LABELS.off;
+      b.classList.toggle("on", this.clarity !== "off");
+    }
+  }
+
+  private async updateQualityBadge(): Promise<void> {
+    const badge = this.host.querySelector<HTMLElement>('[data-st="qual-readout"]');
+    const v = this.getVideoEl();
+    if (!badge || !v) return;
+    if (!v.videoWidth || !v.videoHeight) { badge.hidden = true; return; }
+    const parts: string[] = [`${v.videoHeight}p`];
+    const pc = this.getPc();
+    if (pc && pc.connectionState === "connected") {
+      try {
+        const stats = await pc.getStats();
+        let bytes = 0, fps = 0, ts = 0;
+        stats.forEach((rep) => {
+          if (rep.type === "inbound-rtp" && rep.kind === "video") {
+            bytes = Number(rep.bytesReceived || 0);
+            fps = Number(rep.framesPerSecond || 0);
+            ts = Number(rep.timestamp || 0);
+          }
+        });
+        if (fps > 0) parts.push(`${Math.round(fps)} fps`);
+        if (bytes > 0 && this.prevStatsAt > 0 && ts > this.prevStatsAt && bytes >= this.prevBytes) {
+          const kbps = ((bytes - this.prevBytes) * 8) / (ts - this.prevStatsAt);
+          parts.push(kbps >= 1000 ? `${(kbps / 1000).toFixed(1)} Mb/s` : `${Math.round(kbps)} kb/s`);
+        }
+        if (ts > 0) { this.prevBytes = bytes; this.prevStatsAt = ts; }
+      } catch { /* ignore stats error */ }
+    }
+    badge.textContent = parts.join(" · ");
+    badge.hidden = false;
+  }
+
   private captureHdFrame(): void {
     const v = this.getVideoEl();
     if (!v || !v.videoWidth) return;
@@ -502,6 +565,11 @@ export class CameraStudio {
     else if (act === "zout") { this.zoom = Math.max(1, +(this.zoom - 0.5).toFixed(2)); this.applyTransform(); }
     else if (act === "zreset") { this.zoom = 1; this.panX = 0; this.panY = 0; this.applyTransform(); }
     else if (act === "toggle-zones") { this.showZones = !this.showZones; this.renderZoneOverlays(); }
+    else if (act === "clarity") {
+      this.clarity = this.clarity === "off" ? "night" : this.clarity === "night" ? "max" : "off";
+      localStorage.setItem("dari_cam_clarity", this.clarity);
+      this.applyClarity();
+    }
     else if (act === "snap-hd") this.captureHdFrame();
     else if (act === "mute") {
       const v = this.getVideoEl();

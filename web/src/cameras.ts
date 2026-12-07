@@ -14,6 +14,7 @@ const CAM_DRIVERS: [handler: string, name: string, local: boolean][] = [["blink"
 
 interface RtcHandle {
   stop: () => void;
+  getPc: () => RTCPeerConnection | null;
 }
 
 function startHaWebRtc(
@@ -95,7 +96,25 @@ function startHaWebRtc(
 
         // Google Nest SDM strictly requires audio + video recvonly transceivers + dataChannel
         pc.addTransceiver("audio", { direction: "recvonly" });
-        pc.addTransceiver("video", { direction: "recvonly" });
+        const vtx = pc.addTransceiver("video", { direction: "recvonly" });
+        // Prefer native hardware H.264 High profile (e.g. Nest 1080p) while keeping all fallback codecs intact
+        try {
+          const caps = RTCRtpReceiver.getCapabilities?.("video");
+          if (caps?.codecs?.length && typeof vtx.setCodecPreferences === "function") {
+            const rank = (c: { mimeType: string; sdpFmtpLine?: string }) => {
+              const m = c.mimeType.toLowerCase();
+              const f = (c.sdpFmtpLine || "").toLowerCase();
+              if (m === "video/h264" && f.includes("profile-level-id=6400")) return 0;
+              if (m === "video/h264" && f.includes("profile-level-id=42e0")) return 1;
+              if (m === "video/h264") return 2;
+              if (m === "video/rtx") return 3;
+              if (m === "video/vp9") return 4;
+              return 5;
+            };
+            const ordered = [...caps.codecs].sort((a, b) => rank(a) - rank(b));
+            vtx.setCodecPreferences(ordered);
+          }
+        } catch { /* browser rejected preference ordering — keep default */ }
         pc.createDataChannel(cfg.dataChannel || "dataSendChannel");
 
         let offerSent = false;
@@ -152,7 +171,7 @@ function startHaWebRtc(
     }
   };
 
-  return { stop };
+  return { stop, getPc: () => pc };
 }
 
 export class CamerasPage implements Page {
@@ -591,6 +610,7 @@ export class CamerasPage implements Page {
       entityId,
       cam.name,
       () => this.studio?.getStageSlot()?.querySelector<HTMLVideoElement>("video") ?? video,
+      () => this.rtcSessions.get(entityId)?.getPc() ?? null,
       (paused) => {
         this.pausedRtc[entityId] = paused;
         if (paused) {
