@@ -269,6 +269,7 @@ async fn main() {
         .route("/api/homes/{id}/ha/test", post(api_home_ha_test))
         .route("/api/homes/{id}/ha/service", post(api_home_ha_service))
         .route("/api/homes/{id}/ha/camera/{entity_id}", get(api_home_ha_camera))
+        .route("/api/homes/{id}/ha/camera/{entity_id}/webrtc", get(api_home_ha_camera_webrtc))
         .route("/api/homes/{id}/ha/flow/start", post(api_home_ha_flow_start))
         .route("/api/homes/{id}/ha/credentials", post(api_home_ha_create_credentials))
         .route("/api/homes/{id}/ha/catalog", get(api_home_ha_catalog))
@@ -1935,4 +1936,22 @@ async fn api_home_ha_create_credentials(
         Ok(v) => Ok(Json(serde_json::json!({"ok": true, "credential": v}))),
         Err(msg) => Err((StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": msg})))),
     }
+}
+
+
+async fn api_home_ha_camera_webrtc(
+    ws: axum::extract::ws::WebSocketUpgrade,
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, entity_id)): Path<(String, String)>,
+) -> Response {
+    let cur = current_user_email(&headers);
+    if st.db.get_member_role(&id, cur.as_deref()).is_none() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(h) = st.db.get_home(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let (url, tok, _) = resolve_home_ha(&st, &h).await;
+    ws.on_upgrade(move |socket| ha::bridge_camera_webrtc(socket, url, tok, entity_id))
 }

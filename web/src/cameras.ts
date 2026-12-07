@@ -1,4 +1,6 @@
-/* Cameras page: live streams first (local go2rtc relay and Home Assistant cameras), setup tucked below. */
+/* Cameras page: live WebRTC streams for Home Assistant cameras (Nest, etc.) + local go2rtc relay.
+   WebRTC sessions run ONLY while this page is active and the browser tab is visible; leaving the
+   page or hiding the tab immediately closes the WebSocket so HA tears down the cloud stream. */
 import { homeApi, send } from "./api";
 import { HaFlow } from "./ha-flow";
 import { pinButton, placementOf, PlaceTwin } from "./place";
@@ -9,9 +11,154 @@ import { esc, ic, say, val } from "./ui";
 type Mode = "mp4" | "mjpeg" | "snap";
 const CAM_DRIVERS: [handler: string, name: string, local: boolean][] = [["blink", "Blink", false], ["reolink", "Reolink", true], ["tplink", "Tapo", true]];
 
+interface RtcHandle {
+  stop: () => void;
+}
+
+function startHaWebRtc(
+  homeId: string,
+  entityId: string,
+  video: HTMLVideoElement,
+  onState: (state: "connecting" | "live" | "fallback", detail?: string) => void,
+): RtcHandle {
+  let closed = false;
+  let ws: WebSocket | null = null;
+  let pc: RTCPeerConnection | null = null;
+  let sessionId: string | null = null;
+  const pendingCands: RTCIceCandidateInit[] = [];
+  let gatherTimer: number | null = null;
+
+  const stop = () => {
+    if (closed) return;
+    closed = true;
+    if (gatherTimer != null) { window.clearTimeout(gatherTimer); gatherTimer = null; }
+    try { ws?.close(); } catch { /* noop */ }
+    try { pc?.close(); } catch { /* noop */ }
+    ws = null;
+    pc = null;
+    video.pause();
+    video.srcObject = null;
+  };
+
+  onState("connecting");
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const wsUrl = `${proto}//${location.host}${homeApi(homeId, `/ha/camera/${encodeURIComponent(entityId)}/webrtc`)}`;
+  ws = new WebSocket(wsUrl);
+
+  const sendCand = (cand: RTCIceCandidateInit) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!sessionId) { pendingCands.push(cand); return; }
+    ws.send(JSON.stringify({ type: "candidate", session_id: sessionId, candidate: cand }));
+  };
+
+  ws.onerror = () => { if (!closed) { stop(); onState("fallback", "WebSocket indisponible"); } };
+  ws.onclose = () => { if (!closed && !video.srcObject) { stop(); onState("fallback"); } };
+
+  ws.onmessage = async (ev) => {
+    if (closed) return;
+    let msg: Record<string, unknown>;
+    try { msg = JSON.parse(String(ev.data)) as Record<string, unknown>; } catch { return; }
+    const type = String(msg.type ?? "");
+
+    if (type === "error") {
+      stop();
+      onState("fallback", String(msg.message ?? "WebRTC non supporté"));
+      return;
+    }
+
+    if (type === "config") {
+      try {
+        const cfg = (msg.config ?? {}) as { configuration?: RTCConfiguration; dataChannel?: string };
+        const rtcCfg: RTCConfiguration = cfg.configuration?.iceServers?.length
+          ? cfg.configuration
+          : { iceServers: [{ urls: "stun:stun.l.google.com:19302" }] };
+        pc = new RTCPeerConnection(rtcCfg);
+        const media = new MediaStream();
+        video.srcObject = media;
+
+        pc.ontrack = (e) => {
+          if (e.streams?.[0]) {
+            video.srcObject = e.streams[0];
+          } else {
+            media.addTrack(e.track);
+          }
+          void video.play().catch(() => { /* autoplay guard */ });
+          onState("live");
+        };
+
+        pc.onconnectionstatechange = () => {
+          if (!pc || closed) return;
+          if (pc.connectionState === "connected") onState("live");
+          else if (pc.connectionState === "failed") { stop(); onState("fallback", "Connexion WebRTC interrompue"); }
+        };
+
+        // Google Nest SDM strictly requires audio + video recvonly transceivers + dataChannel
+        pc.addTransceiver("audio", { direction: "recvonly" });
+        pc.addTransceiver("video", { direction: "recvonly" });
+        pc.createDataChannel(cfg.dataChannel || "dataSendChannel");
+
+        let offerSent = false;
+        const sendOffer = () => {
+          if (offerSent || closed || !pc?.localDescription || !ws || ws.readyState !== WebSocket.OPEN) return;
+          offerSent = true;
+          if (gatherTimer != null) { window.clearTimeout(gatherTimer); gatherTimer = null; }
+          ws.send(JSON.stringify({ type: "offer", offer: pc.localDescription.sdp }));
+        };
+
+        pc.onicecandidate = (e) => {
+          if (closed) return;
+          if (e.candidate) {
+            if (offerSent) sendCand(e.candidate.toJSON());
+          } else {
+            sendOffer();
+          }
+        };
+
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        if (pc.iceGatheringState === "complete") {
+          sendOffer();
+        } else {
+          gatherTimer = window.setTimeout(sendOffer, 2200);
+        }
+      } catch (err) {
+        stop();
+        onState("fallback", String(err));
+      }
+      return;
+    }
+
+    if (type === "session" && typeof msg.sessionId === "string") {
+      sessionId = msg.sessionId;
+      while (pendingCands.length) sendCand(pendingCands.shift()!);
+      return;
+    }
+
+    if (type === "answer" && typeof msg.answer === "string" && pc) {
+      try {
+        await pc.setRemoteDescription({ type: "answer", sdp: msg.answer });
+      } catch (err) {
+        stop();
+        onState("fallback", String(err));
+      }
+      return;
+    }
+
+    if (type === "candidate" && msg.candidate && pc) {
+      try {
+        await pc.addIceCandidate(msg.candidate as RTCIceCandidateInit);
+      } catch { /* ignore late candidates */ }
+    }
+  };
+
+  return { stop };
+}
+
 export class CamerasPage implements Page {
   private root!: HTMLElement;
   private modes: Record<string, Mode> = {};
+  private pausedRtc: Record<string, boolean> = {};
+  private rtcSessions = new Map<string, RtcHandle>();
   private timers: number[] = [];
   private scan: LanScanResponse | null = null;
   private drawn = "";
@@ -42,6 +189,7 @@ export class CamerasPage implements Page {
         </details>` : ""}
       </section>`;
     root.addEventListener("click", this.onClick);
+    document.addEventListener("visibilitychange", this.onVisibility);
     this.pt = new PlaceTwin(root.querySelector<HTMLElement>('[data-b="twin"]')!, "camera");
     this.flow = new HaFlow(S.homeId, () => loadHa());
     this.timers.push(window.setInterval(() => this.refreshSnapshots(), 10_000));
@@ -55,13 +203,79 @@ export class CamerasPage implements Page {
   }
 
   unmount(): void {
+    this.stopAllRtc();
     this.timers.forEach(clearInterval);
     this.timers = [];
     this.flow.destroy();
     this.pt?.destroy();
     this.pt = null;
+    document.removeEventListener("visibilitychange", this.onVisibility);
     this.root.removeEventListener("click", this.onClick);
-    this.root.querySelectorAll("video").forEach((v) => { v.pause(); v.removeAttribute("src"); v.load(); });
+    this.root.querySelectorAll("video").forEach((v) => { v.pause(); v.removeAttribute("src"); v.srcObject = null; v.load(); });
+  }
+
+  private onVisibility = () => {
+    if (document.hidden) {
+      // Immediately tear down all WebRTC sessions so HA closes Google Nest streams when tab is backgrounded
+      this.stopAllRtc();
+      this.root.querySelectorAll<HTMLElement>("[data-rtc-status]").forEach((el) => {
+        el.textContent = "En pause (onglet masqué)";
+      });
+    } else {
+      this.startActiveRtc();
+    }
+  };
+
+  private stopRtc(entityId: string): void {
+    const h = this.rtcSessions.get(entityId);
+    if (h) {
+      h.stop();
+      this.rtcSessions.delete(entityId);
+    }
+  }
+
+  private stopAllRtc(): void {
+    this.rtcSessions.forEach((h) => h.stop());
+    this.rtcSessions.clear();
+  }
+
+  private startOneRtc(entityId: string): void {
+    if (document.hidden || this.pausedRtc[entityId]) return;
+    this.stopRtc(entityId);
+    const card = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(entityId)}"]`);
+    if (!card) return;
+    const video = card.querySelector<HTMLVideoElement>("video");
+    const img = card.querySelector<HTMLImageElement>("img");
+    const st = card.querySelector<HTMLElement>("[data-rtc-status]");
+    if (!video) return;
+
+    video.hidden = false;
+    if (img) img.hidden = true;
+    const handle = startHaWebRtc(S.homeId, entityId, video, (state) => {
+      if (state === "connecting") {
+        if (st) st.textContent = "Connexion WebRTC…";
+      } else if (state === "live") {
+        if (st) st.textContent = "En direct · WebRTC";
+        video.hidden = false;
+        if (img) img.hidden = true;
+      } else {
+        // Fallback to snapshot image if WebRTC fails or isn't supported
+        video.hidden = true;
+        if (img) {
+          img.hidden = false;
+          if (img.dataset.snap) img.src = `${img.dataset.snap}?t=${Date.now()}`;
+        }
+        if (st) st.textContent = "Home Assistant · photo / 10 s";
+      }
+    });
+    this.rtcSessions.set(entityId, handle);
+  }
+
+  private startActiveRtc(): void {
+    if (document.hidden) return;
+    for (const c of this.haCams()) {
+      if (!this.pausedRtc[c.entity_id]) this.startOneRtc(c.entity_id);
+    }
   }
 
   private set(k: string, html: string): void {
@@ -89,9 +303,10 @@ export class CamerasPage implements Page {
     this.pt?.setItems([...local.map((c) => ({ key: c.id, label: c.name, tone: c.enabled ? "on" as const : "off" as const })), ...ha.map((c) => ({ key: c.entity_id, label: c.name, tone: "on" as const }))]);
     this.syncPins();
     /* Re-render the grid only when the set of streams changes, so playing videos are not restarted. */
-    const key = JSON.stringify([local.map((c) => [c.id, this.modes[c.id] ?? "mp4"]), ha.map((c) => c.entity_id), canManagePrimary(), canManage()]);
+    const key = JSON.stringify([S.homeId, local.map((c) => [c.id, this.modes[c.id] ?? "mp4"]), ha.map((c) => c.entity_id), canManagePrimary(), canManage()]);
     if (key === this.drawn) return;
     this.drawn = key;
+    this.stopAllRtc();
     const t = Date.now(), del = canManagePrimary();
     const cards = [
       ...local.map((c) => {
@@ -109,13 +324,22 @@ export class CamerasPage implements Page {
       }),
       ...ha.map((c) => {
         const url = homeApi(S.homeId, `/ha/camera/${encodeURIComponent(c.entity_id)}`);
-        return `<figure class="cam">
-          <div class="cam-v"><img alt="${esc(c.name)}" data-snap="${esc(url)}" src="${esc(url)}?t=${t}" /></div>
-          <figcaption><span><b>${esc(c.name)}</b><small>Home Assistant · photo / 10 s</small></span>${pinButton("camera", c.entity_id, c.name)}</figcaption>
+        const paused = !!this.pausedRtc[c.entity_id];
+        return `<figure class="cam" data-ha-cam="${esc(c.entity_id)}">
+          <div class="cam-v">
+            <video autoplay muted playsinline controls${paused ? " hidden" : ""}></video>
+            <img alt="${esc(c.name)}" data-snap="${esc(url)}" src="${esc(url)}?t=${t}"${paused ? "" : " hidden"} />
+          </div>
+          <figcaption>
+            <span><b>${esc(c.name)}</b><small data-rtc-status>${paused ? "En pause · éco" : "Connexion WebRTC…"}</small></span>
+            ${pinButton("camera", c.entity_id, c.name)}
+            <button type="button" class="btn sm" data-rtc-toggle="${esc(c.entity_id)}">${paused ? "Direct" : "Pause"}</button>
+          </figcaption>
         </figure>`;
       }),
     ];
     this.set("grid", cards.length ? cards.join("") : `<div class="zone empty-big">${ic("cam", 20)}<span>Aucune caméra</span></div>`);
+    this.startActiveRtc();
   }
 
   /** Pin state follows placements without re-rendering the streams. */
@@ -124,9 +348,10 @@ export class CamerasPage implements Page {
   }
 
   private refreshSnapshots(): void {
+    if (document.hidden) return;
     const t = Date.now();
     this.root.querySelectorAll<HTMLImageElement>("img[data-snap]").forEach((img) => {
-      if (img.dataset.snap) img.src = `${img.dataset.snap}?t=${t}`;
+      if (!img.hidden && img.dataset.snap) img.src = `${img.dataset.snap}?t=${t}`;
     });
   }
 
@@ -134,6 +359,26 @@ export class CamerasPage implements Page {
     const t = e.target as HTMLElement;
     const pin = t.closest<HTMLElement>("[data-place]");
     if (pin) return this.pt?.arm(pin.dataset.place!);
+    const rtcBtn = t.closest<HTMLButtonElement>("[data-rtc-toggle]");
+    if (rtcBtn) {
+      const eid = rtcBtn.dataset.rtcToggle!;
+      const nowPaused = !this.pausedRtc[eid];
+      this.pausedRtc[eid] = nowPaused;
+      rtcBtn.textContent = nowPaused ? "Direct" : "Pause";
+      const card = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(eid)}"]`);
+      const st = card?.querySelector<HTMLElement>("[data-rtc-status]");
+      if (nowPaused) {
+        this.stopRtc(eid);
+        const v = card?.querySelector<HTMLVideoElement>("video");
+        const img = card?.querySelector<HTMLImageElement>("img");
+        if (v) v.hidden = true;
+        if (img) img.hidden = false;
+        if (st) st.textContent = "En pause · éco";
+      } else {
+        this.startOneRtc(eid);
+      }
+      return;
+    }
     const fl = t.closest<HTMLElement>("[data-flow]");
     if (fl) {
       const [handler, name] = fl.dataset.flow!.split("|");

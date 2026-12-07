@@ -1202,3 +1202,157 @@ pub async fn apply_builtin_import(
 
     Ok(imported)
 }
+
+
+/// Bidirectional WebSocket bridge between the browser and Home Assistant's
+/// `camera/webrtc/*` signaling API. Closing the browser WS immediately drops
+/// the HA WS, triggering `camera.close_webrtc_session` so streams ONLY run
+/// while actively viewed on `#cameras`.
+pub async fn bridge_camera_webrtc(
+    client_ws: axum::extract::ws::WebSocket,
+    ha_base: String,
+    ha_token: String,
+    entity_id: String,
+) {
+    use axum::extract::ws::Message as AxMsg;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as TgMsg;
+
+    let (mut cli_tx, mut cli_rx) = client_ws.split();
+    let ws_url = format!(
+        "{}/api/websocket",
+        clean_base(&ha_base)
+            .replacen("https://", "wss://", 1)
+            .replacen("http://", "ws://", 1)
+    );
+
+    let (ha_stream, _) = match tokio_tungstenite::connect_async(&ws_url).await {
+        Ok(x) => x,
+        Err(e) => {
+            let _ = cli_tx.send(AxMsg::Text(json!({"type":"error","message":format!("HA WS: {e}")}).to_string().into())).await;
+            return;
+        }
+    };
+    let (mut ha_tx, mut ha_rx) = ha_stream.split();
+
+    // 1. Auth handshake with HA WS
+    let _ = ha_rx.next().await; // auth_required
+    if ha_tx
+        .send(TgMsg::Text(json!({"type":"auth","access_token": ha_token.trim()}).to_string().into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    match ha_rx.next().await {
+        Some(Ok(TgMsg::Text(t))) => {
+            let v: Value = serde_json::from_str(&t).unwrap_or_default();
+            if v.get("type").and_then(|s| s.as_str()) != Some("auth_ok") {
+                let _ = cli_tx.send(AxMsg::Text(json!({"type":"error","message":"Auth HA refusée"}).to_string().into())).await;
+                return;
+            }
+        }
+        _ => return,
+    }
+
+    // 2. Request WebRTC client configuration (ICE servers, dataChannel name, etc.)
+    let mut next_id: u64 = 1;
+    let cfg_id = next_id;
+    next_id += 1;
+    let _ = ha_tx
+        .send(TgMsg::Text(
+            json!({
+                "id": cfg_id,
+                "type": "camera/webrtc/get_client_config",
+                "entity_id": entity_id,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await;
+
+    // 3. Full-duplex signaling relay until either side closes
+    loop {
+        tokio::select! {
+            c_msg = cli_rx.next() => {
+                match c_msg {
+                    Some(Ok(AxMsg::Text(txt))) => {
+                        let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue; };
+                        let mtype = v.get("type").and_then(|s| s.as_str()).unwrap_or("");
+                        if mtype == "offer" {
+                            if let Some(offer) = v.get("offer").and_then(|s| s.as_str()) {
+                                let mid = next_id;
+                                next_id += 1;
+                                let payload = json!({
+                                    "id": mid,
+                                    "type": "camera/webrtc/offer",
+                                    "entity_id": entity_id,
+                                    "offer": offer,
+                                });
+                                if ha_tx.send(TgMsg::Text(payload.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        } else if mtype == "candidate" {
+                            if let (Some(sid), Some(cand)) = (
+                                v.get("session_id").and_then(|s| s.as_str()),
+                                v.get("candidate"),
+                            ) {
+                                let mid = next_id;
+                                next_id += 1;
+                                let payload = json!({
+                                    "id": mid,
+                                    "type": "camera/webrtc/candidate",
+                                    "entity_id": entity_id,
+                                    "session_id": sid,
+                                    "candidate": cand,
+                                });
+                                if ha_tx.send(TgMsg::Text(payload.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(AxMsg::Ping(p))) => {
+                        let _ = cli_tx.send(AxMsg::Pong(p)).await;
+                    }
+                    Some(Ok(AxMsg::Close(_))) | None | Some(Err(_)) => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            h_msg = ha_rx.next() => {
+                match h_msg {
+                    Some(Ok(TgMsg::Text(txt))) => {
+                        let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue; };
+                        let mtype = v.get("type").and_then(|s| s.as_str()).unwrap_or("");
+                        if mtype == "result" {
+                            let id = v.get("id").and_then(|n| n.as_u64()).unwrap_or(0);
+                            if v.get("success").and_then(|b| b.as_bool()) == Some(false) {
+                                let emsg = v.pointer("/error/message").and_then(|s| s.as_str()).unwrap_or("WebRTC non supporté");
+                                let _ = cli_tx.send(AxMsg::Text(json!({"type":"error","code": v.pointer("/error/code"),"message": emsg}).to_string().into())).await;
+                            } else if id == cfg_id {
+                                let _ = cli_tx.send(AxMsg::Text(json!({"type":"config","config": v.get("result").cloned().unwrap_or(json!({}))}).to_string().into())).await;
+                            }
+                        } else if mtype == "event" {
+                            if let Some(ev) = v.get("event") {
+                                if cli_tx.send(AxMsg::Text(ev.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(TgMsg::Ping(p))) => {
+                        let _ = ha_tx.send(TgMsg::Pong(p)).await;
+                    }
+                    Some(Ok(TgMsg::Close(_))) | None | Some(Err(_)) => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let _ = ha_tx.close().await;
+}
