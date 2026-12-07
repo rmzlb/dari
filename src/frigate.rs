@@ -232,7 +232,8 @@ pub async fn set_camera_enabled(
     let base = base_url();
     let val = if enabled { "ON" } else { "OFF" };
     let body = serde_json::json!({ "value": val });
-    for feature in ["enabled", "detect"] {
+    let feats = if enabled { ["enabled", "detect", "recordings"] } else { ["recordings", "detect", "enabled"] };
+    for feature in feats {
         let resp = http
             .put(format!("{base}/api/camera/{frigate_name}/set/{feature}"))
             .json(&body)
