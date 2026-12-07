@@ -127,6 +127,7 @@ pub struct NotificationRecord {
     pub title: String,
     pub detail: String,
     pub entity_id: Option<String>,
+    pub has_image: bool,
     pub read: bool,
 }
 
@@ -1802,7 +1803,7 @@ impl Db {
             )
             .unwrap_or(0) as usize;
         let mut stmt = match c.prepare(
-            "SELECT id, ts, home_id, category, severity, title, detail, entity_id, read
+            "SELECT id, ts, home_id, category, severity, title, detail, entity_id, image_path, read
              FROM notifications WHERE home_id = ?1 ORDER BY ts DESC, id DESC LIMIT ?2",
         ) {
             Ok(s) => s,
@@ -1810,6 +1811,7 @@ impl Db {
         };
         let list = stmt
             .query_map(params![home_id, limit as i64], |r| {
+                let img: Option<String> = r.get(8)?;
                 Ok(NotificationRecord {
                     id: r.get(0)?,
                     ts: r.get(1)?,
@@ -1819,7 +1821,8 @@ impl Db {
                     title: r.get(5)?,
                     detail: r.get(6)?,
                     entity_id: r.get(7)?,
-                    read: r.get::<_, i64>(8)? != 0,
+                    has_image: img.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+                    read: r.get::<_, i64>(9)? != 0,
                 })
             })
             .ok()
@@ -1836,6 +1839,25 @@ impl Db {
             c.execute("UPDATE notifications SET read = 1 WHERE home_id = ?1", params![home_id])?;
         }
         Ok(())
+    }
+
+
+    pub fn set_notification_image(&self, id: i64, image_path: &str) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute("UPDATE notifications SET image_path = ?1 WHERE id = ?2", params![image_path, id])?;
+        Ok(())
+    }
+
+    pub fn get_notification_image(&self, home_id: &str, id: i64) -> Option<String> {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT image_path FROM notifications WHERE home_id = ?1 AND id = ?2",
+            params![home_id, id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .filter(|s| !s.is_empty())
     }
 
     pub fn delete_notification(&self, home_id: &str, id: i64) -> rusqlite::Result<()> {

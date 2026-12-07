@@ -58,6 +58,11 @@ export class NotifsPage implements Page {
         ${CATS.map(([k, lbl]) => `<button type="button" class="dm-pill${this.cat === k ? " on" : ""}" data-ncat="${k}">${lbl}</button>`).join("")}
       </div>
       <div class="zone nf-list" data-b="list"></div>
+      <dialog class="wz nf-lb" data-b="lb" aria-label="Aperçu événement">
+        <div class="nf-lb-hd"><b data-b="lb-title"></b><button type="button" class="ibtn" data-act="lb-close" aria-label="Fermer">${ic("x", 15)}</button></div>
+        <img class="nf-lb-img" data-b="lb-img" alt="" />
+        <small class="nf-lb-sub" data-b="lb-sub"></small>
+      </dialog>
     </div>`;
     root.addEventListener("click", this.onClick);
     void loadNotifs();
@@ -106,9 +111,14 @@ export class NotifsPage implements Page {
       return;
     }
 
-    listEl.innerHTML = items.map((n) => `
+    listEl.innerHTML = items.map((n) => {
+      const imgUrl = n.has_image ? homeApi(S.homeId, `/notifications/${n.id}/image`) : "";
+      const thumb = imgUrl
+        ? `<button type="button" class="nf-thumb" data-zoom="${esc(imgUrl)}" data-ztitle="${esc(n.title)}" data-zsub="${esc(`${n.detail} · ${relTime(n.ts)}`)}"><img src="${esc(imgUrl)}" alt="" loading="lazy" /></button>`
+        : `<span class="nf-ico">${catIcon(n.category)}</span>`;
+      return `
       <div class="nf-row${n.read ? "" : " unread"}${n.severity === "alert" ? " sev-alert" : ""}">
-        <span class="nf-ico">${catIcon(n.category)}</span>
+        ${thumb}
         <div class="nf-main">
           <div class="nf-top"><b>${esc(n.title)}</b><span class="nf-time">${esc(relTime(n.ts))}</span></div>
           ${n.detail ? `<p class="nf-det">${esc(n.detail)}</p>` : ""}
@@ -118,11 +128,30 @@ export class NotifsPage implements Page {
           ${!n.read ? `<button type="button" class="btn sm" data-read="${n.id}" title="Marquer lu">${ic("check", 13)}</button>` : ""}
           <button type="button" class="ibtn" data-del="${n.id}" aria-label="Supprimer">${ic("x", 14)}</button>
         </div>
-      </div>`).join("");
+      </div>`;
+    }).join("");
   }
 
   private onClick = async (e: Event) => {
     const t = e.target as HTMLElement;
+    const zoom = t.closest<HTMLButtonElement>("[data-zoom]");
+    if (zoom) {
+      const dlg = this.root.querySelector<HTMLDialogElement>('[data-b="lb"]');
+      const img = this.root.querySelector<HTMLImageElement>('[data-b="lb-img"]');
+      const ttl = this.root.querySelector<HTMLElement>('[data-b="lb-title"]');
+      const sub = this.root.querySelector<HTMLElement>('[data-b="lb-sub"]');
+      if (dlg && img) {
+        img.src = zoom.dataset.zoom!;
+        if (ttl) ttl.textContent = zoom.dataset.ztitle ?? "";
+        if (sub) sub.textContent = zoom.dataset.zsub ?? "";
+        dlg.showModal();
+      }
+      return;
+    }
+    if (t.closest('[data-act="lb-close"]') || t.matches('[data-b="lb"]')) {
+      this.root.querySelector<HTMLDialogElement>('[data-b="lb"]')?.close();
+      return;
+    }
     const pill = t.closest<HTMLButtonElement>("[data-ncat]");
     if (pill) {
       this.cat = pill.dataset.ncat as Cat;

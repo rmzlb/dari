@@ -216,24 +216,55 @@ async fn main() {
             let ha_url = sec.ha_internal_url.clone();
             let ha_tok = sec.ha_internal_token.clone();
             let db_state = ev_state.clone();
-            ha::run_event_listener(ha_url, ha_tok, move |cam_eid, ev_eid, cam_name, label, sev| {
+            let ha_url_cb = ha_url.clone();
+            let ha_tok_cb = ha_tok.clone();
+            ha::run_event_listener(ha_url, ha_tok, move |hit| {
                 let assignments = db_state.db.list_entity_assignments();
                 let target_home = assignments
-                    .get(&cam_eid)
-                    .or_else(|| assignments.get(&ev_eid))
+                    .get(&hit.entity_id)
+                    .or_else(|| assignments.get(&hit.alt_entity_id))
                     .cloned()
                     .or_else(|| {
-                        // Fallback to the first home that owns any integration (primary home)
                         db_state.db.list_all_home_integrations().first().map(|i| i.home_id.clone())
                     })
                     .unwrap_or_else(|| "bulle".to_string());
                 if target_home == "__hidden__" {
                     return;
                 }
-                let detail = format!("{cam_name} · détection IA en temps réel");
-                if let Ok(nid) = db_state.db.add_notification(&target_home, "camera", &sev, &label, &detail, Some(&cam_eid)) {
+                if let Ok(nid) = db_state.db.add_notification(&target_home, &hit.category, &hit.severity, &hit.title, &hit.detail, Some(&hit.entity_id)) {
                     if nid > 0 {
-                        info!("Notif #{nid} [{target_home}] {label} — {cam_name}");
+                        info!("Notif #{nid} [{target_home}] {} — {}", hit.title, hit.name);
+                        // Archive event image snapshot locally onto disk for permanent history!
+                        if hit.category == "camera" && (hit.nest_event_id.is_some() || hit.entity_id.starts_with("camera.")) {
+                            let st_img = db_state.clone();
+                            let u = ha_url_cb.clone();
+                            let t = ha_tok_cb.clone();
+                            let home_dir = target_home.clone();
+                            let cam_eid = hit.entity_id.clone();
+                            let ndid = hit.nest_device_id.clone();
+                            let neid = hit.nest_event_id.clone();
+                            tokio::spawn(async move {
+                                let base_dir = st_img.config_path.parent().unwrap_or(std::path::Path::new(".")).join("events").join(&home_dir);
+                                let dest = base_dir.join(format!("{nid}.jpg"));
+                                if ha::save_event_snapshot(&st_img.http, &u, &t, &cam_eid, ndid.as_deref(), neid.as_deref(), &dest).await {
+                                    let _ = st_img.db.set_notification_image(nid, &dest.to_string_lossy());
+                                    info!("Archived camera event image #{nid} -> {}", dest.display());
+                                    // Keep at most 300 archived event images per home
+                                    if let Ok(rd) = std::fs::read_dir(&base_dir) {
+                                        let mut files: Vec<_> = rd.flatten().filter_map(|e| {
+                                            let m = e.metadata().ok()?.modified().ok()?;
+                                            Some((m, e.path()))
+                                        }).collect();
+                                        if files.len() > 300 {
+                                            files.sort_by_key(|(m, _)| *m);
+                                            for (_, p) in files.iter().take(files.len() - 300) {
+                                                let _ = std::fs::remove_file(p);
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        }
                     }
                 }
             }).await;
@@ -306,6 +337,7 @@ async fn main() {
         .route("/api/homes/{id}/notifications", get(api_home_notifications))
         .route("/api/homes/{id}/notifications/read", post(api_home_notifications_read))
         .route("/api/homes/{id}/notifications/{nid}", delete(api_home_notification_delete))
+        .route("/api/homes/{id}/notifications/{nid}/image", get(api_home_notification_image))
         .route("/api/homes/{id}/ha/flow/start", post(api_home_ha_flow_start))
         .route("/api/homes/{id}/ha/credentials", post(api_home_ha_create_credentials))
         .route("/api/homes/{id}/ha/catalog", get(api_home_ha_catalog))
@@ -2113,4 +2145,25 @@ async fn api_home_notification_delete(
     }
     let _ = st.db.delete_notification(&id, nid);
     Ok(StatusCode::NO_CONTENT)
+}
+
+
+async fn api_home_notification_image(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, nid)): Path<(String, i64)>,
+) -> Result<Response, StatusCode> {
+    let cur = current_user_email(&headers);
+    if st.db.get_member_role(&id, cur.as_deref()).is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let path = st.db.get_notification_image(&id, nid).ok_or(StatusCode::NOT_FOUND)?;
+    let bytes = tokio::fs::read(&path).await.map_err(|_| StatusCode::NOT_FOUND)?;
+    let ctype = if bytes.starts_with(b"\x89PNG") { "image/png" } else { "image/jpeg" };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, ctype)
+        .header(axum::http::header::CACHE_CONTROL, "private, max-age=86400")
+        .body(axum::body::Body::from(bytes))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }

@@ -748,3 +748,10 @@ details.zone > :not(summary) { padding: 0 16px 16px; }
 .nf-det { margin: 3px 0 0; font-size: 12.5px; color: var(--ink2); }
 .nf-acts { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .cam-home-sel { width: auto !important; height: 28px !important; padding: 0 8px !important; font-size: 11.5px !important; border-radius: 8px !important; background: var(--zone) !important; color: var(--ink2) !important; border: 1px solid var(--zline) !important; cursor: pointer; }
+
+.nf-thumb { width: 76px; height: 48px; border-radius: 9px; overflow: hidden; border: 1px solid var(--zline); background: var(--bg); flex-shrink: 0; padding: 0; cursor: zoom-in; }
+.nf-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.nf-lb { max-width: 780px; width: calc(100vw - 32px); padding: 14px; }
+.nf-lb-hd { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+.nf-lb-img { width: 100%; max-height: 70vh; object-fit: contain; border-radius: 10px; background: #000; display: block; }
+.nf-lb-sub { display: block; margin-top: 8px; font-size: 12px; color: var(--ink3); }

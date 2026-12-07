@@ -1451,10 +1451,92 @@ fn format_camera_event_fr(ev_type: &str) -> Option<(&'static str, &'static str)>
 /// Long-running background subscriber on Home Assistant's `state_changed` bus.
 /// Captures AI camera events (`event.*` from Google Nest Pub/Sub, Blink, Reolink, etc.)
 /// and stores them strictly under the owning home's notifications feed.
+#[derive(Debug, Clone)]
+pub struct HaEventHit {
+    pub category: String,
+    pub entity_id: String,
+    pub alt_entity_id: String,
+    pub name: String,
+    pub title: String,
+    pub detail: String,
+    pub severity: String,
+    pub nest_device_id: Option<String>,
+    pub nest_event_id: Option<String>,
+}
+
+/// Fetches the real event thumbnail/image from Home Assistant (Nest event_media or camera_proxy)
+/// and saves it permanently to `dest_path`. Retries once after 2.5s for Nest cloud transcoding.
+pub async fn save_event_snapshot(
+    client: &reqwest::Client,
+    ha_url: &str,
+    ha_token: &str,
+    cam_entity_id: &str,
+    nest_device_id: Option<&str>,
+    nest_event_id: Option<&str>,
+    dest_path: &std::path::Path,
+) -> bool {
+    let base = clean_base(ha_url);
+    let tok = ha_token.trim();
+
+    let mut urls: Vec<String> = Vec::new();
+    if let (Some(did), Some(eid)) = (nest_device_id, nest_event_id) {
+        if !did.is_empty() && !eid.is_empty() {
+            urls.push(format!("{base}/api/nest/event_media/{did}/{eid}/thumbnail"));
+            urls.push(format!("{base}/api/nest/event_media/{did}/{eid}"));
+        }
+    } else if cam_entity_id.starts_with("camera.") {
+        urls.push(format!("{base}/api/camera_proxy/{cam_entity_id}"));
+    }
+    if urls.is_empty() {
+        return false;
+    }
+
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+        }
+        for u in &urls {
+            if let Ok(resp) = client
+                .get(u)
+                .bearer_auth(tok)
+                .timeout(Duration::from_secs(12))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    let ctype = resp
+                        .headers()
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    if ctype.starts_with("image/") {
+                        if let Ok(bytes) = resp.bytes().await {
+                            // Ignore tiny (<4 KB) placeholder icons
+                            if bytes.len() >= 4096 {
+                                if let Some(parent) = dest_path.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                if std::fs::write(dest_path, &bytes).is_ok() {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Long-running background subscriber on Home Assistant's event bus (`nest_event` + `state_changed`).
+/// Captures AI camera detections (with Nest event_id for real snapshot archival) AND battery
+/// threshold crossings (<=20% low, <=10% critical) for any device/camera exposing a battery sensor.
 pub async fn run_event_listener(
     ha_url: String,
     ha_token: String,
-    on_event: impl Fn(String, String, String, String, String) + Send + Sync + 'static,
+    on_event: impl Fn(HaEventHit) + Send + Sync + 'static,
 ) {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message as TgMsg;
@@ -1466,11 +1548,46 @@ pub async fn run_event_listener(
             .replacen("http://", "ws://", 1)
     );
 
+    // Track battery alert levels per entity: 0 = ok (>25%), 1 = low (<=20%), 2 = critical (<=10%)
+    let mut batt_level: HashMap<String, u8> = HashMap::new();
+
     loop {
         if ha_url.trim().is_empty() || ha_token.trim().is_empty() {
             tokio::time::sleep(Duration::from_secs(30)).await;
             continue;
         }
+
+        // Map HA device_id -> (camera_entity_id, friendly_name) for Nest event attribution
+        let mut dev_to_cam: HashMap<String, (String, String)> = HashMap::new();
+        if let Ok(ents) = ha_ws_rpc(&ha_url, &ha_token, json!({"type": "config/entity_registry/list"})).await {
+            if let Some(arr) = ents.as_array() {
+                for e in arr {
+                    let eid = e.get("entity_id").and_then(|s| s.as_str()).unwrap_or("");
+                    let did = e.get("device_id").and_then(|s| s.as_str()).unwrap_or("");
+                    if eid.starts_with("camera.") && !did.is_empty() {
+                        let nm = e.get("name").or_else(|| e.get("original_name"))
+                            .and_then(|s| s.as_str())
+                            .unwrap_or(eid)
+                            .to_string();
+                        dev_to_cam.insert(did.to_string(), (eid.to_string(), nm));
+                    }
+                }
+            }
+        }
+        if let Ok(devs) = ha_ws_rpc(&ha_url, &ha_token, json!({"type": "config/device_registry/list"})).await {
+            if let Some(arr) = devs.as_array() {
+                for d in arr {
+                    let did = d.get("id").and_then(|s| s.as_str()).unwrap_or("");
+                    let nm = d.get("name_by_user").or_else(|| d.get("name")).and_then(|s| s.as_str()).unwrap_or("");
+                    if let Some(entry) = dev_to_cam.get_mut(did) {
+                        if !nm.is_empty() {
+                            entry.1 = nm.to_string();
+                        }
+                    }
+                }
+            }
+        }
+
         let Ok((stream, _)) = tokio_tungstenite::connect_async(&ws_url).await else {
             tokio::time::sleep(Duration::from_secs(10)).await;
             continue;
@@ -1492,15 +1609,10 @@ pub async fn run_event_listener(
                 continue;
             }
         }
-        if tx
-            .send(TgMsg::Text(json!({"id": 1, "type": "subscribe_events", "event_type": "state_changed"}).to_string().into()))
-            .await
-            .is_err()
-        {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            continue;
-        }
-        info!("HA real-time camera event listener connected ({ws_url})");
+        // Subscribe to BOTH nest_event (carries nest_event_id for real snapshots!) and state_changed
+        let _ = tx.send(TgMsg::Text(json!({"id": 1, "type": "subscribe_events", "event_type": "nest_event"}).to_string().into())).await;
+        let _ = tx.send(TgMsg::Text(json!({"id": 2, "type": "subscribe_events", "event_type": "state_changed"}).to_string().into())).await;
+        info!("HA real-time event listener connected ({ws_url}, {} cameras indexed)", dev_to_cam.len());
 
         while let Some(Ok(msg)) = rx.next().await {
             let TgMsg::Text(txt) = msg else { continue };
@@ -1508,41 +1620,125 @@ pub async fn run_event_listener(
             if v.get("type").and_then(|s| s.as_str()) != Some("event") {
                 continue;
             }
-            let Some(eid) = v.pointer("/event/data/entity_id").and_then(|s| s.as_str()) else { continue };
-            if !eid.starts_with("event.") {
+            let ev_bus_type = v.pointer("/event/event_type").and_then(|s| s.as_str()).unwrap_or("");
+
+            // 1. Native Google Nest Pub/Sub AI event (with nest_event_id for real snapshot archival!)
+            if ev_bus_type == "nest_event" {
+                let Some(data) = v.pointer("/event/data") else { continue };
+                let did = data.get("device_id").and_then(|s| s.as_str()).unwrap_or("");
+                let ev_type = data.get("type").and_then(|s| s.as_str()).unwrap_or("");
+                let nest_eid = data.get("nest_event_id").and_then(|s| s.as_str()).map(String::from);
+                let Some((label_fr, sev)) = format_camera_event_fr(ev_type) else { continue };
+                let (cam_eid, cam_name) = dev_to_cam
+                    .get(did)
+                    .cloned()
+                    .unwrap_or_else(|| (format!("nest.{did}"), "Caméra Nest".to_string()));
+                let zones: Vec<String> = data
+                    .get("zones")
+                    .and_then(|z| z.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let detail = if zones.is_empty() {
+                    format!("{cam_name} · détection IA")
+                } else {
+                    format!("{cam_name} · {}", zones.join(", "))
+                };
+                on_event(HaEventHit {
+                    category: "camera".into(),
+                    entity_id: cam_eid,
+                    alt_entity_id: format!("nest.{did}"),
+                    name: cam_name,
+                    title: label_fr.into(),
+                    detail,
+                    severity: sev.into(),
+                    nest_device_id: Some(did.to_string()),
+                    nest_event_id: nest_eid,
+                });
                 continue;
             }
+
+            if ev_bus_type != "state_changed" {
+                continue;
+            }
+            let Some(eid) = v.pointer("/event/data/entity_id").and_then(|s| s.as_str()) else { continue };
             let Some(new_state) = v.pointer("/event/data/new_state") else { continue };
             let state_str = new_state.get("state").and_then(|s| s.as_str()).unwrap_or("");
             if state_str.is_empty() || state_str == "unknown" || state_str == "unavailable" {
                 continue;
             }
-            // Only fire when state actually changed from a previous value (avoid startup replay spam)
-            let old_state_str = v.pointer("/event/data/old_state/state").and_then(|s| s.as_str()).unwrap_or("");
-            if old_state_str.is_empty() || old_state_str == state_str {
+
+            // 2. Battery level threshold monitor (<=20% warning, <=10% critical) for any camera/device
+            let dc = new_state.pointer("/attributes/device_class").and_then(|s| s.as_str()).unwrap_or("");
+            if eid.starts_with("sensor.") && (dc == "battery" || eid.ends_with("_battery") || eid.ends_with("_batterie")) {
+                if let Ok(pct) = state_str.parse::<f64>() {
+                    let prev = *batt_level.get(eid).unwrap_or(&0);
+                    let friendly = new_state.pointer("/attributes/friendly_name").and_then(|s| s.as_str()).unwrap_or(eid).to_string();
+                    if pct > 25.0 {
+                        batt_level.insert(eid.to_string(), 0);
+                    } else if pct <= 10.0 && prev < 2 {
+                        batt_level.insert(eid.to_string(), 2);
+                        on_event(HaEventHit {
+                            category: "camera".into(),
+                            entity_id: eid.to_string(),
+                            alt_entity_id: format!("camera.{}", eid.trim_start_matches("sensor.").trim_end_matches("_battery").trim_end_matches("_batterie")),
+                            name: friendly.clone(),
+                            title: format!("Batterie critique ({:.0} %)", pct),
+                            detail: format!("{friendly} passe sous les 10 % — recharge recommandée"),
+                            severity: "alert".into(),
+                            nest_device_id: None,
+                            nest_event_id: None,
+                        });
+                    } else if pct <= 20.0 && prev < 1 {
+                        batt_level.insert(eid.to_string(), 1);
+                        on_event(HaEventHit {
+                            category: "camera".into(),
+                            entity_id: eid.to_string(),
+                            alt_entity_id: format!("camera.{}", eid.trim_start_matches("sensor.").trim_end_matches("_battery").trim_end_matches("_batterie")),
+                            name: friendly.clone(),
+                            title: format!("Batterie faible ({:.0} %)", pct),
+                            detail: format!("{friendly} passe sous les 20 %"),
+                            severity: "info".into(),
+                            nest_device_id: None,
+                            nest_event_id: None,
+                        });
+                    }
+                }
                 continue;
             }
-            let ev_type = new_state
-                .pointer("/attributes/event_type")
-                .and_then(|s| s.as_str())
-                .unwrap_or("");
-            let Some((label_fr, sev)) = format_camera_event_fr(ev_type) else { continue };
-            let friendly = new_state
-                .pointer("/attributes/friendly_name")
-                .and_then(|s| s.as_str())
-                .unwrap_or(eid)
-                .trim_end_matches(" Mouvement")
-                .trim_end_matches(" Motion")
-                .to_string();
 
-            // Map `event.<slug>_mouvement` back to `camera.<slug>` for clean assignment resolution
-            let cam_eid = format!(
-                "camera.{}",
-                eid.trim_start_matches("event.")
-                    .trim_end_matches("_mouvement")
-                    .trim_end_matches("_motion")
-            );
-            on_event(cam_eid, eid.to_string(), friendly, label_fr.to_string(), sev.to_string());
+            // 3. Non-Nest camera event.* entities (Blink, Reolink, Tapo, Ring...)
+            // (Skip Nest event.* since nest_event above already handles them with real snapshots!)
+            if eid.starts_with("event.") {
+                let cam_slug = eid.trim_start_matches("event.").trim_end_matches("_mouvement").trim_end_matches("_motion");
+                let cam_eid = format!("camera.{cam_slug}");
+                if dev_to_cam.values().any(|(c, _)| c == &cam_eid) {
+                    continue; // Already handled by nest_event with snapshot!
+                }
+                let old_state_str = v.pointer("/event/data/old_state/state").and_then(|s| s.as_str()).unwrap_or("");
+                if old_state_str.is_empty() || old_state_str == state_str {
+                    continue;
+                }
+                let ev_type = new_state.pointer("/attributes/event_type").and_then(|s| s.as_str()).unwrap_or("");
+                let Some((label_fr, sev)) = format_camera_event_fr(ev_type) else { continue };
+                let friendly = new_state
+                    .pointer("/attributes/friendly_name")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or(eid)
+                    .trim_end_matches(" Mouvement")
+                    .trim_end_matches(" Motion")
+                    .to_string();
+                on_event(HaEventHit {
+                    category: "camera".into(),
+                    entity_id: cam_eid,
+                    alt_entity_id: eid.to_string(),
+                    name: friendly.clone(),
+                    title: label_fr.into(),
+                    detail: format!("{friendly} · détection en temps réel"),
+                    severity: sev.into(),
+                    nest_device_id: None,
+                    nest_event_id: None,
+                });
+            }
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }

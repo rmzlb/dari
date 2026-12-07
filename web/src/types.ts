@@ -199,6 +199,7 @@ export interface NotificationItem {
   title: string;
   detail: string;
   entity_id: string | null;
+  has_image?: boolean;
   read: boolean;
 }
 export interface NotificationsResponse {
