@@ -34,6 +34,10 @@ export interface CameraConfig {
   webhook_url: string;
   ha_action_entity: string;
   zones: CameraZone[];
+  power_mode: string;
+  wake_duration_sec: number;
+  wake_sensor_entity: string;
+  frigate_name: string;
 }
 
 interface FrigateCamStatus {
@@ -44,11 +48,17 @@ interface FrigateCamStatus {
   camera_fps: number;
   detection_fps: number;
   connection_quality: string;
+  enabled_in_config?: boolean;
+  power_mode?: string;
+  wake_duration_sec?: number;
   auto_sleep_in_sec?: number | null;
+  last_wake_ts?: number | null;
+  last_wake_reason?: string | null;
 }
 
 interface FrigateStatusResp {
   online: boolean;
+  model_name?: string | null;
   inference_ms?: number | null;
   cameras: FrigateCamStatus[];
 }
@@ -156,34 +166,59 @@ export class CameraStudio {
     window.setTimeout(() => void this.loadFrigate(), 6000);
   }
 
+  private async wakeFrigate(): Promise<void> {
+    const cam = this.frigate?.cam;
+    if (!cam) return;
+    const dur = this.cfg?.wake_duration_sec ?? cam.wake_duration_sec ?? 45;
+    const msg = this.host.querySelector('[data-st="frigate-msg"]');
+    say(msg, `Réveil IA ${dur} s…`);
+    const r = await send<{ ok: boolean; wake_sec: number; auto_sleep_in_sec?: number | null }>(
+      "POST",
+      homeApi(S.homeId, `/frigate/camera/${encodeURIComponent(cam.frigate_name)}/wake`),
+      { duration_sec: dur, reason: "Test manuel" },
+    );
+    if (!r.ok) return say(msg, r.error ?? "Échec réveil Frigate", "err");
+    cam.enabled = true;
+    cam.auto_sleep_in_sec = r.data?.auto_sleep_in_sec ?? dur;
+    this.renderPanel();
+    say(this.host.querySelector('[data-st="frigate-msg"]'), `Réveillée pour ${dur} s — veille auto ensuite ✓`, "ok");
+    window.setTimeout(() => void this.loadFrigate(), 5000);
+  }
+
   private renderFrigateCard(compact: boolean): string {
     const f = this.frigate;
     if (!f || !f.online || !f.cam) return "";
     const c = f.cam;
     const edit = canManage();
+    const pm = this.cfg?.power_mode ?? c.power_mode ?? "battery_pir";
+    const dur = this.cfg?.wake_duration_sec ?? c.wake_duration_sec ?? 45;
     const ms = f.inference_ms != null ? `${Math.round(f.inference_ms)} ms` : "CPU";
+    const fmtRem = (sec: number) => sec < 90 ? `${sec} s` : `${Math.ceil(sec / 60)} min`;
     const sleepTxt = c.enabled && c.auto_sleep_in_sec != null && c.auto_sleep_in_sec > 0
-      ? ` · veille auto ${Math.ceil(c.auto_sleep_in_sec / 60)} min`
-      : c.enabled ? " · continu" : "";
+      ? ` · veille auto ${fmtRem(c.auto_sleep_in_sec)}`
+      : c.enabled ? " · continu 24h" : "";
     const statusTxt = c.enabled
-      ? (c.camera_fps > 0 ? `Active · ${c.camera_fps.toFixed(1)} fps · ${ms}${sleepTxt}` : `Démarrage…${sleepTxt}`)
-      : "En veille · 0 % batterie";
+      ? (c.camera_fps > 0 ? `Active · ${c.camera_fps.toFixed(1)} fps · ${ms}${sleepTxt}` : `Réveil flux…${sleepTxt}`)
+      : (pm === "battery_pir" ? `Veille PIR · 0 % batterie (réveil auto ${dur} s)` : "En veille · 0 % batterie");
+    const lastTxt = c.last_wake_ts
+      ? `Dernier réveil : ${new Date(c.last_wake_ts * 1000).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}${c.last_wake_reason ? ` (${c.last_wake_reason})` : ""}`
+      : (pm === "battery_pir" ? "Dort 99,5 % du temps · s’active sur détection Nest ou capteur PIR" : "Prête — activez selon votre alimentation");
     const btns = edit ? (c.enabled
-      ? `<button type="button" class="btn sm" data-stact="frigate-off">Mettre en veille</button>`
-      : `<button type="button" class="btn sm pri" data-stact="frigate-eco">Activer 30 min (éco)</button><button type="button" class="btn sm" data-stact="frigate-24h">Continu 24h</button>`) : "";
+      ? `<button type="button" class="btn sm" data-stact="frigate-off">Rendormir</button>`
+      : `<button type="button" class="btn sm pri" data-stact="frigate-wake">Tester réveil ${dur} s</button><button type="button" class="btn sm" data-stact="frigate-eco">30 min</button>`) : "";
     if (compact) {
       return `<div class="cs-mini-card">
-        <span class="cap">IA locale Frigate (YOLOX)</span>
-        <b style="color:${c.enabled ? "var(--ok)" : "var(--muted)"}">${esc(statusTxt)}</b>
-        <small>${c.enabled ? "Personnes, véhicules & animaux + capture encadrée" : "Aucune analyse continue — batterie préservée"}</small>
+        <span class="cap">Frigate IA · ${pm === "always_on" ? "Secteur 24h" : pm === "manual" ? "Manuel" : "Mode Batterie PIR"}</span>
+        <b style="color:${c.enabled ? "var(--ok)" : "var(--ink)"}">${esc(statusTxt)}</b>
+        <small>${esc(lastTxt)}</small>
         ${edit ? `<div style="margin-top:8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">${btns}<span class="msg" data-st="frigate-msg"></span></div>` : ""}
       </div>`;
     }
     return `<div class="cs-tcard" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap">
       <div>
         <div class="cap" style="margin-bottom:4px">Moteur IA local · Frigate NVR (YOLOX-s 640px)</div>
-        <b style="color:${c.enabled ? "var(--ok)" : "var(--muted)"}">${esc(statusTxt)}</b>
-        <div class="fl-hint" style="margin-top:3px">En mode <b>30 min (éco)</b>, l’IA se met automatiquement en veille pour ne jamais vider une caméra sur batterie. Utilisez <b>Continu 24h</b> uniquement sur secteur ou panneau solaire.</div>
+        <b style="color:${c.enabled ? "var(--ok)" : "var(--ink)"}">${esc(statusTxt)}</b>
+        <div class="fl-hint" style="margin-top:3px">${esc(lastTxt)}</div>
       </div>
       ${edit ? `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span class="msg" data-st="frigate-msg"></span>${btns}</div>` : ""}
     </div>`;
@@ -337,6 +372,27 @@ export class CameraStudio {
             <label class="fl-chk"><input type="checkbox" data-cf="notify_motion" ${c.notify_motion ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Mouvement</b><small class="fl-hint">Tout mouvement détecté par la caméra</small></span></label>
             <label class="fl-chk"><input type="checkbox" data-cf="notify_sound" ${c.notify_sound ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Son / Sonnette</b><small class="fl-hint">Bruit inhabituel ou appui sonnette</small></span></label>
             <label class="fl-chk"><input type="checkbox" data-cf="save_snapshots" ${c.save_snapshots ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Archiver la photo (90 jours)</b><small class="fl-hint">Stockage local sur votre serveur Dari</small></span></label>
+            <div class="cap" style="margin:14px 0 8px">Alimentation & Réveil Frigate IA</div>
+            <label class="fl-fld"><span>Profil de cette caméra</span>
+              <select data-cf="power_mode" ${edit ? "" : "disabled"}>
+                <option value="battery_pir"${(c.power_mode || "battery_pir") === "battery_pir" ? " selected" : ""}>Batterie · Réveil PIR intelligent (0 % conso au repos)</option>
+                <option value="always_on"${c.power_mode === "always_on" ? " selected" : ""}>Secteur / PoE · Analyse Frigate 24h/24</option>
+                <option value="manual"${c.power_mode === "manual" ? " selected" : ""}>Manuel uniquement</option>
+              </select>
+            </label>
+            ${(c.power_mode || "battery_pir") === "battery_pir" ? `<div class="cs-time-row" style="margin-top:8px">
+              <label class="fl-fld"><span>Durée d’analyse au réveil</span>
+                <select data-cf="wake_duration_sec" ${edit ? "" : "disabled"}>
+                  ${[[20, "20 s"], [30, "30 s"], [45, "45 s (recommandé)"], [60, "1 min"], [90, "1 min 30"], [120, "2 min"], [180, "3 min"]].map(([v, l]) => `<option value="${v}"${(c.wake_duration_sec || 45) === v ? " selected" : ""}>${l}</option>`).join("")}
+                </select>
+              </label>
+              <label class="fl-fld" style="grid-column:span 2"><span>Capteur PIR externe HA (optionnel)</span>
+                <select data-cf="wake_sensor_entity" ${edit ? "" : "disabled"}>
+                  <option value="">Automatique (événement caméra natif Nest / HA)</option>
+                  ${(ha?.sensors ?? []).filter((x) => x.domain === "binary_sensor").map((s) => `<option value="${esc(s.entity_id)}"${c.wake_sensor_entity === s.entity_id ? " selected" : ""}>${esc(s.name)}</option>`).join("")}
+                </select>
+              </label>
+            </div>` : ""}
           </div>
 
           <div class="cs-tcard">
@@ -394,7 +450,8 @@ export class CameraStudio {
     const r = await send<CameraConfig>("PUT", homeApi(S.homeId, `/camera-config/${encodeURIComponent(this.entityId)}`), this.cfg);
     if (!r.ok || !r.data) return say(msg, r.error ?? "Échec", "err");
     this.cfg = r.data;
-    say(msg, "Configuration enregistrée ✓", "ok");
+    say(msg, "Configuration enregistrée & synchronisée ✓", "ok");
+    window.setTimeout(() => void this.loadFrigate(), 1500);
   }
 
   private async testTrigger(): Promise<void> {
@@ -462,6 +519,7 @@ export class CameraStudio {
     } else if (act === "save-cfg") void this.saveConfig();
     else if (act === "test-trig") void this.testTrigger();
     else if (act === "frigate-off") void this.setFrigateMode(false);
+    else if (act === "frigate-wake") void this.wakeFrigate();
     else if (act === "frigate-eco") void this.setFrigateMode(true, 30);
     else if (act === "frigate-24h") void this.setFrigateMode(true, 0);
   };
@@ -488,8 +546,9 @@ export class CameraStudio {
     const k = t.dataset.cf;
     if (!k) return;
     if (t.type === "checkbox") (this.cfg as unknown as Record<string, unknown>)[k] = (t as HTMLInputElement).checked;
-    else if (k === "cooldown_sec") this.cfg.cooldown_sec = Number(t.value);
+    else if (k === "cooldown_sec" || k === "wake_duration_sec") (this.cfg as unknown as Record<string, unknown>)[k] = Number(t.value);
     else (this.cfg as unknown as Record<string, unknown>)[k] = t.value;
+    if (k === "power_mode") this.renderPanel();
   };
 
   private onWheel = (e: WheelEvent) => {

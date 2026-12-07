@@ -221,6 +221,46 @@ async fn main() {
             let ha_tok_cb = ha_tok.clone();
             ha::run_event_listener(ha_url, ha_tok, move |hit| {
                 let assignments = db_state.db.list_entity_assignments();
+                let all_cfgs = db_state.db.list_all_camera_configs();
+                let default_home = db_state
+                    .db
+                    .list_all_home_integrations()
+                    .first()
+                    .map(|i| i.home_id.clone())
+                    .unwrap_or_else(|| "bulle".to_string());
+
+                // External PIR / motion / door binary_sensor.* -> wake linked battery_pir Frigate cameras!
+                if hit.category == "pir_trigger" {
+                    for cfg in all_cfgs {
+                        if !cfg.enabled || cfg.power_mode != "battery_pir" {
+                            continue;
+                        }
+                        if cfg.wake_sensor_entity.trim() != hit.entity_id {
+                            continue;
+                        }
+                        if cfg.schedule_enabled && !in_paris_schedule(&cfg.schedule_start, &cfg.schedule_end) {
+                            continue;
+                        }
+                        let st_w = db_state.clone();
+                        let assigns_w = assignments.clone();
+                        let def_w = default_home.clone();
+                        let reason = format!("PIR · {}", hit.name);
+                        tokio::spawn(async move {
+                            let cfgs_w = st_w.db.list_all_camera_configs();
+                            if let Some(fname) = frigate::resolve_frigate_name_for_entity(
+                                &st_w.http,
+                                &cfg.entity_id,
+                                &cfg,
+                                &cfgs_w,
+                                &assigns_w,
+                                &def_w,
+                            ).await {
+                                let _ = frigate::wake_camera_for_seconds(&st_w.http, &fname, cfg.wake_duration_sec, &reason).await;
+                            }
+                        });
+                    }
+                    return;
+                }
                 let target_home = assignments
                     .get(&hit.entity_id)
                     .or_else(|| assignments.get(&hit.alt_entity_id))
@@ -244,6 +284,27 @@ async fn main() {
                     if (tl.contains("son") || tl.contains("sonnette")) && !cam_cfg.notify_sound { return; }
                     if cam_cfg.schedule_enabled && !in_paris_schedule(&cam_cfg.schedule_start, &cam_cfg.schedule_end) {
                         return;
+                    }
+                    // On-demand PIR wake (community best practice for battery cameras): wake Frigate briefly then auto-sleep!
+                    if cam_cfg.power_mode == "battery_pir" {
+                        let st_w = db_state.clone();
+                        let cfg_w = cam_cfg.clone();
+                        let assigns_w = assignments.clone();
+                        let def_w = default_home.clone();
+                        let reason = format!("Événement · {}", hit.title);
+                        tokio::spawn(async move {
+                            let cfgs_w = st_w.db.list_all_camera_configs();
+                            if let Some(fname) = frigate::resolve_frigate_name_for_entity(
+                                &st_w.http,
+                                &cfg_w.entity_id,
+                                &cfg_w,
+                                &cfgs_w,
+                                &assigns_w,
+                                &def_w,
+                            ).await {
+                                let _ = frigate::wake_camera_for_seconds(&st_w.http, &fname, cfg_w.wake_duration_sec, &reason).await;
+                            }
+                        });
                     }
                     let now_s = Utc::now().timestamp();
                     let last_s = db_state.db.last_notification_ts(&target_home, &hit.entity_id);
@@ -313,7 +374,20 @@ async fn main() {
             let ha_tok = sec.ha_internal_token.clone();
             let http = fr_state.http.clone();
             let db_state = fr_state.clone();
-            frigate::run_event_poller(http, move |hit| {
+            let rec_state = fr_state.clone();
+            let on_reconnect = move || {
+                let cfgs = rec_state.db.list_all_camera_configs();
+                let assigns = rec_state.db.list_entity_assignments();
+                let def_home = rec_state
+                    .db
+                    .list_all_home_integrations()
+                    .first()
+                    .map(|i| i.home_id.clone())
+                    .unwrap_or_else(|| "bulle".to_string());
+                (cfgs, assigns, def_home)
+            };
+            frigate::run_event_poller(http, on_reconnect, move |hit| {
+                let cfgs = db_state.db.list_all_camera_configs();
                 let assignments = db_state.db.list_entity_assignments();
                 let default_home = db_state
                     .db
@@ -321,7 +395,7 @@ async fn main() {
                     .first()
                     .map(|i| i.home_id.clone())
                     .unwrap_or_else(|| "bulle".to_string());
-                let (target_home, entity_id) = frigate::map_camera(&hit.camera, &assignments, &default_home);
+                let (target_home, entity_id) = frigate::map_camera_with_configs(&hit.camera, &cfgs, &assignments, &default_home);
                 if target_home == "__hidden__" {
                     return;
                 }
@@ -465,6 +539,8 @@ async fn main() {
         .route("/api/homes/{id}/camera-config/{entity_id}/test", post(api_home_camera_config_test))
         .route("/api/homes/{id}/frigate/status", get(api_home_frigate_status))
         .route("/api/homes/{id}/frigate/camera/{name}", axum::routing::put(api_home_frigate_camera_toggle))
+        .route("/api/homes/{id}/frigate/camera/{name}/wake", post(api_home_frigate_camera_wake))
+        .route("/api/homes/{id}/frigate/provision", post(api_home_frigate_provision))
         .route("/api/homes/{id}/ha/flow/start", post(api_home_ha_flow_start))
         .route("/api/homes/{id}/ha/credentials", post(api_home_ha_create_credentials))
         .route("/api/homes/{id}/ha/catalog", get(api_home_ha_catalog))
@@ -2449,9 +2525,30 @@ async fn api_home_camera_config_put(
     cfg.home_id = id.clone();
     cfg.entity_id = entity_id.clone();
     cfg.cooldown_sec = cfg.cooldown_sec.clamp(0, 3600);
+    cfg.wake_duration_sec = cfg.wake_duration_sec.clamp(15, 300);
+    if !matches!(cfg.power_mode.as_str(), "battery_pir" | "always_on" | "manual") {
+        cfg.power_mode = "battery_pir".to_string();
+    }
+    cfg.frigate_name = cfg.frigate_name.trim().to_string();
+    cfg.wake_sensor_entity = cfg.wake_sensor_entity.trim().to_string();
     st.db.upsert_camera_config(&cfg).map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")})))
     })?;
+    // Sync Frigate runtime state when switching between always_on (wired/PoE) and battery_pir (deep sleep)
+    let st_sync = st.clone();
+    let cfg_sync = cfg.clone();
+    tokio::spawn(async move {
+        let cfgs = st_sync.db.list_all_camera_configs();
+        let assigns = st_sync.db.list_entity_assignments();
+        let def_home = st_sync.db.list_all_home_integrations().first().map(|i| i.home_id.clone()).unwrap_or_else(|| "bulle".to_string());
+        if let Some(fname) = frigate::resolve_frigate_name_for_entity(&st_sync.http, &cfg_sync.entity_id, &cfg_sync, &cfgs, &assigns, &def_home).await {
+            if cfg_sync.power_mode == "always_on" && cfg_sync.enabled {
+                let _ = frigate::set_camera_enabled(&st_sync.http, &fname, true, None).await;
+            } else if cfg_sync.power_mode == "battery_pir" && frigate::remaining_sleep_sec(&fname).is_none() {
+                let _ = frigate::set_camera_enabled(&st_sync.http, &fname, false, None).await;
+            }
+        }
+    });
     Ok(Json(cfg))
 }
 
@@ -2471,7 +2568,8 @@ async fn api_home_frigate_status(
         .first()
         .map(|i| i.home_id.clone())
         .unwrap_or_else(|| "bulle".to_string());
-    Ok(Json(frigate::get_home_status(&st.http, &id, &assignments, &default_home).await))
+    let cfgs = st.db.list_all_camera_configs();
+    Ok(Json(frigate::get_home_status(&st.http, &id, &cfgs, &assignments, &default_home).await))
 }
 
 async fn api_home_frigate_camera_toggle(
@@ -2495,7 +2593,8 @@ async fn api_home_frigate_camera_toggle(
         .first()
         .map(|i| i.home_id.clone())
         .unwrap_or_else(|| "bulle".to_string());
-    let (mapped_home, _) = frigate::map_camera(&name, &assignments, &default_home);
+    let cfgs = st.db.list_all_camera_configs();
+    let (mapped_home, _) = frigate::map_camera_with_configs(&name, &cfgs, &assignments, &default_home);
     if mapped_home != id {
         return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Caméra Frigate non rattachée à cette maison."}))));
     }
@@ -2503,6 +2602,89 @@ async fn api_home_frigate_camera_toggle(
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": e}))))?;
     Ok(Json(serde_json::json!({ "ok": true, "camera": name, "enabled": req.enabled, "auto_sleep_in_sec": frigate::remaining_sleep_sec(&name) })))
+}
+
+async fn api_home_frigate_camera_wake(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, name)): Path<(String, String)>,
+    Json(req): Json<frigate::FrigateWakeReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if !homes::can_manage(&role) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner ou admin requis."}))));
+    }
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Nom de caméra Frigate invalide."}))));
+    }
+    let cfgs = st.db.list_all_camera_configs();
+    let assignments = st.db.list_entity_assignments();
+    let default_home = st
+        .db
+        .list_all_home_integrations()
+        .first()
+        .map(|i| i.home_id.clone())
+        .unwrap_or_else(|| "bulle".to_string());
+    let (mapped_home, entity_id) = frigate::map_camera_with_configs(&name, &cfgs, &assignments, &default_home);
+    if mapped_home != id {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Caméra Frigate non rattachée à cette maison."}))));
+    }
+    let cam_cfg = st.db.get_camera_config(&id, &entity_id);
+    let dur = req.duration_sec.unwrap_or(cam_cfg.wake_duration_sec).clamp(15, 300);
+    let reason = req.reason.unwrap_or_else(|| "Réveil manuel".to_string());
+    let active_sec = frigate::wake_camera_for_seconds(&st.http, &name, dur, &reason)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": e}))))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "camera": name,
+        "wake_sec": active_sec,
+        "auto_sleep_in_sec": frigate::remaining_sleep_sec(&name),
+    })))
+}
+
+async fn api_home_frigate_provision(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<frigate::FrigateProvisionReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if !homes::can_manage(&role) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner ou admin requis."}))));
+    }
+    let _ = st.db.get_home(&id).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Maison introuvable."})))
+    })?;
+    let slug = frigate::slugify_camera(&req.name);
+    if slug.len() < 2 {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Donnez un nom de caméra d’au moins 2 caractères."}))));
+    }
+    let power_mode = match req.power_mode.as_deref() {
+        Some("battery_pir") => "battery_pir".to_string(),
+        Some("manual") => "manual".to_string(),
+        _ => "always_on".to_string(),
+    };
+    frigate::provision_camera(&st.http, &slug, &req.source_url)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": e}))))?;
+    let entity_id = req
+        .entity_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("frigate.{slug}"));
+    let _ = st.db.set_entity_assignment(&entity_id, &id);
+    let mut cfg = st.db.get_camera_config(&id, &entity_id);
+    cfg.power_mode = power_mode.clone();
+    cfg.frigate_name = slug.clone();
+    let _ = st.db.upsert_camera_config(&cfg);
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "frigate_name": slug,
+        "entity_id": entity_id,
+        "power_mode": power_mode,
+    })))
 }
 
 async fn api_home_camera_config_test(

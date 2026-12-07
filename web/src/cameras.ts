@@ -238,6 +238,7 @@ export class CamerasPage implements Page {
             <label>Zone<input data-f="loc" value="Extérieur" /></label>
             <label>Protocole<select data-f="kind"><option value="rtsp">RTSP</option><option value="tapo">Tapo</option><option value="onvif">ONVIF</option><option value="mjpeg">HTTP / MJPEG</option></select></label>
             <label class="wide">URL locale<input data-f="url" placeholder="rtsp://compte:mdp@192.168.1.42:554/stream1" autocomplete="off" spellcheck="false" /></label>
+            <label>Alimentation IA<select data-f="pmode"><option value="always_on">Secteur / PoE · Frigate 24h/24</option><option value="battery_pir">Batterie · Réveil PIR 45 s</option><option value="none">Direct seul (sans Frigate IA)</option></select></label>
             <div class="acts"><button type="button" class="btn pri" data-act="add">Connecter</button><button type="button" class="btn" data-act="scan">${ic("search", 14)} Scanner le LAN</button><span class="msg" data-b="msg"></span></div>
           </div>
           <div data-b="scan"></div>
@@ -849,7 +850,15 @@ export class CamerasPage implements Page {
     say(msg, "Connexion…");
     const r = await send("POST", "/api/cameras", { name, location: val(this.root, '[data-f="loc"]') || "Extérieur", kind: val(this.root, '[data-f="kind"]'), source_url });
     if (!r.ok) return say(msg, r.error ?? "Échec", "err");
-    say(msg, "Flux ajouté", "ok");
+    const pmode = val(this.root, '[data-f="pmode"]') || "always_on";
+    if (pmode !== "none") {
+      say(msg, "Flux ajouté — activation IA Frigate (YOLOX-s)…");
+      const fr = await send("POST", homeApi(S.homeId, "/frigate/provision"), { name, source_url, power_mode: pmode });
+      if (!fr.ok) say(msg, `Flux ajouté (Frigate: ${fr.error ?? "non configuré"})`, "ok");
+      else say(msg, `Caméra connectée + IA Frigate (${pmode === "always_on" ? "24h/24" : "réveil PIR 45 s"}) ✓`, "ok");
+    } else {
+      say(msg, "Flux ajouté ✓", "ok");
+    }
     this.root.querySelector<HTMLInputElement>('[data-f="url"]')!.value = "";
     await loadCameras();
   }

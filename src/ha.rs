@@ -1729,6 +1729,35 @@ pub async fn run_event_listener(
                 continue;
             }
 
+            // 2b. External PIR / motion / presence / door binary_sensor.* (off -> on) for on-demand Frigate wake!
+            if eid.starts_with("binary_sensor.") && state_str == "on" {
+                let old_s = v.pointer("/event/data/old_state/state").and_then(|s| s.as_str()).unwrap_or("");
+                if old_s == "off"
+                    && matches!(
+                        dc,
+                        "motion" | "occupancy" | "presence" | "moving" | "door" | "opening" | "vibration" | "sound" | ""
+                    )
+                {
+                    let friendly = new_state
+                        .pointer("/attributes/friendly_name")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or(eid)
+                        .to_string();
+                    on_event(HaEventHit {
+                        category: "pir_trigger".into(),
+                        entity_id: eid.to_string(),
+                        alt_entity_id: eid.to_string(),
+                        name: friendly.clone(),
+                        title: "Capteur PIR activé".into(),
+                        detail: friendly,
+                        severity: "info".into(),
+                        nest_device_id: None,
+                        nest_event_id: None,
+                    });
+                }
+                continue;
+            }
+
             // 3. Non-Nest camera event.* entities (Blink, Reolink, Tapo, Ring...)
             // (Skip Nest event.* since nest_event above already handles them with real snapshots!)
             if eid.starts_with("event.") {

@@ -132,6 +132,13 @@ pub struct CameraZone {
 
 fn default_true_db() -> bool { true }
 
+fn default_power_mode() -> String {
+    "battery_pir".to_string()
+}
+fn default_wake_duration_sec() -> i64 {
+    45
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CameraConfigRecord {
     pub entity_id: String,
@@ -148,6 +155,14 @@ pub struct CameraConfigRecord {
     pub webhook_url: String,      // optional ntfy/Discord/Telegram/custom POST webhook
     pub ha_action_entity: String, // optional light.*/switch.* to turn_on on trigger
     pub zones: Vec<CameraZone>,
+    #[serde(default = "default_power_mode")]
+    pub power_mode: String,         // "battery_pir" | "always_on" | "manual"
+    #[serde(default = "default_wake_duration_sec")]
+    pub wake_duration_sec: i64,     // 15..=300 (default 45s on PIR/event wake)
+    #[serde(default)]
+    pub wake_sensor_entity: String, // optional binary_sensor.* / event.* HA trigger
+    #[serde(default)]
+    pub frigate_name: String,       // optional explicit Frigate camera slug override
 }
 
 impl CameraConfigRecord {
@@ -167,6 +182,10 @@ impl CameraConfigRecord {
             webhook_url: String::new(),
             ha_action_entity: String::new(),
             zones: Vec::new(),
+            power_mode: default_power_mode(),
+            wake_duration_sec: default_wake_duration_sec(),
+            wake_sensor_entity: String::new(),
+            frigate_name: String::new(),
         }
     }
 }
@@ -2019,6 +2038,33 @@ impl Db {
             params![cfg.entity_id, cfg.home_id, json, now],
         )?;
         Ok(())
+    }
+
+    pub fn list_all_camera_configs(&self) -> Vec<CameraConfigRecord> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = match c.prepare("SELECT entity_id, home_id, config_json FROM camera_configs") {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map([], |r| {
+            let eid: String = r.get(0)?;
+            let hid: String = r.get(1)?;
+            let raw: String = r.get(2)?;
+            Ok((eid, hid, raw))
+        })
+        .ok()
+        .map(|it| {
+            it.flatten()
+                .filter_map(|(eid, hid, raw)| {
+                    serde_json::from_str::<CameraConfigRecord>(&raw).ok().map(|mut cfg| {
+                        cfg.entity_id = eid;
+                        cfg.home_id = hid;
+                        cfg
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
     }
 
     pub fn last_notification_ts(&self, home_id: &str, entity_id: &str) -> i64 {

@@ -1,7 +1,8 @@
+use crate::db::CameraConfigRecord;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -18,16 +19,22 @@ pub struct FrigateCameraStatus {
     pub frigate_name: String,
     pub entity_id: String,
     pub enabled: bool,
+    pub enabled_in_config: bool,
     pub detection_enabled: bool,
     pub camera_fps: f64,
     pub detection_fps: f64,
     pub connection_quality: String,
+    pub power_mode: String,
+    pub wake_duration_sec: i64,
     pub auto_sleep_in_sec: Option<i64>,
+    pub last_wake_ts: Option<i64>,
+    pub last_wake_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FrigateStatusResp {
     pub online: bool,
+    pub model_name: Option<String>,
     pub inference_ms: Option<f64>,
     pub cameras: Vec<FrigateCameraStatus>,
 }
@@ -48,21 +55,51 @@ pub struct FrigateToggleReq {
     pub auto_sleep_min: Option<i64>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct FrigateWakeReq {
+    #[serde(default)]
+    pub duration_sec: Option<i64>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FrigateProvisionReq {
+    pub name: String,
+    pub source_url: String,
+    #[serde(default)]
+    pub power_mode: Option<String>, // "always_on" (default for RTSP) | "battery_pir"
+    #[serde(default)]
+    pub entity_id: Option<String>,
+}
+
 fn sleep_deadlines() -> &'static Mutex<HashMap<String, i64>> {
     static MAP: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub fn set_auto_sleep(frigate_name: &str, minutes: Option<i64>) {
+fn wake_history() -> &'static Mutex<HashMap<String, (i64, String)>> {
+    static MAP: OnceLock<Mutex<HashMap<String, (i64, String)>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn set_auto_sleep_sec(frigate_name: &str, seconds: Option<i64>) {
     let mut map = sleep_deadlines().lock().unwrap();
-    match minutes {
-        Some(m) if m > 0 => {
-            map.insert(frigate_name.to_string(), chrono::Utc::now().timestamp() + m.min(720) * 60);
+    match seconds {
+        Some(s) if s > 0 => {
+            map.insert(
+                frigate_name.to_string(),
+                chrono::Utc::now().timestamp() + s.clamp(10, 12 * 3600),
+            );
         }
         _ => {
             map.remove(frigate_name);
         }
     }
+}
+
+pub fn set_auto_sleep(frigate_name: &str, minutes: Option<i64>) {
+    set_auto_sleep_sec(frigate_name, minutes.map(|m| m.saturating_mul(60)));
 }
 
 pub fn remaining_sleep_sec(frigate_name: &str) -> Option<i64> {
@@ -71,8 +108,70 @@ pub fn remaining_sleep_sec(frigate_name: &str) -> Option<i64> {
     map.get(frigate_name).map(|dl| (*dl - now).max(0))
 }
 
+fn record_wake(frigate_name: &str, reason: &str) {
+    let mut map = wake_history().lock().unwrap();
+    map.insert(
+        frigate_name.to_string(),
+        (chrono::Utc::now().timestamp(), reason.to_string()),
+    );
+}
+
+fn last_wake(frigate_name: &str) -> (Option<i64>, Option<String>) {
+    let map = wake_history().lock().unwrap();
+    match map.get(frigate_name) {
+        Some((ts, r)) => (Some(*ts), Some(r.clone())),
+        None => (None, None),
+    }
+}
+
+pub fn slugify_camera(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_us = false;
+    for ch in name.trim().to_lowercase().chars() {
+        let mapped = match ch {
+            'à' | 'â' | 'ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'î' | 'ï' => 'i',
+            'ô' | 'ö' => 'o',
+            'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            c if c.is_ascii_alphanumeric() => c,
+            _ => '_',
+        };
+        if mapped == '_' {
+            if !prev_us && !out.is_empty() {
+                out.push('_');
+                prev_us = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_us = false;
+        }
+    }
+    out.trim_matches('_').chars().take(36).collect()
+}
+
 /// Map a Frigate camera slug (e.g. `derriere_maison`) to `(home_id, entity_id)` using
-/// `home_entity_assignments`, without hardcoding any user-specific camera names.
+/// explicit `CameraConfigRecord.frigate_name` overrides first, then `home_entity_assignments`.
+pub fn map_camera_with_configs(
+    frigate_name: &str,
+    configs: &[CameraConfigRecord],
+    assignments: &HashMap<String, String>,
+    default_home: &str,
+) -> (String, String) {
+    let norm = frigate_name.to_lowercase();
+    for cfg in configs {
+        if !cfg.frigate_name.trim().is_empty() && cfg.frigate_name.trim().eq_ignore_ascii_case(&norm) {
+            let hid = assignments
+                .get(&cfg.entity_id)
+                .cloned()
+                .unwrap_or_else(|| cfg.home_id.clone());
+            return (hid, cfg.entity_id.clone());
+        }
+    }
+    map_camera(frigate_name, assignments, default_home)
+}
+
 pub fn map_camera(
     frigate_name: &str,
     assignments: &HashMap<String, String>,
@@ -83,6 +182,10 @@ pub fn map_camera(
     if let Some(h) = assignments.get(&exact_eid) {
         return (h.clone(), exact_eid);
     }
+    let exact_fr = format!("frigate.{norm}");
+    if let Some(h) = assignments.get(&exact_fr) {
+        return (h.clone(), exact_fr);
+    }
 
     let tokens: Vec<&str> = norm
         .split(|c: char| !c.is_alphanumeric())
@@ -91,7 +194,7 @@ pub fn map_camera(
 
     let mut best: Option<(usize, String, String)> = None;
     for (eid, hid) in assignments {
-        if !eid.starts_with("camera.") || hid == "__hidden__" {
+        if !(eid.starts_with("camera.") || eid.starts_with("frigate.")) || hid == "__hidden__" {
             continue;
         }
         let low = eid.to_lowercase();
@@ -116,6 +219,39 @@ pub fn map_camera(
     (default_home.to_string(), format!("frigate.{norm}"))
 }
 
+/// Resolve the Frigate camera slug corresponding to a Dari `entity_id` (supports unlimited cameras).
+pub async fn resolve_frigate_name_for_entity(
+    http: &reqwest::Client,
+    entity_id: &str,
+    cfg: &CameraConfigRecord,
+    configs: &[CameraConfigRecord],
+    assignments: &HashMap<String, String>,
+    default_home: &str,
+) -> Option<String> {
+    if !cfg.frigate_name.trim().is_empty() {
+        return Some(cfg.frigate_name.trim().to_string());
+    }
+    let base = base_url();
+    let resp = http
+        .get(format!("{base}/api/config"))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v: serde_json::Value = resp.json().await.ok()?;
+    let cams = v.get("cameras")?.as_object()?;
+    for fname in cams.keys() {
+        let (_, mapped_eid) = map_camera_with_configs(fname, configs, assignments, default_home);
+        if mapped_eid == entity_id {
+            return Some(fname.clone());
+        }
+    }
+    None
+}
+
 pub fn label_fr(label: &str) -> (&'static str, &'static str) {
     match label.to_lowercase().as_str() {
         "person" => ("Personne détectée (IA)", "alert"),
@@ -132,6 +268,7 @@ pub fn label_fr(label: &str) -> (&'static str, &'static str) {
 pub async fn get_home_status(
     http: &reqwest::Client,
     home_id: &str,
+    configs: &[CameraConfigRecord],
     assignments: &HashMap<String, String>,
     default_home: &str,
 ) -> FrigateStatusResp {
@@ -147,6 +284,7 @@ pub async fn get_home_status(
             Err(_) => {
                 return FrigateStatusResp {
                     online: false,
+                    model_name: None,
                     inference_ms: None,
                     cameras: Vec::new(),
                 }
@@ -155,6 +293,7 @@ pub async fn get_home_status(
         _ => {
             return FrigateStatusResp {
                 online: false,
+                model_name: None,
                 inference_ms: None,
                 cameras: Vec::new(),
             }
@@ -171,6 +310,11 @@ pub async fn get_home_status(
         _ => serde_json::Value::Null,
     };
 
+    let model_name = cfg
+        .pointer("/model/model_type")
+        .and_then(|s| s.as_str())
+        .map(|s| s.to_uppercase());
+
     let inference_ms = stats
         .get("detectors")
         .and_then(|d| d.as_object())
@@ -181,16 +325,20 @@ pub async fn get_home_status(
     let mut cameras = Vec::new();
     if let Some(cams) = stats.get("cameras").and_then(|c| c.as_object()) {
         for (fname, cval) in cams {
-            let (mapped_home, entity_id) = map_camera(fname, assignments, default_home);
+            let (mapped_home, entity_id) =
+                map_camera_with_configs(fname, configs, assignments, default_home);
             if mapped_home != home_id {
                 continue;
             }
-            let cfg_enabled = cfg
-                .get("cameras")
-                .and_then(|m| m.get(fname))
+            let cam_cfg_json = cfg.get("cameras").and_then(|m| m.get(fname));
+            let cfg_enabled = cam_cfg_json
                 .and_then(|c| c.get("enabled"))
                 .and_then(|b| b.as_bool())
-                .unwrap_or(true);
+                .unwrap_or(false);
+            let enabled_in_config = cam_cfg_json
+                .and_then(|c| c.get("enabled_in_config"))
+                .and_then(|b| b.as_bool())
+                .unwrap_or(cfg_enabled);
             let detection_enabled = cval
                 .get("detection_enabled")
                 .and_then(|b| b.as_bool())
@@ -202,15 +350,33 @@ pub async fn get_home_status(
                 .and_then(|s| s.as_str())
                 .unwrap_or("unknown")
                 .to_string();
+
+            let dari_cfg = configs.iter().find(|c| c.entity_id == entity_id);
+            let power_mode = dari_cfg
+                .map(|c| c.power_mode.clone())
+                .unwrap_or_else(|| "battery_pir".to_string());
+            let wake_duration_sec = dari_cfg.map(|c| c.wake_duration_sec).unwrap_or(45);
+            let is_active = cfg_enabled && (detection_enabled || camera_fps > 0.0);
+            let (last_wake_ts, last_wake_reason) = last_wake(fname);
+
             cameras.push(FrigateCameraStatus {
                 frigate_name: fname.clone(),
                 entity_id,
-                enabled: cfg_enabled && (detection_enabled || camera_fps > 0.0),
+                enabled: is_active,
+                enabled_in_config,
                 detection_enabled,
                 camera_fps,
                 detection_fps,
                 connection_quality,
-                auto_sleep_in_sec: if cfg_enabled && (detection_enabled || camera_fps > 0.0) { remaining_sleep_sec(fname) } else { None },
+                power_mode,
+                wake_duration_sec,
+                auto_sleep_in_sec: if is_active {
+                    remaining_sleep_sec(fname)
+                } else {
+                    None
+                },
+                last_wake_ts,
+                last_wake_reason,
             });
         }
     }
@@ -218,6 +384,7 @@ pub async fn get_home_status(
 
     FrigateStatusResp {
         online: true,
+        model_name,
         inference_ms,
         cameras,
     }
@@ -232,7 +399,11 @@ pub async fn set_camera_enabled(
     let base = base_url();
     let val = if enabled { "ON" } else { "OFF" };
     let body = serde_json::json!({ "value": val });
-    let feats = if enabled { ["enabled", "detect", "recordings"] } else { ["recordings", "detect", "enabled"] };
+    let feats = if enabled {
+        ["enabled", "detect", "recordings"]
+    } else {
+        ["recordings", "detect", "enabled"]
+    };
     for feature in feats {
         let resp = http
             .put(format!("{base}/api/camera/{frigate_name}/set/{feature}"))
@@ -250,8 +421,190 @@ pub async fn set_camera_enabled(
     if enabled {
         set_auto_sleep(frigate_name, auto_sleep_min);
     } else {
-        set_auto_sleep(frigate_name, None);
+        set_auto_sleep_sec(frigate_name, None);
     }
+    Ok(())
+}
+
+/// On-demand PIR/Event wake-up (community best practice for battery cameras):
+/// wakes Frigate for `duration_sec` seconds (default 45s) — or extends the timer if already awake —
+/// then `run_event_poller` automatically returns the camera to deep sleep (0% battery).
+pub async fn wake_camera_for_seconds(
+    http: &reqwest::Client,
+    frigate_name: &str,
+    duration_sec: i64,
+    reason: &str,
+) -> Result<i64, String> {
+    let dur = duration_sec.clamp(15, 300);
+    let already_awake = remaining_sleep_sec(frigate_name).unwrap_or(0) > 3;
+    record_wake(frigate_name, reason);
+    if already_awake {
+        set_auto_sleep_sec(frigate_name, Some(dur));
+        info!("Frigate wake EXTENDED for {frigate_name} (+{dur}s · {reason})");
+        return Ok(dur);
+    }
+    set_camera_enabled(http, frigate_name, true, None).await?;
+    set_auto_sleep_sec(frigate_name, Some(dur));
+    info!("Frigate PIR WAKE started for {frigate_name} ({dur}s · {reason})");
+    Ok(dur)
+}
+
+/// Safety belt on boot / Frigate reconnect: put every `battery_pir` camera without an active wake timer
+/// into deep sleep (`OFF`) so no reboot can ever leave a battery camera draining continuously.
+pub async fn enforce_battery_defaults(
+    http: &reqwest::Client,
+    configs: &[CameraConfigRecord],
+    assignments: &HashMap<String, String>,
+    default_home: &str,
+) {
+    let base = base_url();
+    let Ok(resp) = http
+        .get(format!("{base}/api/config"))
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+    else {
+        return;
+    };
+    if !resp.status().is_success() {
+        return;
+    }
+    let Ok(v) = resp.json::<serde_json::Value>().await else {
+        return;
+    };
+    let Some(cams) = v.get("cameras").and_then(|c| c.as_object()) else {
+        return;
+    };
+    for (fname, cjson) in cams {
+        let is_enabled = cjson.get("enabled").and_then(|b| b.as_bool()).unwrap_or(false);
+        let (_, eid) = map_camera_with_configs(fname, configs, assignments, default_home);
+        let power_mode = configs
+            .iter()
+            .find(|c| c.entity_id == eid)
+            .map(|c| c.power_mode.as_str())
+            .unwrap_or("battery_pir");
+        if power_mode == "battery_pir" && is_enabled && remaining_sleep_sec(fname).is_none() {
+            info!("Frigate battery safety: putting {fname} ({eid}) back to sleep (mode battery_pir)");
+            let _ = set_camera_enabled(http, fname, false, None).await;
+        }
+    }
+}
+
+/// Plug-and-play provisioning for adding a new RTSP / Reolink / Tapo / ONVIF camera into Frigate 0.18.
+pub async fn provision_camera(
+    http: &reqwest::Client,
+    slug: &str,
+    source_url: &str,
+) -> Result<(), String> {
+    if slug.is_empty() || !slug.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+        return Err("Nom de caméra invalide (lettres minuscules, chiffres et _ uniquement).".into());
+    }
+    let u = source_url.trim();
+    let allowed = u.starts_with("rtsp://")
+        || u.starts_with("rtsps://")
+        || u.starts_with("http://")
+        || u.starts_with("https://")
+        || u.starts_with("tapo://")
+        || u.starts_with("ffmpeg:");
+    if !allowed || u.contains('\n') || u.contains('\r') {
+        return Err("URL de flux invalide (rtsp://, rtsps://, http://, tapo://).".into());
+    }
+
+    let base = base_url();
+    let raw_resp = http
+        .get(format!("{base}/api/config/raw"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|e| format!("Frigate inaccessible: {e}"))?;
+    if !raw_resp.status().is_success() {
+        return Err(format!("Lecture config Frigate HTTP {}", raw_resp.status()));
+    }
+    let raw = raw_resp.text().await.map_err(|e| e.to_string())?;
+    if raw.contains(&format!("\n  {slug}:\n")) || raw.contains(&format!("\n    {slug}:\n")) {
+        return Err(format!("La caméra « {slug} » existe déjà dans Frigate."));
+    }
+
+    let stream_block = format!("    {slug}:\n      - {u}\n");
+    let cam_block = format!(
+        "  {slug}:\n\
+    enabled: true\n\
+    ffmpeg:\n\
+      path: \"7.0\"\n\
+      output_args:\n\
+        record: preset-record-generic\n\
+      inputs:\n\
+        - path: rtsp://127.0.0.1:8554/{slug}\n\
+          input_args: preset-rtsp-restream\n\
+          roles:\n\
+            - detect\n\
+            - record\n\
+    detect:\n\
+      enabled: true\n\
+      width: 1280\n\
+      height: 720\n\
+      fps: 3\n\
+      min_initialized: 2\n\
+    motion:\n\
+      threshold: 30\n\
+      contour_area: 20\n\
+      improve_contrast: true\n\
+    objects:\n\
+      track:\n\
+        - person\n\
+        - car\n\
+        - dog\n\
+        - cat\n\
+        - bicycle\n\
+      filters:\n\
+        person:\n\
+          min_score: 0.38\n\
+          threshold: 0.50\n\
+    snapshots:\n\
+      enabled: true\n\
+      bounding_box: true\n\
+      timestamp: true\n\
+      retain:\n\
+        default: 90\n\
+    record:\n\
+      enabled: true\n\
+      alerts:\n\
+        retain:\n\
+          days: 30\n\
+          mode: motion\n\
+      detections:\n\
+        retain:\n\
+          days: 90\n\
+          mode: active_objects\n"
+    );
+
+    let updated = if let Some(pos) = raw.find("go2rtc:\n  streams:\n") {
+        let insert_at = pos + "go2rtc:\n  streams:\n".len();
+        format!("{}{}{}", &raw[..insert_at], stream_block, &raw[insert_at..])
+    } else {
+        return Err("Section go2rtc.streams introuvable dans config.yml Frigate.".into());
+    };
+    let updated = if let Some(pos) = updated.find("\ncameras:\n") {
+        let insert_at = pos + "\ncameras:\n".len();
+        format!("{}{}{}", &updated[..insert_at], cam_block, &updated[insert_at..])
+    } else {
+        return Err("Section cameras introuvable dans config.yml Frigate.".into());
+    };
+
+    let save_resp = http
+        .post(format!("{base}/api/config/save?save_option=restart"))
+        .header("Content-Type", "text/plain")
+        .body(updated)
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+        .map_err(|e| format!("Échec sauvegarde Frigate: {e}"))?;
+    if !save_resp.status().is_success() {
+        let st = save_resp.status();
+        let txt = save_resp.text().await.unwrap_or_default();
+        return Err(format!("Frigate config/save HTTP {st}: {}", txt.chars().take(200).collect::<String>()));
+    }
+    info!("Provisioned new camera '{slug}' into Frigate NVR (restarting Frigate)");
     Ok(())
 }
 
@@ -287,14 +640,16 @@ pub async fn save_event_snapshot(
     false
 }
 
-/// Long-running background poller on Frigate NVR `/api/events`.
-pub async fn run_event_poller<F>(http: reqwest::Client, on_hit: F)
+/// Long-running background poller on Frigate NVR `/api/events` + auto-sleep enforcement.
+pub async fn run_event_poller<F, R>(http: reqwest::Client, on_reconnect: R, on_hit: F)
 where
     F: Fn(FrigateHit) + Send + Sync + 'static,
+    R: Fn() -> (Vec<CameraConfigRecord>, HashMap<String, String>, String) + Send + Sync + 'static,
 {
     let base = base_url();
     let mut seen: HashSet<String> = HashSet::new();
     let mut initialized = false;
+    let mut was_offline = true;
     let mut last_offline_log = std::time::Instant::now() - Duration::from_secs(600);
 
     loop {
@@ -305,6 +660,11 @@ where
             .await
         {
             Ok(resp) if resp.status().is_success() => {
+                if was_offline {
+                    was_offline = false;
+                    let (cfgs, assigns, def_home) = on_reconnect();
+                    enforce_battery_defaults(&http, &cfgs, &assigns, &def_home).await;
+                }
                 if let Ok(items) = resp.json::<Vec<serde_json::Value>>().await {
                     let now_f = chrono::Utc::now().timestamp() as f64;
                     if !initialized {
@@ -363,28 +723,34 @@ where
                 }
             }
             Ok(resp) => {
+                was_offline = true;
                 if last_offline_log.elapsed() > Duration::from_secs(300) {
                     warn!("Frigate NVR HTTP {}", resp.status());
                     last_offline_log = std::time::Instant::now();
                 }
             }
             Err(_) => {
+                was_offline = true;
                 if last_offline_log.elapsed() > Duration::from_secs(300) {
                     info!("Frigate NVR not reachable at {base} (optional, retrying quietly)");
                     last_offline_log = std::time::Instant::now();
                 }
             }
         }
-        // Enforce battery auto-sleep deadlines on Frigate cameras
+
+        // Enforce exact battery auto-sleep deadlines on Frigate cameras
         let expired: Vec<String> = {
             let now = chrono::Utc::now().timestamp();
             let map = sleep_deadlines().lock().unwrap();
-            map.iter().filter(|(_, dl)| now >= **dl).map(|(k, _)| k.clone()).collect()
+            map.iter()
+                .filter(|(_, dl)| now >= **dl)
+                .map(|(k, _)| k.clone())
+                .collect()
         };
         for cam in expired {
-            info!("Frigate auto-sleep triggered for {cam} (protection batterie)");
+            info!("Frigate auto-sleep triggered for {cam} (protection batterie -> OFF)");
             let _ = set_camera_enabled(&http, &cam, false, None).await;
         }
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
     }
 }
