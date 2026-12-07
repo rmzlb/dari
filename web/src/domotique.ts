@@ -54,6 +54,7 @@ export class DomotiquePage implements Page {
   private flow!: HaFlow;
   private catalog: CatalogItem[] = [];
   private catalogLoaded = false;
+  private catalogError = "";
   private cat: CatFilter = "popular";
   private query = "";
   private pt: PlaceTwin | null = null;
@@ -103,10 +104,14 @@ export class DomotiquePage implements Page {
   }
 
   private async fetchCatalog(): Promise<void> {
+    this.catalogError = "";
     const list = await getJSON<CatalogItem[]>(homeApi(S.homeId, "/ha/catalog"));
     if (Array.isArray(list)) {
       this.catalog = list;
       this.catalogLoaded = true;
+      this.renderCatalogGrid();
+    } else {
+      this.catalogError = "Moteur Home Assistant momentanément injoignable.";
       this.renderCatalogGrid();
     }
   }
@@ -207,7 +212,9 @@ export class DomotiquePage implements Page {
       cnt.textContent = `${this.catalog.length} marques compatibles · assistants officiels en français`;
     }
     if (!this.catalogLoaded) {
-      grid.innerHTML = '<span class="empty">Chargement des 1 200+ marques Home Assistant…</span>';
+      grid.innerHTML = this.catalogError
+        ? `<div class="empty">${esc(this.catalogError)} <button type="button" class="btn sm" data-act="retry-cat" style="margin-left:8px">Réessayer</button></div>`
+        : '<span class="empty">Chargement des 1 200+ marques Home Assistant…</span>';
       return;
     }
 
