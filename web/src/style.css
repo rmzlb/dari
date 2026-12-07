@@ -755,3 +755,22 @@ details.zone > :not(summary) { padding: 0 16px 16px; }
 .nf-lb-hd { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
 .nf-lb-img { width: 100%; max-height: 70vh; object-fit: contain; border-radius: 10px; background: #000; display: block; }
 .nf-lb-sub { display: block; margin-top: 8px; font-size: 12px; color: var(--ink3); }
+
+/* Tesla Sentry 3-month AI Event Gallery inside #cameras */
+.ca-ev { margin-top: 18px; padding: 18px; display: flex; flex-direction: column; gap: 14px; }
+.ca-ev-hd { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.ca-ev-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.ca-ev-bar .dm-pills { margin-bottom: 0; }
+.ca-ev-day { margin-top: 6px; }
+.ca-ev-day-h { display: flex; align-items: center; justify-content: space-between; font-size: 12px; font-weight: 600; color: var(--ink2); text-transform: capitalize; margin-bottom: 8px; padding-bottom: 4px; border-bottom: 1px solid var(--line); }
+.ca-ev-day-h small { font-family: var(--fm); color: var(--ink3); font-weight: 500; }
+.ca-ev-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; }
+.sentry-card { position: relative; aspect-ratio: 16 / 10; border-radius: 12px; overflow: hidden; border: 1px solid var(--zline); background: var(--bg); padding: 0; cursor: pointer; transition: transform 0.12s, border-color 0.14s; }
+.sentry-card:hover { transform: translateY(-2px); border-color: var(--ink3); }
+.sentry-card img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.sentry-ph { width: 100%; height: 100%; display: grid; place-items: center; color: var(--ink4); background: radial-gradient(circle at 50% 40%, var(--tip), var(--bg)); }
+.sentry-badge { position: absolute; top: 8px; left: 8px; padding: 3px 8px; border-radius: 999px; background: rgba(12,12,13,0.78); backdrop-filter: blur(6px); border: 1px solid rgba(255,255,255,0.12); color: var(--ink); font-size: 11px; font-weight: 550; }
+.sentry-badge.alr { background: color-mix(in oklab, var(--alert) 88%, #000); border-color: transparent; color: #fff !important; }
+.sentry-meta { position: absolute; left: 0; right: 0; bottom: 0; padding: 18px 10px 8px; background: linear-gradient(transparent, rgba(0,0,0,0.82)); display: flex; align-items: baseline; justify-content: space-between; gap: 8px; color: #f3f2ee; font-size: 12px; }
+.sentry-meta b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 550; }
+.sentry-meta span { font-family: var(--fm); font-size: 11px; color: rgba(255,255,255,0.78); flex-shrink: 0; }

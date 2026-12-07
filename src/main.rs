@@ -249,16 +249,16 @@ async fn main() {
                                 if ha::save_event_snapshot(&st_img.http, &u, &t, &cam_eid, ndid.as_deref(), neid.as_deref(), &dest).await {
                                     let _ = st_img.db.set_notification_image(nid, &dest.to_string_lossy());
                                     info!("Archived camera event image #{nid} -> {}", dest.display());
-                                    // Keep at most 300 archived event images per home
+                                    // Retain archived event images for 90 days (3 months) per home
+                                    let max_age = std::time::Duration::from_secs(90 * 86400);
                                     if let Ok(rd) = std::fs::read_dir(&base_dir) {
-                                        let mut files: Vec<_> = rd.flatten().filter_map(|e| {
-                                            let m = e.metadata().ok()?.modified().ok()?;
-                                            Some((m, e.path()))
-                                        }).collect();
-                                        if files.len() > 300 {
-                                            files.sort_by_key(|(m, _)| *m);
-                                            for (_, p) in files.iter().take(files.len() - 300) {
-                                                let _ = std::fs::remove_file(p);
+                                        for entry in rd.flatten() {
+                                            if let Ok(meta) = entry.metadata() {
+                                                if let Ok(modified) = meta.modified() {
+                                                    if modified.elapsed().unwrap_or_default() > max_age {
+                                                        let _ = std::fs::remove_file(entry.path());
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -2092,19 +2092,36 @@ async fn api_home_ha_assign_entity(
     Ok(Json(serde_json::json!({"ok": true, "entity_id": eid, "target_home_id": target})))
 }
 
+#[derive(Deserialize)]
+struct NotifQuery {
+    category: Option<String>,
+    q: Option<String>,
+    days: Option<i64>,
+    limit: Option<usize>,
+}
+
 async fn api_home_notifications(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(q): Query<NotifQuery>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let cur = current_user_email(&headers);
     if st.db.get_member_role(&id, cur.as_deref()).is_none() {
         return Err(StatusCode::FORBIDDEN);
     }
-    let (items, unread_count) = st.db.list_notifications(&id, 100);
+    let lim = q.limit.unwrap_or(200).clamp(1, 1000);
+    let (items, unread_count) = st.db.list_notifications_filtered(
+        &id,
+        q.category.as_deref(),
+        q.q.as_deref(),
+        q.days,
+        lim,
+    );
     Ok(Json(serde_json::json!({
         "items": items,
         "unread_count": unread_count,
+        "retention_days": 90,
     })))
 }
 

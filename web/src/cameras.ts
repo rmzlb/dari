@@ -1,11 +1,11 @@
 /* Cameras page: live WebRTC streams for Home Assistant cameras (Nest, etc.) + local go2rtc relay.
    WebRTC sessions run ONLY while this page is active and the browser tab is visible; leaving the
    page or hiding the tab immediately closes the WebSocket so HA tears down the cloud stream. */
-import { homeApi, send } from "./api";
+import { getJSON, homeApi, send } from "./api";
 import { HaFlow } from "./ha-flow";
 import { pinButton, placementOf, PlaceTwin } from "./place";
 import { activeHa, activeHome, canManage, canManagePrimary, isPrimary, loadCameras, loadHa, S, type Page, type Topic } from "./store";
-import type { CameraPublic, HaEntity, LanScanResponse } from "./types";
+import type { CameraPublic, HaEntity, LanScanResponse, NotificationItem, NotificationsResponse } from "./types";
 import { esc, ic, say, val } from "./ui";
 
 type Mode = "mp4" | "mjpeg" | "snap";
@@ -163,6 +163,12 @@ export class CamerasPage implements Page {
   private timers: number[] = [];
   private scan: LanScanResponse | null = null;
   private drawn = "";
+  private evItems: NotificationItem[] = [];
+  private evDays = 90;
+  private evType = "all";
+  private evQuery = "";
+  private lbIdx = -1;
+  private lbFiltered: NotificationItem[] = [];
   private flow!: HaFlow;
   private pt: PlaceTwin | null = null;
 
@@ -177,6 +183,47 @@ export class CamerasPage implements Page {
           <div class="en-gaps" data-b="side"></div>
         </div>
         <div class="cams" data-b="grid"></div>
+        <section class="zone ca-ev" data-b="events-sec">
+          <div class="ca-ev-hd">
+            <div>
+              <span class="cap">${ic("bell", 13)} Événements IA · historique 3 mois</span>
+              <small class="dm-store-sub" data-b="ev-sub">Sauvegarde automatique des détections et captures sur 90 jours</small>
+            </div>
+            <div class="dm-search-wrap">
+              ${ic("search", 14)}
+              <input class="dm-search" data-f="ev-q" type="search" placeholder="Rechercher : personne, mouvement, son, caméra, date…" autocomplete="off" spellcheck="false" />
+            </div>
+          </div>
+          <div class="ca-ev-bar">
+            <div class="dm-pills" data-b="ev-types">
+              <button type="button" class="dm-pill on" data-evt="all">Tous</button>
+              <button type="button" class="dm-pill" data-evt="personne">Personne</button>
+              <button type="button" class="dm-pill" data-evt="mouvement">Mouvement</button>
+              <button type="button" class="dm-pill" data-evt="son">Son / Sonnette</button>
+              <button type="button" class="dm-pill" data-evt="batterie">Batterie</button>
+            </div>
+            <div class="seg sm" data-b="ev-days">
+              <button type="button" data-evd="1" aria-pressed="false">24 h</button>
+              <button type="button" data-evd="7" aria-pressed="false">7 j</button>
+              <button type="button" data-evd="30" aria-pressed="false">30 j</button>
+              <button type="button" data-evd="90" aria-pressed="true">3 mois</button>
+            </div>
+          </div>
+          <div data-b="ev-grid"></div>
+        </section>
+        <dialog class="wz nf-lb" data-b="ev-lb" aria-label="Événement caméra">
+          <div class="nf-lb-hd">
+            <div><b data-b="lb-t"></b><small class="nf-lb-sub" style="margin:2px 0 0" data-b="lb-s"></small></div>
+            <div class="dm-hd-acts">
+              <button type="button" class="btn sm" data-act="lb-prev">←</button>
+              <button type="button" class="btn sm" data-act="lb-next">→</button>
+              <a class="btn sm" data-b="lb-dl" download>Télécharger</a>
+              <button type="button" class="btn sm" data-act="lb-del">Supprimer</button>
+              <button type="button" class="ibtn" data-act="lb-close" aria-label="Fermer">${ic("x", 15)}</button>
+            </div>
+          </div>
+          <div class="nf-lb-stage" data-b="lb-stage"></div>
+        </dialog>
         ${admin ? `<details class="zone ca-setup">
           <summary><span class="cap">${ic("plus", 14)} Ajouter un flux local</span>${ic("chevD", 15)}</summary>
           <div class="form">
@@ -191,16 +238,20 @@ export class CamerasPage implements Page {
       </section>`;
     root.addEventListener("click", this.onClick);
     root.addEventListener("change", this.onChange);
+    root.addEventListener("input", this.onInput);
+    document.addEventListener("keydown", this.onKey);
     document.addEventListener("visibilitychange", this.onVisibility);
     this.pt = new PlaceTwin(root.querySelector<HTMLElement>('[data-b="twin"]')!, "camera");
     this.flow = new HaFlow(S.homeId, () => loadHa());
     this.timers.push(window.setInterval(() => this.refreshSnapshots(), 10_000));
     if (!isPrimary()) this.timers.push(window.setInterval(() => loadHa(), 60_000));
     this.render();
+    void this.loadEvents();
   }
 
   update(t: Topic): void {
     if (t === "cameras" || t === "ha" || t === "snap" || t === "placements" || t === "homes") this.render();
+    if (t === "notifs" || t === "home") void this.loadEvents();
     if (t === "homes" || t === "home") this.pt?.refresh();
   }
 
@@ -215,6 +266,8 @@ export class CamerasPage implements Page {
     document.removeEventListener("visibilitychange", this.onVisibility);
     this.root.removeEventListener("click", this.onClick);
     this.root.removeEventListener("change", this.onChange);
+    this.root.removeEventListener("input", this.onInput);
+    document.removeEventListener("keydown", this.onKey);
     this.root.querySelectorAll("video").forEach((v) => { v.pause(); v.removeAttribute("src"); v.srcObject = null; v.load(); });
   }
 
@@ -391,6 +444,109 @@ export class CamerasPage implements Page {
   }
 
 
+
+  private async loadEvents(): Promise<void> {
+    const r = await getJSON<NotificationsResponse>(
+      homeApi(S.homeId, `/notifications?category=camera&days=${this.evDays}&limit=500`),
+    );
+    if (!r || !Array.isArray(r.items)) return;
+    this.evItems = r.items;
+    this.renderEvents();
+  }
+
+  private renderEvents(): void {
+    const box = this.root.querySelector<HTMLElement>('[data-b="ev-grid"]');
+    const sub = this.root.querySelector<HTMLElement>('[data-b="ev-sub"]');
+    if (!box) return;
+    const fold = (x: string) => x.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+    const q = fold(this.evQuery.trim());
+
+    const filtered = this.evItems.filter((it) => {
+      const hay = fold(`${it.title} ${it.detail} ${new Date(it.ts * 1000).toLocaleString("fr-FR")}`);
+      if (this.evType !== "all") {
+        if (this.evType === "son" && !/son|sonnette/.test(hay)) return false;
+        else if (this.evType !== "son" && !hay.includes(this.evType)) return false;
+      }
+      if (q && !hay.includes(q)) return false;
+      return true;
+    });
+    this.lbFiltered = filtered;
+    if (sub) {
+      sub.textContent = `${filtered.length} événement${filtered.length > 1 ? "s" : ""} · conservation 90 jours sur ${activeHome()?.name ?? "cette maison"}`;
+    }
+    if (!filtered.length) {
+      box.innerHTML = `<div class="empty-big">${ic("cam", 18)}<span>Aucun événement IA enregistré${q || this.evType !== "all" ? " pour ce filtre" : " — les détections Personne / Mouvement apparaîtront ici avec leur capture"}</span></div>`;
+      return;
+    }
+
+    // Group events by Paris calendar day (Tesla Sentry timeline style)
+    const todayKey = new Date().toLocaleDateString("fr-FR");
+    const yestKey = new Date(Date.now() - 86400_000).toLocaleDateString("fr-FR");
+    const groups = new Map<string, { label: string; items: { it: NotificationItem; idx: number }[] }>();
+    filtered.forEach((it, idx) => {
+      const d = new Date(it.ts * 1000);
+      const dk = d.toLocaleDateString("fr-FR");
+      const label = dk === todayKey ? "Aujourd’hui" : dk === yestKey ? "Hier" : d.toLocaleDateString("fr-FR", { weekday: "short", day: "numeric", month: "long" });
+      if (!groups.has(dk)) groups.set(dk, { label, items: [] });
+      groups.get(dk)!.items.push({ it, idx });
+    });
+
+    box.innerHTML = Array.from(groups.values()).map((g) => `
+      <div class="ca-ev-day">
+        <div class="ca-ev-day-h"><span>${esc(g.label)}</span><small>${g.items.length}</small></div>
+        <div class="ca-ev-grid">
+          ${g.items.map(({ it, idx }) => {
+            const hhmm = new Date(it.ts * 1000).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+            const imgUrl = it.has_image ? homeApi(S.homeId, `/notifications/${it.id}/image`) : "";
+            const badgeCls = it.severity === "alert" ? " sentry-badge alr" : " sentry-badge";
+            return `<button type="button" class="sentry-card" data-ev-open="${idx}">
+              ${imgUrl ? `<img src="${esc(imgUrl)}" alt="" loading="lazy" />` : `<div class="sentry-ph">${ic("cam", 22)}</div>`}
+              <span class="${badgeCls}">${esc(it.title)}</span>
+              <div class="sentry-meta"><b>${esc(it.detail.split("·")[0].trim() || "Caméra")}</b><span>${esc(hhmm)}</span></div>
+            </button>`;
+          }).join("")}
+        </div>
+      </div>`).join("");
+  }
+
+  private openLightbox(idx: number): void {
+    if (idx < 0 || idx >= this.lbFiltered.length) return;
+    this.lbIdx = idx;
+    const it = this.lbFiltered[idx];
+    const dlg = this.root.querySelector<HTMLDialogElement>('[data-b="ev-lb"]');
+    const tEl = this.root.querySelector<HTMLElement>('[data-b="lb-t"]');
+    const sEl = this.root.querySelector<HTMLElement>('[data-b="lb-s"]');
+    const stg = this.root.querySelector<HTMLElement>('[data-b="lb-stage"]');
+    const dl = this.root.querySelector<HTMLAnchorElement>('[data-b="lb-dl"]');
+    if (!dlg || !stg) return;
+    const dt = new Date(it.ts * 1000).toLocaleString("fr-FR", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    if (tEl) tEl.textContent = it.title;
+    if (sEl) sEl.textContent = `${it.detail} · ${dt} (${idx + 1}/${this.lbFiltered.length})`;
+    const imgUrl = it.has_image ? homeApi(S.homeId, `/notifications/${it.id}/image`) : "";
+    if (imgUrl) {
+      stg.innerHTML = `<img class="nf-lb-img" src="${esc(imgUrl)}" alt="" />`;
+      if (dl) { dl.hidden = false; dl.href = imgUrl; dl.download = `dari-event-${it.id}.jpg`; }
+    } else {
+      stg.innerHTML = `<div class="empty-big">${ic("cam", 24)}<span>Capture photo non fournie par la caméra pour cet événement</span></div>`;
+      if (dl) dl.hidden = true;
+    }
+    if (!dlg.open) dlg.showModal();
+  }
+
+  private onInput = (e: Event) => {
+    const inp = (e.target as HTMLElement).closest<HTMLInputElement>('[data-f="ev-q"]');
+    if (!inp) return;
+    this.evQuery = inp.value;
+    this.renderEvents();
+  };
+
+  private onKey = (e: KeyboardEvent) => {
+    const dlg = this.root.querySelector<HTMLDialogElement>('[data-b="ev-lb"]');
+    if (!dlg?.open) return;
+    if (e.key === "ArrowLeft") this.openLightbox(this.lbIdx - 1);
+    else if (e.key === "ArrowRight") this.openLightbox(this.lbIdx + 1);
+  };
+
   private onChange = async (e: Event) => {
     const sel = (e.target as HTMLElement).closest<HTMLSelectElement>("[data-assign-cam]");
     if (!sel) return;
@@ -411,6 +567,35 @@ export class CamerasPage implements Page {
 
   private onClick = async (e: Event) => {
     const t = e.target as HTMLElement;
+    const evOpen = t.closest<HTMLElement>("[data-ev-open]");
+    if (evOpen) { this.openLightbox(Number(evOpen.dataset.evOpen)); return; }
+    const evtBtn = t.closest<HTMLButtonElement>("[data-evt]");
+    if (evtBtn) {
+      this.evType = evtBtn.dataset.evt!;
+      this.root.querySelectorAll<HTMLButtonElement>("[data-evt]").forEach((b) => b.classList.toggle("on", b.dataset.evt === this.evType));
+      this.renderEvents();
+      return;
+    }
+    const evdBtn = t.closest<HTMLButtonElement>("[data-evd]");
+    if (evdBtn) {
+      this.evDays = Number(evdBtn.dataset.evd);
+      this.root.querySelectorAll<HTMLButtonElement>("[data-evd]").forEach((b) => b.setAttribute("aria-pressed", String(Number(b.dataset.evd) === this.evDays)));
+      void this.loadEvents();
+      return;
+    }
+    if (t.closest('[data-act="lb-close"]') || t.matches('[data-b="ev-lb"]')) {
+      this.root.querySelector<HTMLDialogElement>('[data-b="ev-lb"]')?.close();
+      return;
+    }
+    if (t.closest('[data-act="lb-prev"]')) { this.openLightbox(this.lbIdx - 1); return; }
+    if (t.closest('[data-act="lb-next"]')) { this.openLightbox(this.lbIdx + 1); return; }
+    if (t.closest('[data-act="lb-del"]') && this.lbIdx >= 0 && this.lbFiltered[this.lbIdx]) {
+      const id = this.lbFiltered[this.lbIdx].id;
+      await send("DELETE", homeApi(S.homeId, `/notifications/${id}`));
+      this.root.querySelector<HTMLDialogElement>('[data-b="ev-lb"]')?.close();
+      void this.loadEvents();
+      return;
+    }
     const pin = t.closest<HTMLElement>("[data-place]");
     if (pin) return this.pt?.arm(pin.dataset.place!);
     const rtcBtn = t.closest<HTMLButtonElement>("[data-rtc-toggle]");

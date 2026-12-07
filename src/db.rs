@@ -1783,12 +1783,11 @@ impl Db {
             params![now, home_id, category, severity, title, detail, entity_id],
         )?;
         let id = c.last_insert_rowid();
-        // Keep last 250 notifications per home
+        // Retain 90 days (3 months) of notifications & camera event history per home (cap 5000)
+        let cutoff = now - 90 * 86400;
         let _ = c.execute(
-            "DELETE FROM notifications WHERE home_id = ?1 AND id NOT IN (
-                SELECT id FROM notifications WHERE home_id = ?1 ORDER BY ts DESC, id DESC LIMIT 250
-             )",
-            params![home_id],
+            "DELETE FROM notifications WHERE home_id = ?1 AND ts < ?2",
+            params![home_id, cutoff],
         );
         Ok(id)
     }
@@ -1841,6 +1840,69 @@ impl Db {
         Ok(())
     }
 
+
+
+    pub fn list_notifications_filtered(
+        &self,
+        home_id: &str,
+        category: Option<&str>,
+        q: Option<&str>,
+        days: Option<i64>,
+        limit: usize,
+    ) -> (Vec<NotificationRecord>, usize) {
+        let c = self.conn.lock().unwrap();
+        let unread: usize = c
+            .query_row(
+                "SELECT COUNT(*) FROM notifications WHERE home_id = ?1 AND read = 0",
+                params![home_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize;
+
+        let min_ts = days
+            .filter(|d| *d > 0)
+            .map(|d| Utc::now().timestamp() - d.min(90) * 86400)
+            .unwrap_or(0);
+        let cat = category.map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && s != "all");
+        let pat = q
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{s}%"));
+
+        let mut stmt = match c.prepare(
+            "SELECT id, ts, home_id, category, severity, title, detail, entity_id, image_path, read
+             FROM notifications
+             WHERE home_id = ?1
+               AND ts >= ?2
+               AND (?3 IS NULL OR category = ?3)
+               AND (?4 IS NULL OR lower(title) LIKE ?4 OR lower(detail) LIKE ?4 OR lower(COALESCE(entity_id, '')) LIKE ?4)
+             ORDER BY ts DESC, id DESC
+             LIMIT ?5",
+        ) {
+            Ok(s) => s,
+            Err(_) => return (Vec::new(), unread),
+        };
+        let list = stmt
+            .query_map(params![home_id, min_ts, cat, pat, limit as i64], |r| {
+                let img: Option<String> = r.get(8)?;
+                Ok(NotificationRecord {
+                    id: r.get(0)?,
+                    ts: r.get(1)?,
+                    home_id: r.get(2)?,
+                    category: r.get(3)?,
+                    severity: r.get(4)?,
+                    title: r.get(5)?,
+                    detail: r.get(6)?,
+                    entity_id: r.get(7)?,
+                    has_image: img.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+                    read: r.get::<_, i64>(9)? != 0,
+                })
+            })
+            .ok()
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default();
+        (list, unread)
+    }
 
     pub fn set_notification_image(&self, id: i64, image_path: &str) -> rusqlite::Result<()> {
         let c = self.conn.lock().unwrap();
