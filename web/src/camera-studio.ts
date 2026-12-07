@@ -81,7 +81,7 @@ export class CameraStudio {
   private zoom = 1;
   private panX = 0;
   private panY = 0;
-  private showZones = true;
+  private showZones = false;
   private draggingPan = false;
   private panStart = { x: 0, y: 0, ox: 0, oy: 0 };
   private drawingZone = false;
@@ -97,6 +97,7 @@ export class CameraStudio {
     private onRequestRtc: (paused: boolean) => void,
   ) {
     host.addEventListener("click", this.onClick);
+    host.addEventListener("dblclick", this.onDblClick);
     host.addEventListener("input", this.onInput);
     host.addEventListener("change", this.onChange);
     host.addEventListener("wheel", this.onWheel, { passive: false });
@@ -114,6 +115,7 @@ export class CameraStudio {
 
   destroy(): void {
     this.host.removeEventListener("click", this.onClick);
+    this.host.removeEventListener("dblclick", this.onDblClick);
     this.host.removeEventListener("input", this.onInput);
     this.host.removeEventListener("change", this.onChange);
     this.host.removeEventListener("wheel", this.onWheel);
@@ -123,6 +125,32 @@ export class CameraStudio {
     if (this.frigateTimer != null) { clearInterval(this.frigateTimer); this.frigateTimer = null; }
     if (this.statsTimer != null) { clearInterval(this.statsTimer); this.statsTimer = null; }
   }
+
+  public toggleFullscreen(forceEnter = false): void {
+    const vp = this.host.querySelector<HTMLElement>('[data-st="viewport"]') as (HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void }) | null;
+    if (!vp) return;
+    const doc = document as Document & { webkitFullscreenElement?: Element; webkitExitFullscreen?: () => Promise<void> | void };
+    const inFs = Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+    if (inFs && !forceEnter) {
+      if (doc.exitFullscreen) void doc.exitFullscreen().catch(() => {});
+      else doc.webkitExitFullscreen?.();
+      return;
+    }
+    const pb = this.getPauseBtn();
+    if (pb?.textContent === "Direct") {
+      pb.textContent = "Pause";
+      this.onRequestRtc(false);
+    }
+    if (vp.requestFullscreen) void vp.requestFullscreen().catch(() => {});
+    else vp.webkitRequestFullscreen?.();
+  }
+
+  private onDblClick = (e: Event) => {
+    if (this.tab !== "live") return;
+    const t = e.target as HTMLElement;
+    if (t.closest(".cs-hud-bar") || !t.closest('[data-st="viewport"]')) return;
+    this.toggleFullscreen();
+  };
 
   public getViewportEl(): HTMLElement | null {
     return this.host.querySelector<HTMLElement>('[data-st="viewport"]');
@@ -322,6 +350,8 @@ export class CameraStudio {
     const zones = this.cfg?.zones ?? [];
     const show = this.tab === "zones" || this.showZones;
     layer.hidden = !show;
+    const zbtn = this.host.querySelector<HTMLElement>('[data-stact="toggle-zones"]');
+    if (zbtn) zbtn.classList.toggle("on", show);
     const boxes = zones
       .filter((z) => z.active || this.tab === "zones")
       .map((z) => `<div class="cs-zone-box${z.active ? "" : " off"}" style="left:${(z.x * 100).toFixed(2)}%;top:${(z.y * 100).toFixed(2)}%;width:${(z.w * 100).toFixed(2)}%;height:${(z.h * 100).toFixed(2)}%;--zc:${esc(z.color)}"><span>${esc(z.name)}</span></div>`)
@@ -551,6 +581,7 @@ export class CameraStudio {
     const tb = t.closest<HTMLButtonElement>("[data-stab]");
     if (tb) {
       this.tab = tb.dataset.stab as StudioTab;
+      if (this.tab !== "zones") this.showZones = false;
       this.host.querySelectorAll<HTMLButtonElement>("[data-stab]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.stab === this.tab)));
       if (this.tab === "events") void this.loadCamEvents();
       this.renderPanel();
@@ -585,9 +616,7 @@ export class CameraStudio {
       if (b) b.textContent = nowPaused ? "Direct" : "Pause";
       this.onRequestRtc(nowPaused);
     } else if (act === "fs") {
-      const vp = this.host.querySelector<HTMLElement>('[data-st="viewport"]');
-      if (document.fullscreenElement) void document.exitFullscreen();
-      else void vp?.requestFullscreen?.();
+      this.toggleFullscreen();
     } else if (act === "save-cfg") void this.saveConfig();
     else if (act === "test-trig") void this.testTrigger();
     else if (act === "frigate-off") void this.setFrigateMode(false);

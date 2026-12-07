@@ -685,6 +685,8 @@ export class CamerasPage implements Page {
       void video.play().catch(() => {});
     }
     this.studio.setLiveStatus(stTxt);
+    const pb = this.studio.getPauseBtn();
+    if (pb) pb.textContent = this.pausedRtc[entityId] ? "Direct" : "Pause";
     this.renderCamTabs();
   }
 
@@ -834,9 +836,15 @@ export class CamerasPage implements Page {
     const fsBtn = t.closest<HTMLButtonElement>("[data-open-fs]");
     if (fsBtn) {
       const eid = fsBtn.dataset.openFs!;
+      this.userChoseOverview = false;
       this.openStudio(eid);
-      const vp = this.studio?.getViewportEl();
-      if (vp?.requestFullscreen) void vp.requestFullscreen().catch(() => {});
+      if (this.pausedRtc[eid] || !this.rtcSessions.has(eid)) {
+        this.pausedRtc[eid] = false;
+        const pb = this.studio?.getPauseBtn();
+        if (pb) pb.textContent = "Pause";
+        this.startOneRtc(eid);
+      }
+      this.studio?.toggleFullscreen(true);
       return;
     }
     const openBtn = t.closest<HTMLButtonElement>("[data-open-cam]");
