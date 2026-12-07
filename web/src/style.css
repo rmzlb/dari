@@ -446,7 +446,12 @@ button.gp:active { transform: scale(.99); }
 .cam { display: grid; border-radius: var(--r); overflow: hidden; border: 1px solid var(--zline); background: var(--zone); }
 .cam-v { position: relative; aspect-ratio: 16 / 9; background: #000; }
 .cam-v video, .cam-v img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
-video:fullscreen, video:-webkit-full-screen { width: 100% !important; height: 100% !important; object-fit: contain !important; background: #000 !important; }
+video:fullscreen { position: fixed !important; inset: 0 !important; width: 100vw !important; height: 100vh !important; max-width: 100vw !important; max-height: 100vh !important; object-fit: contain !important; background: #000 !important; }
+video:-webkit-full-screen { position: fixed !important; inset: 0 !important; width: 100vw !important; height: 100vh !important; max-width: 100vw !important; max-height: 100vh !important; object-fit: contain !important; background: #000 !important; }
+.cam-v-hud { position: absolute; top: 8px; left: 8px; right: 8px; display: flex; align-items: center; justify-content: space-between; pointer-events: none; z-index: 3; gap: 6px; }
+.cam-v-hud button { pointer-events: auto; padding: 3px 9px; border-radius: 999px; background: rgba(12,12,13,0.72); backdrop-filter: blur(8px); border: 1px solid rgba(255,255,255,0.16); color: #fff; font: 600 11px/1.35 var(--f); cursor: pointer; }
+.cam-v-hud button:hover { background: rgba(12,12,13,0.92); }
+.cam-v-q { padding: 3px 8px; border-radius: 999px; background: rgba(12,12,13,0.72); backdrop-filter: blur(8px); border: 1px solid rgba(255,255,255,0.14); color: #fff; font: 600 10.5px/1.3 var(--fm); }
 .cam figcaption { display: flex; align-items: center; gap: 10px; padding: 10px 12px; }
 .cam figcaption > span:first-child { flex: 1; min-width: 0; }
 .cam figcaption b { display: block; font-weight: 700; }
@@ -785,8 +790,10 @@ details.zone > :not(summary) { padding: 0 16px 16px; }
 .cs-sub { display: block; font-size: 12px; color: var(--ink3); margin-top: 2px; }
 .cs-stage-wrap { display: flex; justify-content: center; background: #000; border-radius: 14px; border: 1px solid var(--zline); overflow: hidden; }
 .cs-viewport { position: relative; aspect-ratio: 16 / 9; width: min(100%, calc(66vh * 16 / 9)); overflow: hidden; background: #000; user-select: none; touch-action: none; }
-.cs-viewport:fullscreen, .cs-viewport:-webkit-full-screen { width: 100vw !important; height: 100vh !important; max-height: none !important; aspect-ratio: auto !important; border-radius: 0 !important; display: flex; align-items: center; justify-content: center; background: #000; }
-.cs-viewport:fullscreen .cs-panzoom, .cs-viewport:-webkit-full-screen .cs-panzoom { width: min(100vw, calc(100vh * 16 / 9)); height: min(100vh, calc(100vw * 9 / 16)); }
+.cs-viewport:fullscreen { position: fixed !important; inset: 0 !important; width: 100vw !important; height: 100vh !important; max-height: none !important; aspect-ratio: auto !important; border-radius: 0 !important; display: flex !important; align-items: center !important; justify-content: center !important; background: #000 !important; }
+.cs-viewport:-webkit-full-screen { position: fixed !important; inset: 0 !important; width: 100vw !important; height: 100vh !important; max-height: none !important; aspect-ratio: auto !important; border-radius: 0 !important; display: flex !important; align-items: center !important; justify-content: center !important; background: #000 !important; }
+.cs-viewport:fullscreen .cs-panzoom { width: min(100vw, calc(100vh * 16 / 9)) !important; height: min(100vh, calc(100vw * 9 / 16)) !important; flex: 0 0 auto; }
+.cs-viewport:-webkit-full-screen .cs-panzoom { width: min(100vw, calc(100vh * 16 / 9)) !important; height: min(100vh, calc(100vw * 9 / 16)) !important; flex: 0 0 auto; }
 .cs-vslot video.cl-night, .cam-v video.cl-night { filter: url(#dari-sharp-soft) contrast(1.24) brightness(1.06); }
 .cs-vslot video.cl-max, .cam-v video.cl-max { filter: url(#dari-sharp-max) contrast(1.36) brightness(1.08); }
 .cs-hbtn.on { background: rgba(255,255,255,0.22); color: #fff; }
