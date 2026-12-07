@@ -251,7 +251,7 @@ export class CamerasPage implements Page {
 
     video.hidden = false;
     if (img) img.hidden = true;
-    const handle = startHaWebRtc(S.homeId, entityId, video, (state) => {
+    const handle = startHaWebRtc(S.homeId, entityId, video, (state, detail) => {
       if (state === "connecting") {
         if (st) st.textContent = "Connexion WebRTC…";
       } else if (state === "live") {
@@ -259,13 +259,17 @@ export class CamerasPage implements Page {
         video.hidden = false;
         if (img) img.hidden = true;
       } else {
-        // Fallback to snapshot image if WebRTC fails or isn't supported
         video.hidden = true;
         if (img) {
           img.hidden = false;
           if (img.dataset.snap) img.src = `${img.dataset.snap}?t=${Date.now()}`;
         }
-        if (st) st.textContent = "Home Assistant · photo / 10 s";
+        if (st) {
+          const d = detail ?? "";
+          st.textContent = /not available for streaming/i.test(d)
+            ? "Caméra hors ligne ou flux désactivé dans Google Home"
+            : d ? `Indisponible · ${d.slice(0, 60)}` : "Home Assistant · photo / 10 s";
+        }
       }
     });
     this.rtcSessions.set(entityId, handle);
