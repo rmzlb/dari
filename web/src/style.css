@@ -796,6 +796,11 @@ details.zone > :not(summary) { padding: 0 16px 16px; }
 .cs-viewport:-webkit-full-screen .cs-panzoom { width: min(100vw, calc(100vh * 16 / 9)) !important; height: min(100vh, calc(100vw * 9 / 16)) !important; flex: 0 0 auto; }
 .cs-vslot video.cl-night, .cam-v video.cl-night { filter: url(#dari-sharp-soft) contrast(1.24) brightness(1.06); }
 .cs-vslot video.cl-max, .cam-v video.cl-max { filter: url(#dari-sharp-max) contrast(1.36) brightness(1.08); }
+.cs-vslot video.cl-day, .cam-v video.cl-day { filter: url(#dari-sharp-soft); }
+.cam-v[data-open-cam] { cursor: pointer; }
+.cam-v[data-open-cam]:hover video { opacity: 0.94; transition: opacity 0.15s; }
+.cam figcaption b[data-open-cam] { cursor: pointer; }
+.cam figcaption b[data-open-cam]:hover { text-decoration: underline; }
 .cs-hbtn.on { background: rgba(255,255,255,0.22); color: #fff; }
 .cs-viewport.is-zoomed { cursor: grab; }
 .cs-viewport.is-zoomed:active { cursor: grabbing; }
