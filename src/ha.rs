@@ -583,6 +583,29 @@ pub async fn delete_entry(client: &reqwest::Client, url: &str, token: &str, entr
     Ok(())
 }
 
+pub async fn reload_entry(
+    http: &reqwest::Client,
+    ha_url: &str,
+    token: &str,
+    entry_id: &str,
+) -> Result<(), String> {
+    let base = ha_url.trim_end_matches('/');
+    let resp = http
+        .post(format!("{base}/api/config/config_entries/entry/{entry_id}/reload"))
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("HA injoignable: {e}"))?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        let st = resp.status();
+        let txt = resp.text().await.unwrap_or_default();
+        Err(format!("HA reload HTTP {st}: {}", txt.chars().take(180).collect::<String>()))
+    }
+}
+
 pub async fn call_service(
     client: &reqwest::Client,
     url: &str,

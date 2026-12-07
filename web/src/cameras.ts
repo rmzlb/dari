@@ -161,6 +161,8 @@ export class CamerasPage implements Page {
   private pausedRtc: Record<string, boolean> = {};
   private rtcSessions = new Map<string, RtcHandle>();
   private hideTimer: number | null = null;
+  private lastActiveAt = Date.now();
+  private idleWarned = false;
   private timers: number[] = [];
   private scan: LanScanResponse | null = null;
   private drawn = "";
@@ -246,6 +248,12 @@ export class CamerasPage implements Page {
     root.addEventListener("input", this.onInput);
     document.addEventListener("keydown", this.onKey);
     document.addEventListener("visibilitychange", this.onVisibility);
+    window.addEventListener("pointerdown", this.onActivity, { passive: true });
+    window.addEventListener("pointermove", this.onActivity, { passive: true });
+    window.addEventListener("keydown", this.onActivity, { passive: true });
+    window.addEventListener("wheel", this.onActivity, { passive: true });
+    window.addEventListener("touchstart", this.onActivity, { passive: true });
+    this.timers.push(window.setInterval(() => this.checkIdleBattery(), 5_000));
     this.pt = new PlaceTwin(root.querySelector<HTMLElement>('[data-b="twin"]')!, "camera");
     this.flow = new HaFlow(S.homeId, () => loadHa());
     this.timers.push(window.setInterval(() => this.refreshSnapshots(), 10_000));
@@ -265,16 +273,65 @@ export class CamerasPage implements Page {
     this.stopAllRtc();
     this.timers.forEach(clearInterval);
     this.timers = [];
-    this.closeStudio();
+    this.closeStudio(true);
     this.flow.destroy();
     this.pt?.destroy();
     this.pt = null;
     document.removeEventListener("visibilitychange", this.onVisibility);
+    window.removeEventListener("pointerdown", this.onActivity);
+    window.removeEventListener("pointermove", this.onActivity);
+    window.removeEventListener("keydown", this.onActivity);
+    window.removeEventListener("wheel", this.onActivity);
+    window.removeEventListener("touchstart", this.onActivity);
     this.root.removeEventListener("click", this.onClick);
     this.root.removeEventListener("change", this.onChange);
     this.root.removeEventListener("input", this.onInput);
     document.removeEventListener("keydown", this.onKey);
     this.root.querySelectorAll("video").forEach((v) => { v.pause(); v.removeAttribute("src"); v.srcObject = null; v.load(); });
+  }
+
+  private onActivity = () => {
+    const now = Date.now();
+    if (now - this.lastActiveAt < 2_000) return;
+    this.lastActiveAt = now;
+    if (this.idleWarned) {
+      this.idleWarned = false;
+      if (this.rtcSessions.size > 0) {
+        this.root.querySelectorAll<HTMLElement>("[data-rtc-status]").forEach((el) => {
+          if (el.textContent?.includes("Veille batterie")) el.textContent = "En direct · WebRTC";
+        });
+        if (this.studio && this.rtcSessions.has(this.studio.entityId)) this.studio.setLiveStatus("En direct · WebRTC");
+      }
+    }
+  };
+
+  private checkIdleBattery(): void {
+    if (document.hidden || this.rtcSessions.size === 0) return;
+    const idleMs = Date.now() - this.lastActiveAt;
+    if (idleMs >= 180_000) {
+      this.idleWarned = false;
+      for (const eid of Array.from(this.rtcSessions.keys())) {
+        this.pausedRtc[eid] = true;
+        this.stopRtc(eid);
+        const card = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(eid)}"]`);
+        const btn = card?.querySelector<HTMLButtonElement>(`[data-rtc-toggle="${CSS.escape(eid)}"]`);
+        const st = card?.querySelector<HTMLElement>("[data-rtc-status]");
+        if (btn) btn.textContent = "Reprendre";
+        if (st) st.textContent = "Veille batterie (inactif 3 min) — cliquez Reprendre";
+      }
+      if (this.studio) {
+        this.studio.setLiveStatus("Veille batterie (inactif 3 min) — cliquez Direct");
+        const pb = this.studio.getPauseBtn();
+        if (pb) pb.textContent = "Direct";
+      }
+    } else if (idleMs >= 165_000 && !this.idleWarned) {
+      this.idleWarned = true;
+      const rem = Math.max(1, Math.ceil((180_000 - idleMs) / 1000));
+      this.root.querySelectorAll<HTMLElement>("[data-rtc-status]").forEach((el) => {
+        if (el.textContent?.includes("direct")) el.textContent = `Veille batterie dans ${rem} s (bougez pour rester)`;
+      });
+      if (this.studio) this.studio.setLiveStatus(`Veille batterie dans ${rem} s…`);
+    }
   }
 
   private onVisibility = () => {
@@ -283,18 +340,24 @@ export class CamerasPage implements Page {
       this.hideTimer = window.setTimeout(() => {
         this.hideTimer = null;
         if (!document.hidden) return;
-        this.stopAllRtc();
-        this.root.querySelectorAll<HTMLElement>("[data-rtc-status]").forEach((el) => {
-          el.textContent = "En pause (onglet masqué)";
-        });
+        for (const eid of Array.from(this.rtcSessions.keys())) {
+          this.pausedRtc[eid] = true;
+          this.stopRtc(eid);
+          const card = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(eid)}"]`);
+          const btn = card?.querySelector<HTMLButtonElement>(`[data-rtc-toggle="${CSS.escape(eid)}"]`);
+          const st = card?.querySelector<HTMLElement>("[data-rtc-status]");
+          if (btn) btn.textContent = "Reprendre";
+          if (st) st.textContent = "Veille éco (onglet masqué) — cliquez Reprendre";
+        }
+        if (this.studio) {
+          this.studio.setLiveStatus("Veille éco (onglet masqué) — cliquez Direct");
+          const pb = this.studio.getPauseBtn();
+          if (pb) pb.textContent = "Direct";
+        }
       }, 15_000);
     } else {
       if (this.hideTimer != null) { window.clearTimeout(this.hideTimer); this.hideTimer = null; }
-      for (const c of this.haCams()) {
-        if (!this.pausedRtc[c.entity_id] && !this.rtcSessions.has(c.entity_id)) {
-          this.startOneRtc(c.entity_id);
-        }
-      }
+      this.lastActiveAt = Date.now();
     }
   };
 
@@ -313,6 +376,8 @@ export class CamerasPage implements Page {
 
   private startOneRtc(entityId: string): void {
     if (document.hidden || this.pausedRtc[entityId]) return;
+    this.lastActiveAt = Date.now();
+    this.idleWarned = false;
     this.stopRtc(entityId);
     const card = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(entityId)}"]`);
     if (!card) return;
@@ -467,18 +532,18 @@ export class CamerasPage implements Page {
     const ha = this.haCams();
     if (!ha.length) {
       bar.hidden = true;
-      this.closeStudio();
+      if (this.studio || this.selectedCam) this.closeStudio(true);
       return;
     }
     if (this.selectedCam && !ha.some((c) => c.entity_id === this.selectedCam)) {
-      this.closeStudio();
+      this.closeStudio(true);
     }
     bar.hidden = false;
     bar.innerHTML = `<button type="button" class="dm-pill${!this.selectedCam ? " on" : ""}" data-cam-tab="">Vue d’ensemble</button>`
       + ha.map((c) => `<button type="button" class="dm-pill${this.selectedCam === c.entity_id ? " on" : ""}" data-cam-tab="${esc(c.entity_id)}">${ic("cam", 13)} ${esc(c.name)}</button>`).join("");
   }
 
-  private closeStudio(): void {
+  private closeStudio(skipTabs = false): void {
     if (this.studio) {
       // Reparent the live <video> back into its overview card seamlessly (ZERO WebRTC reconnect!)
       const eid = this.studio.entityId;
@@ -499,14 +564,14 @@ export class CamerasPage implements Page {
     if (host) { host.hidden = true; host.innerHTML = ""; }
     if (grid) grid.hidden = false;
     if (evSec) evSec.hidden = false;
-    this.renderCamTabs();
+    if (!skipTabs) this.renderCamTabs();
   }
 
   private openStudio(entityId: string): void {
     const cam = this.haCams().find((c) => c.entity_id === entityId);
     if (!cam) return this.closeStudio();
     if (this.studio?.entityId === entityId) return;
-    this.closeStudio();
+    this.closeStudio(true);
     this.selectedCam = entityId;
     const host = this.root.querySelector<HTMLElement>('[data-b="studio-host"]');
     const grid = this.root.querySelector<HTMLElement>('[data-b="grid"]');

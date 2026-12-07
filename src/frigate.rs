@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 use std::path::Path;
 use std::time::Duration;
 use tracing::{info, warn};
@@ -21,6 +22,7 @@ pub struct FrigateCameraStatus {
     pub camera_fps: f64,
     pub detection_fps: f64,
     pub connection_quality: String,
+    pub auto_sleep_in_sec: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -42,6 +44,31 @@ pub struct FrigateHit {
 #[derive(Debug, Deserialize)]
 pub struct FrigateToggleReq {
     pub enabled: bool,
+    #[serde(default)]
+    pub auto_sleep_min: Option<i64>,
+}
+
+fn sleep_deadlines() -> &'static Mutex<HashMap<String, i64>> {
+    static MAP: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn set_auto_sleep(frigate_name: &str, minutes: Option<i64>) {
+    let mut map = sleep_deadlines().lock().unwrap();
+    match minutes {
+        Some(m) if m > 0 => {
+            map.insert(frigate_name.to_string(), chrono::Utc::now().timestamp() + m.min(720) * 60);
+        }
+        _ => {
+            map.remove(frigate_name);
+        }
+    }
+}
+
+pub fn remaining_sleep_sec(frigate_name: &str) -> Option<i64> {
+    let map = sleep_deadlines().lock().unwrap();
+    let now = chrono::Utc::now().timestamp();
+    map.get(frigate_name).map(|dl| (*dl - now).max(0))
 }
 
 /// Map a Frigate camera slug (e.g. `derriere_maison`) to `(home_id, entity_id)` using
@@ -183,6 +210,7 @@ pub async fn get_home_status(
                 camera_fps,
                 detection_fps,
                 connection_quality,
+                auto_sleep_in_sec: if cfg_enabled && (detection_enabled || camera_fps > 0.0) { remaining_sleep_sec(fname) } else { None },
             });
         }
     }
@@ -199,6 +227,7 @@ pub async fn set_camera_enabled(
     http: &reqwest::Client,
     frigate_name: &str,
     enabled: bool,
+    auto_sleep_min: Option<i64>,
 ) -> Result<(), String> {
     let base = base_url();
     let val = if enabled { "ON" } else { "OFF" };
@@ -216,6 +245,11 @@ pub async fn set_camera_enabled(
             let txt = resp.text().await.unwrap_or_default();
             return Err(format!("Frigate {feature}={val} HTTP {st}: {txt}"));
         }
+    }
+    if enabled {
+        set_auto_sleep(frigate_name, auto_sleep_min);
+    } else {
+        set_auto_sleep(frigate_name, None);
     }
     Ok(())
 }
@@ -339,6 +373,16 @@ where
                     last_offline_log = std::time::Instant::now();
                 }
             }
+        }
+        // Enforce battery auto-sleep deadlines on Frigate cameras
+        let expired: Vec<String> = {
+            let now = chrono::Utc::now().timestamp();
+            let map = sleep_deadlines().lock().unwrap();
+            map.iter().filter(|(_, dl)| now >= **dl).map(|(k, _)| k.clone()).collect()
+        };
+        for cam in expired {
+            info!("Frigate auto-sleep triggered for {cam} (protection batterie)");
+            let _ = set_camera_enabled(&http, &cam, false, None).await;
         }
         tokio::time::sleep(Duration::from_secs(4)).await;
     }

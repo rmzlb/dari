@@ -49,6 +49,21 @@ function matchesCat(it: CatalogItem, cat: CatFilter): boolean {
   return true;
 }
 
+interface FrigateCamRow {
+  frigate_name: string;
+  entity_id: string;
+  enabled: boolean;
+  camera_fps: number;
+  connection_quality: string;
+  auto_sleep_in_sec?: number | null;
+}
+
+interface FrigateOverview {
+  online: boolean;
+  inference_ms?: number | null;
+  cameras: FrigateCamRow[];
+}
+
 export class DomotiquePage implements Page {
   private root!: HTMLElement;
   private flow!: HaFlow;
@@ -58,6 +73,7 @@ export class DomotiquePage implements Page {
   private cat: CatFilter = "popular";
   private query = "";
   private pt: PlaceTwin | null = null;
+  private frigate: FrigateOverview | null = null;
 
   mount(root: HTMLElement): void {
     this.root = root;
@@ -82,6 +98,7 @@ export class DomotiquePage implements Page {
     root.addEventListener("input", this.onInput);
     void loadHa();
     void this.fetchCatalog();
+    void this.fetchFrigate();
     this.render();
   }
 
@@ -101,6 +118,14 @@ export class DomotiquePage implements Page {
   private set(key: string, html: string): void {
     const el = this.root.querySelector(`[data-b="${key}"]`);
     if (el) el.innerHTML = html;
+  }
+
+  private async fetchFrigate(): Promise<void> {
+    const r = await getJSON<FrigateOverview>(homeApi(S.homeId, "/frigate/status"));
+    if (r) {
+      this.frigate = r;
+      this.render();
+    }
   }
 
   private async fetchCatalog(): Promise<void> {
@@ -156,36 +181,83 @@ export class DomotiquePage implements Page {
           <div class="sws">${lights.map(sw).join("") || `<span class="empty">Aucune</span>`}</div></div>
         <div class="zone"><div class="dt-h"><span class="cap">Capteurs</span><span class="cap">${ha.sensors.length}</span></div>
           <div class="rows">${ha.sensors.slice(0, 40).map((s) => `<div class="row"><span class="nm">${esc(s.name)}</span><b class="m">${esc(s.state)}${s.unit ? ` ${esc(s.unit)}` : ""}</b>${pinButton("ha", s.entity_id, s.name)}</div>`).join("") || `<span class="empty">Aucun</span>`}</div></div>
-      </div>` : ha.reachable ? `<div class="lit dm-empty"><span class="cap">${ic("plug", 13)} Rien de connecté à ${esc(h?.name ?? "cette maison")}</span>
+      </div>` : ha.reachable && !(ha.integrations?.length || ha.cameras?.length) ? `<div class="lit dm-empty"><span class="cap">${ic("plug", 13)} Rien de connecté à ${esc(h?.name ?? "cette maison")}</span>
         <b>Le moteur Home Assistant est prêt : il attend vos appareils.</b>
         <span class="s">Ajoutez une marque ci-dessous : thermostats, températures, prises et serrures apparaîtront ici et sur la maquette, où vous pourrez les placer.</span></div>` : "";
 
     this.set("body", `
+      ${this.connectorsPanel(ha, ctrl)}
       ${entitiesHtml}
-      ${this.integrationsSection(ha, ctrl)}
+      ${this.catalogSection(ctrl)}
     `);
     this.renderCatalogGrid();
   }
 
-  private integrationsSection(ha: HaOverview, ctrl: boolean): string {
+  private connectorsPanel(ha: HaOverview, ctrl: boolean): string {
     const list = ha.integrations ?? [];
     const h = activeHome();
-    const linked = list.length ? `
-      <div class="zone dm-add">
-        <div class="dt-h"><span class="cap">${ic("plug", 13)} Intégrations connectées sur ${esc(h?.name ?? "")}</span><span class="cap">${list.length}</span></div>
-        <div class="rows">${list.map((i) => `
-          <div class="row">
-            <span class="nm dm-row-brand">
-              <img class="dm-mini-ico" src="https://brands.home-assistant.io/_/${encodeURIComponent(i.domain)}/icon.png" alt="" onload="if(this.nextElementSibling)this.nextElementSibling.style.display='none'" onerror="this.style.display='none'" />
-              <span><b>${esc(i.title)}</b><small>${esc(i.domain)}</small></span>
-            </span>
-            ${ctrl ? `<button type="button" class="btn sm" data-del-integ="${esc(i.entry_id)}">Déconnecter</button>` : '<span class="tag">connecté</span>'}
-          </div>`).join("")}</div>
-      </div>` : "";
+    const f = this.frigate;
+    const fCams = f?.online ? f.cameras : [];
+    const rows: string[] = [];
 
-    if (!ctrl) return linked;
+    // 1. Built-in Home Assistant Core hub status
+    rows.push(`<div class="row">
+      <span class="nm dm-row-brand">
+        <img class="dm-mini-ico" src="https://brands.home-assistant.io/_/homeassistant/icon.png" alt="" onerror="this.style.display='none'" />
+        <span><b>Home Assistant Core ${esc(ha.version ?? "")}</b><small>${ha.reachable ? `${ha.total_entities} entité${ha.total_entities > 1 ? "s" : ""} · ${ha.cameras.length} caméra${ha.cameras.length > 1 ? "s" : ""}` : (ha.error ?? "Hors ligne")}</small></span>
+      </span>
+      <span style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <span class="tag${ha.reachable ? " on" : ""}">${ha.reachable ? "En ligne" : "Hors ligne"}</span>
+        <button type="button" class="btn sm" data-act="refresh">${ic("refresh", 12)} Vérifier</button>
+      </span>
+    </div>`);
 
-    return `${linked}
+    // 2. Every connected HA integration on this home (with 1-click Reload!)
+    for (const i of list) {
+      rows.push(`<div class="row">
+        <span class="nm dm-row-brand">
+          <img class="dm-mini-ico" src="https://brands.home-assistant.io/_/${encodeURIComponent(i.domain)}/icon.png" alt="" onerror="this.style.display='none'" />
+          <span><b>${esc(i.title)}</b><small>${esc(i.domain)} · connecté sur ${esc(h?.name ?? "")}</small></span>
+        </span>
+        <span style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <span class="tag on">Connecté</span>
+          ${ctrl ? `<button type="button" class="btn sm" data-reload-integ="${esc(i.entry_id)}">${ic("refresh", 12)} Relancer</button><button type="button" class="btn sm" data-del-integ="${esc(i.entry_id)}">Déconnecter</button>` : ""}
+        </span>
+      </div>`);
+    }
+
+    // 3. Frigate NVR local AI engine rows for this home
+    for (const fc of fCams) {
+      const ms = f?.inference_ms != null ? `${Math.round(f.inference_ms)} ms` : "CPU";
+      const sleepTxt = fc.enabled && fc.auto_sleep_in_sec != null && fc.auto_sleep_in_sec > 0
+        ? ` · veille auto ${Math.ceil(fc.auto_sleep_in_sec / 60)} min`
+        : fc.enabled ? " · continu" : "";
+      const sub = fc.enabled
+        ? (fc.camera_fps > 0 ? `${fc.camera_fps.toFixed(1)} fps · YOLOX ${ms}${sleepTxt}` : `Démarrage flux…${sleepTxt}`)
+        : "En veille · 0 % batterie";
+      rows.push(`<div class="row">
+        <span class="nm dm-row-brand">
+          <img class="dm-mini-ico" src="https://brands.home-assistant.io/_/frigate/icon.png" alt="" onerror="this.style.display='none'" />
+          <span><b>Frigate IA · ${esc(fc.frigate_name.replace(/_/g, " "))}</b><small>${esc(sub)}</small></span>
+        </span>
+        <span style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <span class="tag${fc.enabled ? " on" : ""}">${fc.enabled ? "IA active" : "En veille"}</span>
+          ${ctrl ? (fc.enabled
+            ? `<button type="button" class="btn sm" data-fr-off="${esc(fc.frigate_name)}">Mettre en veille</button>`
+            : `<button type="button" class="btn sm pri" data-fr-eco="${esc(fc.frigate_name)}">Activer 30 min</button>`) : ""}
+        </span>
+      </div>`);
+    }
+
+    return `<div class="zone dm-add">
+      <div class="dt-h"><span class="cap">${ic("plug", 13)} Connecteurs actifs · ${esc(h?.name ?? "")}</span><span class="cap">${rows.length}</span></div>
+      <div class="rows">${rows.join("")}</div>
+    </div>`;
+  }
+
+  private catalogSection(ctrl: boolean): string {
+    if (!ctrl) return "";
+    return `
       <div class="zone dm-add">
         <div class="dm-store-hd">
           <div>
@@ -287,6 +359,39 @@ export class DomotiquePage implements Page {
     }
     if (t.closest('[data-act="refresh"]')) {
       void loadHa();
+      void this.fetchFrigate();
+      say(this.root.querySelector('[data-b="msg"]'), "État des connecteurs actualisé ✓", "ok");
+      return;
+    }
+    const rel = t.closest<HTMLButtonElement>("[data-reload-integ]");
+    if (rel) {
+      rel.disabled = true;
+      say(this.root.querySelector('[data-b="msg"]'), "Relance du connecteur en cours…");
+      const r = await send("POST", homeApi(S.homeId, `/ha/integrations/${encodeURIComponent(rel.dataset.reloadInteg!)}/reload`));
+      rel.disabled = false;
+      if (!r.ok) return say(this.root.querySelector('[data-b="msg"]'), r.error ?? "Échec relance", "err");
+      say(this.root.querySelector('[data-b="msg"]'), "Connecteur relancé avec succès ✓", "ok");
+      window.setTimeout(() => void loadHa(), 1500);
+      return;
+    }
+    const frOff = t.closest<HTMLButtonElement>("[data-fr-off]");
+    if (frOff) {
+      frOff.disabled = true;
+      const r = await send("PUT", homeApi(S.homeId, `/frigate/camera/${encodeURIComponent(frOff.dataset.frOff!)}`), { enabled: false });
+      frOff.disabled = false;
+      if (!r.ok) return say(this.root.querySelector('[data-b="msg"]'), r.error ?? "Échec Frigate", "err");
+      say(this.root.querySelector('[data-b="msg"]'), "Frigate IA mis en veille · 0 % batterie ✓", "ok");
+      void this.fetchFrigate();
+      return;
+    }
+    const frEco = t.closest<HTMLButtonElement>("[data-fr-eco]");
+    if (frEco) {
+      frEco.disabled = true;
+      const r = await send("PUT", homeApi(S.homeId, `/frigate/camera/${encodeURIComponent(frEco.dataset.frEco!)}`), { enabled: true, auto_sleep_min: 30 });
+      frEco.disabled = false;
+      if (!r.ok) return say(this.root.querySelector('[data-b="msg"]'), r.error ?? "Échec Frigate", "err");
+      say(this.root.querySelector('[data-b="msg"]'), "Frigate IA activée pour 30 min (mode éco batterie) ✓", "ok");
+      window.setTimeout(() => void this.fetchFrigate(), 5000);
       return;
     }
     const fl = t.closest<HTMLElement>("[data-flow]");

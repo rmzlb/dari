@@ -44,6 +44,7 @@ interface FrigateCamStatus {
   camera_fps: number;
   detection_fps: number;
   connection_quality: string;
+  auto_sleep_in_sec?: number | null;
 }
 
 interface FrigateStatusResp {
@@ -107,6 +108,10 @@ export class CameraStudio {
     return this.host.querySelector<HTMLElement>('[data-st="video-slot"]');
   }
 
+  public getPauseBtn(): HTMLElement | null {
+    return this.host.querySelector<HTMLElement>('[data-st="pause-btn"]');
+  }
+
   public setLiveStatus(txt: string): void {
     const el = this.host.querySelector<HTMLElement>('[data-st="live-status"]');
     if (el) el.textContent = txt;
@@ -129,18 +134,25 @@ export class CameraStudio {
     if (this.tab === "live" || this.tab === "triggers") this.renderPanel();
   }
 
-  private async toggleFrigate(): Promise<void> {
+  private async setFrigateMode(enabled: boolean, autoSleepMin?: number): Promise<void> {
     const cam = this.frigate?.cam;
     if (!cam) return;
-    const next = !cam.enabled;
     const msg = this.host.querySelector('[data-st="frigate-msg"]');
-    say(msg, next ? "Activation IA Frigate…" : "Mise en veille IA…");
-    const r = await send<{ ok: boolean; enabled: boolean }>("PUT", homeApi(S.homeId, `/frigate/camera/${encodeURIComponent(cam.frigate_name)}`), { enabled: next });
+    say(msg, enabled ? "Activation IA Frigate…" : "Mise en veille IA…");
+    const r = await send<{ ok: boolean; enabled: boolean; auto_sleep_in_sec?: number | null }>(
+      "PUT",
+      homeApi(S.homeId, `/frigate/camera/${encodeURIComponent(cam.frigate_name)}`),
+      { enabled, auto_sleep_min: autoSleepMin ?? 0 },
+    );
     if (!r.ok) return say(msg, r.error ?? "Échec Frigate", "err");
-    cam.enabled = next;
-    if (!next) { cam.camera_fps = 0; cam.detection_fps = 0; }
+    cam.enabled = enabled;
+    cam.auto_sleep_in_sec = r.data?.auto_sleep_in_sec ?? null;
+    if (!enabled) { cam.camera_fps = 0; cam.detection_fps = 0; }
     this.renderPanel();
-    say(this.host.querySelector('[data-st="frigate-msg"]'), next ? "Frigate IA activée ✓ (flux en reprise ~5 s)" : "Frigate IA en veille · batterie préservée ✓", "ok");
+    const okMsg = !enabled
+      ? "Frigate IA en veille · 0 % batterie ✓"
+      : autoSleepMin ? `Frigate IA active (${autoSleepMin} min éco) ✓` : "Frigate IA active (continu 24h/24) ✓";
+    say(this.host.querySelector('[data-st="frigate-msg"]'), okMsg, "ok");
     window.setTimeout(() => void this.loadFrigate(), 6000);
   }
 
@@ -150,24 +162,30 @@ export class CameraStudio {
     const c = f.cam;
     const edit = canManage();
     const ms = f.inference_ms != null ? `${Math.round(f.inference_ms)} ms` : "CPU";
+    const sleepTxt = c.enabled && c.auto_sleep_in_sec != null && c.auto_sleep_in_sec > 0
+      ? ` · veille auto ${Math.ceil(c.auto_sleep_in_sec / 60)} min`
+      : c.enabled ? " · continu" : "";
     const statusTxt = c.enabled
-      ? (c.camera_fps > 0 ? `Active · ${c.camera_fps.toFixed(1)} fps · ${ms}` : "Démarrage du flux…")
-      : "En veille · batterie éco";
+      ? (c.camera_fps > 0 ? `Active · ${c.camera_fps.toFixed(1)} fps · ${ms}${sleepTxt}` : `Démarrage…${sleepTxt}`)
+      : "En veille · 0 % batterie";
+    const btns = edit ? (c.enabled
+      ? `<button type="button" class="btn sm" data-stact="frigate-off">Mettre en veille</button>`
+      : `<button type="button" class="btn sm pri" data-stact="frigate-eco">Activer 30 min (éco)</button><button type="button" class="btn sm" data-stact="frigate-24h">Continu 24h</button>`) : "";
     if (compact) {
       return `<div class="cs-mini-card">
-        <span class="cap">IA locale Frigate</span>
+        <span class="cap">IA locale Frigate (YOLOX)</span>
         <b style="color:${c.enabled ? "var(--ok)" : "var(--muted)"}">${esc(statusTxt)}</b>
-        <small>${c.enabled ? "Détection personnes, véhicules & animaux + photo encadrée" : "Aucune analyse continue — zéro conso batterie"}</small>
-        ${edit ? `<div style="margin-top:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap"><button type="button" class="btn sm${c.enabled ? "" : " pri"}" data-stact="toggle-frigate">${c.enabled ? "Mettre en veille" : "Activer Frigate IA"}</button><span class="msg" data-st="frigate-msg"></span></div>` : ""}
+        <small>${c.enabled ? "Personnes, véhicules & animaux + capture encadrée" : "Aucune analyse continue — batterie préservée"}</small>
+        ${edit ? `<div style="margin-top:8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">${btns}<span class="msg" data-st="frigate-msg"></span></div>` : ""}
       </div>`;
     }
     return `<div class="cs-tcard" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap">
       <div>
-        <div class="cap" style="margin-bottom:4px">Moteur IA local · Frigate NVR</div>
+        <div class="cap" style="margin-bottom:4px">Moteur IA local · Frigate NVR (YOLOX-s 640px)</div>
         <b style="color:${c.enabled ? "var(--ok)" : "var(--muted)"}">${esc(statusTxt)}</b>
-        <div class="fl-hint" style="margin-top:3px">Analyse vidéo 100 % locale sur votre serveur (personnes, véhicules, animaux + capture encadrée). Sur caméra sur batterie, mettez en veille hors surveillance pour économiser la batterie.</div>
+        <div class="fl-hint" style="margin-top:3px">En mode <b>30 min (éco)</b>, l’IA se met automatiquement en veille pour ne jamais vider une caméra sur batterie. Utilisez <b>Continu 24h</b> uniquement sur secteur ou panneau solaire.</div>
       </div>
-      ${edit ? `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><span class="msg" data-st="frigate-msg"></span><button type="button" class="btn sm${c.enabled ? "" : " pri"}" data-stact="toggle-frigate">${c.enabled ? "Mettre en veille IA" : "Activer Frigate IA"}</button></div>` : ""}
+      ${edit ? `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span class="msg" data-st="frigate-msg"></span>${btns}</div>` : ""}
     </div>`;
   }
 
@@ -443,7 +461,9 @@ export class CameraStudio {
       else void vp?.requestFullscreen?.();
     } else if (act === "save-cfg") void this.saveConfig();
     else if (act === "test-trig") void this.testTrigger();
-    else if (act === "toggle-frigate") void this.toggleFrigate();
+    else if (act === "frigate-off") void this.setFrigateMode(false);
+    else if (act === "frigate-eco") void this.setFrigateMode(true, 30);
+    else if (act === "frigate-24h") void this.setFrigateMode(true, 0);
   };
 
   private onInput = (e: Event) => {

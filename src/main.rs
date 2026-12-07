@@ -471,6 +471,7 @@ async fn main() {
         .route("/api/homes/{id}/ha/translations/{handler}", get(api_home_ha_translations))
         .route("/api/homes/{id}/ha/flow/{flow_id}", get(api_home_ha_flow_poll).post(api_home_ha_flow_submit).delete(api_home_ha_flow_abort))
         .route("/api/homes/{id}/ha/integrations/{entry_id}", delete(api_home_ha_delete_integration))
+        .route("/api/homes/{id}/ha/integrations/{entry_id}/reload", post(api_home_ha_reload_integration))
         .route("/api/homes/{id}/ha/import/preview", post(api_home_ha_import_preview).layer(DefaultBodyLimit::max(64 * 1024 * 1024)))
         .route("/api/homes/{id}/ha/import/apply", post(api_home_ha_import_apply).layer(DefaultBodyLimit::max(16 * 1024 * 1024)))
         .route("/auth/external/callback", get(api_ha_oauth_callback))
@@ -1458,6 +1459,30 @@ async fn api_home_ha_flow_abort(
         ha::abort_flow(&st.http, &url, &tok, &flow_id).await;
     }
     StatusCode::NO_CONTENT
+}
+
+async fn api_home_ha_reload_integration(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, entry_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if !homes::can_manage(&role) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner ou admin requis."}))));
+    }
+    let h = st.db.get_home(&id).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Maison introuvable."})))
+    })?;
+    let owned = st.db.list_home_integrations(&id).iter().any(|i| i.entry_id == entry_id);
+    if !owned {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Intégration non rattachée à cette maison."}))));
+    }
+    let (url, tok, _) = resolve_home_ha(&st, &h).await;
+    ha::reload_entry(&st.http, &url, &tok, &entry_id)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": e}))))?;
+    Ok(Json(serde_json::json!({ "ok": true, "entry_id": entry_id })))
 }
 
 async fn api_home_ha_delete_integration(
@@ -2474,10 +2499,10 @@ async fn api_home_frigate_camera_toggle(
     if mapped_home != id {
         return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Caméra Frigate non rattachée à cette maison."}))));
     }
-    frigate::set_camera_enabled(&st.http, &name, req.enabled)
+    frigate::set_camera_enabled(&st.http, &name, req.enabled, req.auto_sleep_min)
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": e}))))?;
-    Ok(Json(serde_json::json!({ "ok": true, "camera": name, "enabled": req.enabled })))
+    Ok(Json(serde_json::json!({ "ok": true, "camera": name, "enabled": req.enabled, "auto_sleep_in_sec": frigate::remaining_sleep_sec(&name) })))
 }
 
 async fn api_home_camera_config_test(

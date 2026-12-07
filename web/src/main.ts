@@ -1,4 +1,4 @@
-/* Entry: shell, hash routing (#section[/tab]), live telemetry stream, one mounted page at a time. */
+/* Entry: shell, hash routing (#section[/tab]), resilient SSE stream, one mounted page at a time. */
 import "@fontsource-variable/geist";
 import "@fontsource-variable/geist-mono";
 import "./style.css";
@@ -28,19 +28,27 @@ const shell = new Shell(document.getElementById("app")!);
 let page: Page | null = null;
 let mountedFor = "";
 let stream: EventSource | null = null;
+let retryTimer: number | null = null;
+let hideTimer: number | null = null;
 
 const contextKey = () => `${S.homeId}:${isPrimary()}`;
 
 function mount(section: Section): void {
-  page?.unmount();
+  try { page?.unmount(); } catch (e) { console.error("unmount error:", e); }
+  page = null;
   S.section = section;
   const root = document.getElementById("page")!;
   root.innerHTML = "";
-  page = PAGES[section]();
-  mountedFor = contextKey();
-  page.mount(root);
+  try {
+    page = PAGES[section]();
+    mountedFor = contextKey();
+    page.mount(root);
+  } catch (e) {
+    console.error("mount error:", section, e);
+    root.innerHTML = `<div class="page"><div class="zone"><span class="cap">Erreur d’affichage</span><p class="s" style="margin-top:8px">Rechargez la page ou changez d’onglet.</p></div></div>`;
+  }
   shell.setSection(section);
-  if (section === "cameras") loadCameras();
+  if (section === "cameras") void loadCameras();
 }
 
 function route(): void {
@@ -51,8 +59,8 @@ function route(): void {
   window.scrollTo(0, 0);
 }
 
-let hideTimer: number | null = null;
 function disconnect(): void {
+  if (retryTimer != null) { window.clearTimeout(retryTimer); retryTimer = null; }
   if (!stream) return;
   stream.close();
   stream = null;
@@ -60,10 +68,12 @@ function disconnect(): void {
 
 function connect(): void {
   if (stream || document.hidden) return;
+  if (retryTimer != null) { window.clearTimeout(retryTimer); retryTimer = null; }
   S.sse = "connecting";
   emit("sse");
-  stream = new EventSource("/api/stream");
-  stream.addEventListener("telemetry", (ev) => {
+  const es = new EventSource("/api/stream");
+  stream = es;
+  es.addEventListener("telemetry", (ev) => {
     let snap: TelemetrySnapshot;
     try {
       snap = JSON.parse((ev as MessageEvent<string>).data) as TelemetrySnapshot;
@@ -78,23 +88,49 @@ function connect(): void {
     }
     emit("snap");
   });
-  stream.onerror = () => {
+  es.onerror = () => {
+    // Close cleanly and backoff 5s instead of letting the browser hammer /api/stream
+    if (stream === es) {
+      es.close();
+      stream = null;
+    }
     S.sse = "reconnecting";
     emit("sse");
+    if (!document.hidden && retryTimer == null) {
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        if (!document.hidden && (!S.homesLoaded || hasPrimaryAccess())) connect();
+      }, 5_000);
+    }
   };
 }
 
 subscribe((t) => {
-  shell.update(t);
-  /* Another home, or the home list changed what the current one is: rebuild the page for it. */
-  if ((t === "home" || t === "homes") && page && contextKey() !== mountedFor) return mount(S.section);
-  page?.update(t);
+  try { shell.update(t); } catch (e) { console.error("shell update:", e); }
+  if ((t === "home" || t === "homes") && page && contextKey() !== mountedFor) {
+    mount(S.section);
+    return;
+  }
+  try { page?.update(t); } catch (e) { console.error("page update:", e); }
+});
+
+// Always close SSE & active page sockets immediately on refresh/navigation
+window.addEventListener("pagehide", () => {
+  disconnect();
+  try { page?.unmount(); } catch {}
 });
 
 async function start(): Promise<void> {
   const qs = new URLSearchParams(location.search);
   const wantHome = qs.get("home");
-  if (wantHome) { S.homeId = wantHome; localStorage.setItem("dari_home", wantHome); }
+  if (wantHome) {
+    S.homeId = wantHome;
+    localStorage.setItem("maison_home_id", wantHome);
+  }
+  // Register routing IMMEDIATELY so links and refresh NEVER deadlock on slow API calls
+  window.addEventListener("hashchange", route);
+  route();
+
   await loadHomes();
   shell.update("homes");
   if (!S.homesLoaded || hasPrimaryAccess()) {
@@ -102,18 +138,17 @@ async function start(): Promise<void> {
     if (first) {
       S.snap = first;
       if (first.user_email !== undefined) S.userEmail = first.user_email;
+      emit("snap");
     }
     connect();
   }
-  window.addEventListener("hashchange", route);
-  route();
-  if (S.snap) emit("snap");
-  loadHa();
-  loadWeather();
-  loadTariffs();
-  loadMembers();
-  loadPlacements();
-  loadNotifs();
+  void loadHa();
+  void loadWeather();
+  void loadTariffs();
+  void loadMembers();
+  void loadPlacements();
+  void loadNotifs();
+
   window.setInterval(() => { if (!document.hidden) void loadNotifs(); }, 15_000);
   document.addEventListener("visibilitychange", () => {
     if (!hasPrimaryAccess() && S.homesLoaded) return;
@@ -132,4 +167,4 @@ async function start(): Promise<void> {
   if (invTok) void shell.openInvite(invTok);
 }
 
-start();
+void start();
