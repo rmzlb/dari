@@ -159,6 +159,7 @@ export class CamerasPage implements Page {
   private modes: Record<string, Mode> = {};
   private pausedRtc: Record<string, boolean> = {};
   private rtcSessions = new Map<string, RtcHandle>();
+  private hideTimer: number | null = null;
   private timers: number[] = [];
   private scan: LanScanResponse | null = null;
   private drawn = "";
@@ -204,6 +205,7 @@ export class CamerasPage implements Page {
   }
 
   unmount(): void {
+    if (this.hideTimer != null) { window.clearTimeout(this.hideTimer); this.hideTimer = null; }
     this.stopAllRtc();
     this.timers.forEach(clearInterval);
     this.timers = [];
@@ -218,13 +220,22 @@ export class CamerasPage implements Page {
 
   private onVisibility = () => {
     if (document.hidden) {
-      // Immediately tear down all WebRTC sessions so HA closes Google Nest streams when tab is backgrounded
-      this.stopAllRtc();
-      this.root.querySelectorAll<HTMLElement>("[data-rtc-status]").forEach((el) => {
-        el.textContent = "En pause (onglet masqué)";
-      });
+      if (this.hideTimer != null) window.clearTimeout(this.hideTimer);
+      this.hideTimer = window.setTimeout(() => {
+        this.hideTimer = null;
+        if (!document.hidden) return;
+        this.stopAllRtc();
+        this.root.querySelectorAll<HTMLElement>("[data-rtc-status]").forEach((el) => {
+          el.textContent = "En pause (onglet masqué)";
+        });
+      }, 15_000);
     } else {
-      this.startActiveRtc();
+      if (this.hideTimer != null) { window.clearTimeout(this.hideTimer); this.hideTimer = null; }
+      for (const c of this.haCams()) {
+        if (!this.pausedRtc[c.entity_id] && !this.rtcSessions.has(c.entity_id)) {
+          this.startOneRtc(c.entity_id);
+        }
+      }
     }
   };
 
@@ -266,9 +277,16 @@ export class CamerasPage implements Page {
           img.hidden = false;
           if (img.dataset.snap) img.src = `${img.dataset.snap}?t=${Date.now()}`;
         }
+        const btn = card.querySelector<HTMLButtonElement>(`[data-rtc-toggle="${CSS.escape(entityId)}"]`);
+        if (btn && !this.pausedRtc[entityId]) {
+          this.pausedRtc[entityId] = true;
+          btn.textContent = "Réessayer";
+        }
         if (st) {
           const d = detail ?? "";
-          st.textContent = /not available for streaming/i.test(d)
+          st.textContent = /429|Too Many Requests|RESOURCE_EXHAUSTED/i.test(d)
+            ? "Quota Google Nest (max 5 flux/min) — cliquez Réessayer dans ~60 s"
+            : /not available for streaming/i.test(d)
             ? "Caméra hors ligne ou flux désactivé dans Google Home"
             : d ? `Indisponible · ${d.slice(0, 60)}` : "Home Assistant · photo / 10 s";
         }
@@ -309,6 +327,7 @@ export class CamerasPage implements Page {
     this.pt?.setItems([...local.map((c) => ({ key: c.id, label: c.name, tone: c.enabled ? "on" as const : "off" as const })), ...ha.map((c) => ({ key: c.entity_id, label: c.name, tone: "on" as const }))]);
     this.syncPins();
     /* Re-render the grid only when the set of streams changes, so playing videos are not restarted. */
+    if (!S.homesLoaded && ha.length) return;
     const key = JSON.stringify([S.homeId, local.map((c) => [c.id, this.modes[c.id] ?? "mp4"]), ha.map((c) => c.entity_id), canManagePrimary(), canManage()]);
     if (key === this.drawn) return;
     this.drawn = key;
