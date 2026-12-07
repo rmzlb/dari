@@ -156,6 +156,7 @@ export class HaFlow {
   private tr: Record<string, unknown> = {};
   private pollTimer: number | null = null;
   private stepNum = 0;
+  private renderedSig = "";
 
   constructor(private homeId: string, private onDone: () => void) {
     this.dlg = document.createElement("dialog");
@@ -191,6 +192,7 @@ export class HaFlow {
     this.title = title;
     this.tr = {};
     this.stepNum = 0;
+    this.renderedSig = "";
     this.paint(title, '<div class="fl-load"><span class="fl-spin"></span><span>Préparation de l’assistant Home Assistant…</span></div>', "");
     if (!this.dlg.open) this.dlg.showModal();
 
@@ -213,6 +215,7 @@ export class HaFlow {
 
   private renderStep(step: FlowStep): void {
     this.clearPoll();
+    this.renderedSig = `${step.type}|${step.step_id ?? ""}|${step.url ?? ""}|${step.progress_action ?? ""}`;
     const sid = step.step_id ?? "user";
     const stepTitle = this.t(`step.${sid}.title`) ?? this.title;
     const rawDesc = this.t(`step.${sid}.description`);
@@ -272,7 +275,17 @@ export class HaFlow {
         `${descHtml || '<p class="fl-desc">Ce fabricant utilise une authentification OAuth sécurisée. Autorisez l’accès dans le nouvel onglet : Dari détectera automatiquement la validation.</p>'}
          <a class="btn pri fl-ext" href="${esc(url)}" target="_blank" rel="noopener">Ouvrir la connexion ${esc(this.title)} ↗</a>
          <p class="fl-hint" style="margin-top:6px">Sur la page <b>my.home-assistant.io</b> juste après l’accord, vérifiez que l’URL de votre instance est bien <code class="fl-code">${esc(origin)}</code> (icône crayon ✎) puis cliquez sur <b>Ouvrir le lien</b>.</p>
-         <div class="fl-load" style="margin-top:4px"><span class="fl-spin"></span><span>En attente du retour OAuth…</span></div>`,
+         <div class="fl-load" style="margin-top:4px"><span class="fl-spin"></span><span>En attente du retour OAuth…</span></div>
+         <details class="fl-exp" style="margin-top:6px">
+           <summary>Redirection bloquée ? Coller l’URL de retour ici</summary>
+           <div class="fl-fields">
+             <label class="fl-fld"><span>Copiez l’URL de la page Google / my.home-assistant.io (contenant <code>?code=...</code>)</span>
+               <input type="text" data-fl-cb-url placeholder="https://my.home-assistant.io/redirect/oauth?code=..." autocomplete="off" spellcheck="false" />
+             </label>
+             <button type="button" class="btn sm pri" data-fl-cb-send>Valider le retour OAuth</button>
+             <span class="fl-hint" data-fl-cb-msg></span>
+           </div>
+         </details>`,
         '<button type="button" class="btn" data-fl-close>Annuler</button>',
       );
       this.schedulePoll();
@@ -526,15 +539,54 @@ export class HaFlow {
     this.renderStep(start.data);
   }
 
+
+  private async submitManualCallback(btn: HTMLButtonElement): Promise<void> {
+    const inp = this.dlg.querySelector<HTMLInputElement>("[data-fl-cb-url]");
+    const msg = this.dlg.querySelector<HTMLElement>("[data-fl-cb-msg]");
+    const raw = inp?.value.trim() || "";
+    let qs = "";
+    try {
+      const u = new URL(raw);
+      qs = u.search.replace(/^\?/, "");
+    } catch {
+      qs = raw.replace(/^\?/, "");
+    }
+    if (!qs.includes("state=") || (!qs.includes("code=") && !qs.includes("error="))) {
+      if (msg) msg.textContent = "URL incomplète : elle doit contenir code=... et state=...";
+      return;
+    }
+    btn.disabled = true;
+    if (msg) msg.textContent = "Transmission à Home Assistant…";
+    const r = await fetch(`/auth/external/callback?${qs}`);
+    btn.disabled = false;
+    if (!r.ok) {
+      if (msg) msg.textContent = `Erreur HTTP ${r.status}`;
+      return;
+    }
+    if (msg) msg.textContent = "Code transmis ✓ — finalisation…";
+    if (this.flowId) {
+      const d = await getJSON<FlowStep>(homeApi(this.homeId, `/ha/flow/${encodeURIComponent(this.flowId)}`));
+      if (d && d.type) this.renderStep(d);
+    }
+  }
+
   private schedulePoll(): void {
     this.clearPoll();
     if (!this.flowId) return;
     this.pollTimer = window.setTimeout(async () => {
       if (!this.flowId || !this.dlg.open) return;
       const d = await getJSON<FlowStep>(homeApi(this.homeId, `/ha/flow/${encodeURIComponent(this.flowId)}`));
-      if (d && d.type) this.renderStep(d);
-      else this.schedulePoll();
-    }, 1500);
+      if (d && d.type) {
+        const sig = `${d.type}|${d.step_id ?? ""}|${d.url ?? ""}|${d.progress_action ?? ""}`;
+        if ((d.type === "external" || d.type === "progress" || d.type === "show_progress") && sig === this.renderedSig) {
+          this.schedulePoll();
+          return;
+        }
+        this.renderStep(d);
+      } else {
+        this.schedulePoll();
+      }
+    }, 1800);
   }
 
   private paint(stepTitle: string, body: string, foot: string): void {
@@ -584,6 +636,11 @@ export class HaFlow {
     if (menuBtn && this.flowId) {
       menuBtn.disabled = true;
       void this.submit({ next_step_id: menuBtn.dataset.flMenu! }, menuBtn);
+      return;
+    }
+    const cbBtn = t.closest<HTMLButtonElement>("[data-fl-cb-send]");
+    if (cbBtn) {
+      void this.submitManualCallback(cbBtn);
       return;
     }
     const credBtn = t.closest<HTMLButtonElement>("[data-fl-cred-submit]");

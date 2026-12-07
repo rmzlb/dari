@@ -278,6 +278,7 @@ async fn main() {
         .route("/api/homes/{id}/ha/import/preview", post(api_home_ha_import_preview).layer(DefaultBodyLimit::max(64 * 1024 * 1024)))
         .route("/api/homes/{id}/ha/import/apply", post(api_home_ha_import_apply).layer(DefaultBodyLimit::max(16 * 1024 * 1024)))
         .route("/auth/external/callback", get(api_ha_oauth_callback))
+        .route("/_my_redirect/oauth", get(api_ha_oauth_callback))
         .route("/api/homes/{id}/members", get(api_list_home_members).post(api_add_home_member))
         .route("/api/homes/{id}/members/{email}", axum::routing::put(api_update_home_member).delete(api_remove_home_member))
         .route("/api/homes/{id}/invites", post(api_create_invite))
