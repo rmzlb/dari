@@ -319,7 +319,9 @@ export class CamerasPage implements Page {
     const video = (this.studio?.entityId === entityId ? this.studio.getStageSlot()?.querySelector<HTMLVideoElement>("video") : null) ?? card.querySelector<HTMLVideoElement>("video");
     const img = card.querySelector<HTMLImageElement>("img");
     const st = card.querySelector<HTMLElement>("[data-rtc-status]");
+    const wake = card.querySelector<HTMLElement>("[data-rtc-wake]");
     if (!video) return;
+    if (wake) wake.hidden = false;
 
     video.hidden = false;
     if (img) img.hidden = true;
@@ -328,11 +330,13 @@ export class CamerasPage implements Page {
         if (st) st.textContent = "Connexion WebRTC…";
         if (this.studio?.entityId === entityId) this.studio.setLiveStatus("Connexion WebRTC…");
       } else if (state === "live") {
+        if (wake) wake.hidden = true;
         if (st) st.textContent = "En direct · WebRTC";
         if (this.studio?.entityId === entityId) this.studio.setLiveStatus("En direct · WebRTC");
         video.hidden = false;
         if (img) img.hidden = true;
       } else {
+        if (wake) wake.hidden = true;
         video.hidden = true;
         if (img) {
           img.hidden = false;
@@ -423,6 +427,7 @@ export class CamerasPage implements Page {
           <div class="cam-v">
             <video autoplay muted playsinline controls${paused ? " hidden" : ""}></video>
             <img alt="${esc(c.name)}" data-snap="${esc(url)}" src="${esc(url)}?t=${t}"${paused ? "" : " hidden"} />
+            <div class="cam-wake" data-rtc-wake${paused ? " hidden" : ""}><span class="fl-spin"></span><span>Réveil caméra WebRTC…</span></div>
           </div>
           <figcaption>
             <span><b>${esc(c.name)}</b><small data-rtc-status>${paused ? "En pause · éco" : "Connexion WebRTC…"}</small></span>
@@ -567,6 +572,15 @@ export class CamerasPage implements Page {
       return true;
     });
     this.lbFiltered = filtered;
+    // Set latest archived event image as poster for each camera video (instant visual preview during battery wakeup!)
+    const seenPoster = new Set<string>();
+    for (const it of this.evItems) {
+      if (it.has_image && it.entity_id && !seenPoster.has(it.entity_id)) {
+        seenPoster.add(it.entity_id);
+        const v = this.root.querySelector<HTMLVideoElement>(`[data-ha-cam="${CSS.escape(it.entity_id)}"] video`);
+        if (v && !v.poster) v.poster = homeApi(S.homeId, `/notifications/${it.id}/image`);
+      }
+    }
     if (sub) {
       sub.textContent = `${filtered.length} événement${filtered.length > 1 ? "s" : ""} · conservation 90 jours sur ${activeHome()?.name ?? "cette maison"}`;
     }
@@ -718,6 +732,8 @@ export class CamerasPage implements Page {
         this.stopRtc(eid);
         const v = card?.querySelector<HTMLVideoElement>("video");
         const img = card?.querySelector<HTMLImageElement>("img");
+        const wk = card?.querySelector<HTMLElement>("[data-rtc-wake]");
+        if (wk) wk.hidden = true;
         if (v) v.hidden = true;
         if (img) img.hidden = false;
         if (st) st.textContent = "En pause · éco";

@@ -812,3 +812,6 @@ details.zone > :not(summary) { padding: 0 16px 16px; }
 .cs-trig-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
 .cs-tcard { padding: 14px 16px; border-radius: 12px; border: 1px solid var(--zline); background: var(--bg); display: flex; flex-direction: column; gap: 10px; }
 .cs-time-row { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+
+.cam-v { position: relative; }
+.cam-wake { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 10px; background: rgba(12,12,13,0.62); backdrop-filter: blur(4px); color: var(--ink2); font-size: 12.5px; pointer-events: none; z-index: 2; }
