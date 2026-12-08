@@ -52,7 +52,7 @@ function mount(section: Section): void {
 }
 
 function route(): void {
-  const want = location.hash.slice(1).split("/")[0] as Section;
+  const want = location.hash.slice(1).split("?")[0].split("/")[0] as Section;
   const section = SECTIONS.includes(want) ? want : "energy";
   if (page && section === S.section) return;
   mount(section);

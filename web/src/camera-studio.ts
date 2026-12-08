@@ -19,17 +19,31 @@ export interface CameraZone {
   active: boolean;
 }
 
+export interface ScheduleWindow {
+  start: string;
+  end: string;
+  days: number[];
+}
+
 export interface CameraConfig {
   entity_id: string;
   home_id: string;
   enabled: boolean;
   notify_person: boolean;
+  notify_animal?: boolean;
+  notify_vehicle?: boolean;
   notify_motion: boolean;
   notify_sound: boolean;
   save_snapshots: boolean;
+  min_confidence?: number;
+  show_bbox?: boolean;
   schedule_enabled: boolean;
   schedule_start: string;
   schedule_end: string;
+  schedule_days?: number[];
+  schedule_windows?: ScheduleWindow[];
+  pre_roll_sec?: number;
+  post_roll_sec?: number;
   cooldown_sec: number;
   webhook_url: string;
   ha_action_entity: string;
@@ -104,6 +118,9 @@ export class CameraStudio {
   private onEventCreated?: () => void;
   private snapBusy = false;
   private snapNote = "";
+  private replayItem: NotificationItem | null = null;
+  private tlHours = 24;
+  private onConfigSaved?: (cfg: CameraConfig) => void;
 
   constructor(
     private host: HTMLElement,
@@ -112,7 +129,7 @@ export class CameraStudio {
     private getVideoEl: () => HTMLVideoElement | null,
     private getPc: () => RTCPeerConnection | null,
     private onRequestRtc: (paused: boolean) => void,
-    opts?: { supportsWebrtc?: boolean; supportsBlinkLive?: boolean; online?: boolean | null; brand?: string | null; onBack?: () => void; onEventCreated?: () => void },
+    opts?: { supportsWebrtc?: boolean; supportsBlinkLive?: boolean; online?: boolean | null; brand?: string | null; onBack?: () => void; onEventCreated?: () => void; onConfigSaved?: (cfg: CameraConfig) => void },
   ) {
     this.blinkLive = Boolean(opts?.supportsBlinkLive);
     this.camOnline = opts?.online !== false;
@@ -120,6 +137,7 @@ export class CameraStudio {
     this.brand = opts?.brand || "";
     this.onBack = opts?.onBack;
     this.onEventCreated = opts?.onEventCreated;
+    this.onConfigSaved = opts?.onConfigSaved;
     host.addEventListener("click", this.onClick);
     host.addEventListener("dblclick", this.onDblClick);
     host.addEventListener("input", this.onInput);
@@ -129,6 +147,7 @@ export class CameraStudio {
     window.addEventListener("pointermove", this.onPointerMove);
     window.addEventListener("pointerup", this.onPointerUp);
     document.addEventListener("fullscreenchange", this.onFsChange);
+    document.addEventListener("keydown", this.onStudioKey);
     this.renderShell();
     void this.loadConfig();
     void this.loadCamEvents();
@@ -148,6 +167,7 @@ export class CameraStudio {
     window.removeEventListener("pointermove", this.onPointerMove);
     window.removeEventListener("pointerup", this.onPointerUp);
     document.removeEventListener("fullscreenchange", this.onFsChange);
+    document.removeEventListener("keydown", this.onStudioKey);
     if (this.frigateTimer != null) { clearInterval(this.frigateTimer); this.frigateTimer = null; }
     this.stopBlinkLive();
     if (this.statsTimer != null) { clearInterval(this.statsTimer); this.statsTimer = null; }
@@ -196,9 +216,119 @@ export class CameraStudio {
     if (el) el.textContent = txt;
   }
 
+  public reloadEvents(): void {
+    void this.loadCamEvents();
+  }
+
+  private onStudioKey = (e: KeyboardEvent) => {
+    if ((e.target as HTMLElement)?.closest("input,select,textarea,dialog")) return;
+    if (e.key.toLowerCase() === "l" && this.replayItem) {
+      e.preventDefault();
+      this.exitReplay();
+    }
+  };
+
+  public enterReplay(it: NotificationItem): void {
+    this.replayItem = it;
+    const layer = this.host.querySelector<HTMLElement>('[data-st="replay-layer"]');
+    if (!layer) return;
+    const bust = Date.now();
+    const imgUrl = it.has_image ? `${homeApi(S.homeId, `/notifications/${it.id}/image`)}?v=${bust}` : "";
+    const vidUrl = it.has_video ? `${homeApi(S.homeId, `/notifications/${it.id}/video`)}?v=${bust}` : "";
+    const dt = new Date(it.ts * 1000).toLocaleString("fr-FR", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    layer.hidden = false;
+    layer.innerHTML = `
+      ${vidUrl
+        ? `<video class="cs-replay-media" controls autoplay muted playsinline loop${imgUrl ? ` poster="${esc(imgUrl)}"` : ""} src="${esc(vidUrl)}"></video>`
+        : imgUrl
+        ? `<img class="cs-replay-media" src="${esc(imgUrl)}" alt="" />`
+        : `<div class="cam-ph">${ic("cam", 24)}<span>Capture indisponible</span></div>`}
+      <div class="cs-replay-bar">
+        <span class="cs-replay-tag">REPLAY · ${esc(it.title)} · ${esc(dt)}</span>
+        <div style="display:flex;gap:6px;align-items:center">
+          ${vidUrl && imgUrl ? `<a class="cs-hbtn" href="${esc(vidUrl)}" download="dari-${it.id}.mp4">MP4</a><a class="cs-hbtn" href="${esc(imgUrl)}" download="dari-${it.id}.jpg">Photo</a>` : vidUrl ? `<a class="cs-hbtn" href="${esc(vidUrl)}" download="dari-${it.id}.mp4">MP4</a>` : imgUrl ? `<a class="cs-hbtn" href="${esc(imgUrl)}" download="dari-${it.id}.jpg">Photo</a>` : ""}
+          <button type="button" class="cs-live-back" data-stact="exit-replay"><i></i>Direct <kbd>L</kbd></button>
+        </div>
+      </div>`;
+    this.renderTimeline();
+  }
+
+  public exitReplay(): void {
+    this.replayItem = null;
+    const layer = this.host.querySelector<HTMLElement>('[data-st="replay-layer"]');
+    if (layer) {
+      const rv = layer.querySelector("video");
+      if (rv) { rv.pause(); rv.removeAttribute("src"); rv.load(); }
+      layer.hidden = true;
+      layer.innerHTML = "";
+    }
+    this.renderTimeline();
+  }
+
+  private renderTimeline(): void {
+    const host = this.host.querySelector<HTMLElement>('[data-st="timeline"]');
+    if (!host) return;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const spanSec = this.tlHours * 3600;
+    const startSec = nowSec - spanSec;
+    const inRange = this.events.filter((e) => e.ts >= startSec);
+    const ticks = inRange.map((it) => {
+      const pct = Math.max(1.5, Math.min(98.5, ((it.ts - startSec) / spanSec) * 100));
+      const low = it.title.toLowerCase();
+      const cls = low.includes("personne") ? "person" : (low.includes("animal") || low.includes("chien") || low.includes("chat") || low.includes("véhicule") || low.includes("voiture") || low.includes("vélo")) ? "obj" : "mot";
+      const active = this.replayItem?.id === it.id ? " on" : "";
+      const hh = new Date(it.ts * 1000).toLocaleString("fr-FR", { day: this.tlHours > 24 ? "numeric" : undefined, month: this.tlHours > 24 ? "short" : undefined, hour: "2-digit", minute: "2-digit" });
+      return `<button type="button" class="cs-tl-tick ${cls}${active}" style="left:${pct.toFixed(2)}%" data-tl-ev="${it.id}" title="${esc(it.title)} · ${esc(hh)}${it.has_video ? " (vidéo)" : ""}"></button>`;
+    }).join("");
+    const startLbl = this.tlHours === 24 ? "−24 h" : this.tlHours === 168 ? "−7 j" : "−30 j";
+    host.innerHTML = `
+      <div class="cs-tl-top">
+        <span class="cs-tl-lbl">${this.replayItem ? `<b>Replay</b> · ${esc(this.replayItem.title)}` : `<b>Frise Live ↔ Replay</b> · ${inRange.length} événement${inRange.length > 1 ? "s" : ""}`}</span>
+        <div class="cs-tl-r">
+          ${this.replayItem ? `<button type="button" class="cs-live-back sm" data-stact="exit-replay"><i></i>Direct</button>` : `<span class="cs-tl-now"><i></i>DIRECT</span>`}
+          <div class="seg xs">
+            ${[[24, "24h"], [168, "7j"], [720, "30j"]].map(([h, l]) => `<button type="button" data-tlh="${h}" aria-pressed="${this.tlHours === h}">${l}</button>`).join("")}
+          </div>
+        </div>
+      </div>
+      <div class="cs-tl-track">
+        <div class="cs-tl-rail"></div>
+        ${ticks || `<span class="cs-tl-empty">Aucun événement sur la fenêtre</span>`}
+      </div>
+      <div class="cs-tl-axis"><span>${startLbl}</span><span><em class="dot-p"></em>Personne · <em class="dot-o"></em>Animal/Véhicule · <em class="dot-m"></em>Mouvement</span><span>Maintenant</span></div>`;
+  }
+
+  private async saveDashcamClip(): Promise<void> {
+    const btn = this.host.querySelector<HTMLButtonElement>('[data-st="dash-btn"]');
+    if (btn) { btn.disabled = true; btn.textContent = "Sauvegarde…"; }
+    this.setLiveStatus("Export pré-roll −15 s + analyse IA verte…");
+    const r = await send<{ ok: boolean; id?: number; title?: string; has_video?: boolean }>(
+      "POST",
+      homeApi(S.homeId, `/ha/camera/${encodeURIComponent(this.entityId)}/save-clip`),
+      {},
+    );
+    if (btn) { btn.disabled = false; btn.textContent = "● −15 s"; }
+    if (r.ok && r.data) {
+      this.setLiveStatus(`${r.data.title || "Clip sauvegardé"}${r.data.has_video ? " (MP4 + photo)" : " (photo)"} ✓`);
+      void loadNotifs();
+      void this.loadCamEvents();
+      this.onEventCreated?.();
+    } else {
+      this.setLiveStatus(r.error ?? "Impossible de sauvegarder le clip pré-roll");
+    }
+  }
+
   private async loadConfig(): Promise<void> {
     const r = await getJSON<CameraConfig>(homeApi(S.homeId, `/camera-config/${encodeURIComponent(this.entityId)}`));
     if (r) {
+      if (r.notify_animal === undefined) r.notify_animal = true;
+      if (r.notify_vehicle === undefined) r.notify_vehicle = true;
+      if (r.min_confidence === undefined) r.min_confidence = 48;
+      if (r.show_bbox === undefined) r.show_bbox = true;
+      if (!r.schedule_days) r.schedule_days = [1, 2, 3, 4, 5, 6, 7];
+      if (!r.schedule_windows) r.schedule_windows = [];
+      if (r.pre_roll_sec === undefined) r.pre_roll_sec = 10;
+      if (r.post_roll_sec === undefined) r.post_roll_sec = 5;
       this.cfg = r;
       this.renderZoneOverlays();
       this.renderPanel();
@@ -313,6 +443,7 @@ export class CameraStudio {
     const r = await getJSON<NotificationsResponse>(homeApi(S.homeId, `/notifications?category=camera&days=90&limit=300`));
     if (r?.items) {
       this.events = r.items.filter((x) => !x.entity_id || x.entity_id === this.entityId);
+      this.renderTimeline();
       if (this.tab === "events") this.renderPanel();
     }
   }
@@ -344,6 +475,7 @@ export class CameraStudio {
               <div class="cs-vslot" data-st="video-slot"></div>
               <div class="cs-zlayer" data-st="zlayer"></div>
             </div>
+            <div class="cs-replay-layer" data-st="replay-layer" hidden></div>
             <svg width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true">
               <defs>
                 <filter id="dari-sharp-soft"><feConvolveMatrix order="3" kernelMatrix="0 -0.35 0 -0.35 2.4 -0.35 0 -0.35 0" preserveAlpha="true"/></filter>
@@ -371,17 +503,19 @@ export class CameraStudio {
                    <button type="button" class="cs-hbtn" data-stact="mute" data-st="mute-btn" title="Son">Muet</button>
                    <button type="button" class="cs-hbtn" data-stact="pause" data-st="pause-btn">Pause</button>
                    ${this.blinkLive ? `<span class="cs-hsep"></span>
-                   <button type="button" class="cs-hbtn" data-stact="blink-snap" data-st="bsnap-btn" title="Capturer une photo et analyser avec l’IA locale YOLOX-s">↻ Photo + IA</button>
-                   <button type="button" class="cs-hbtn" data-stact="blink-rec" data-st="brec-btn" title="Enregistrer un clip vidéo Blink dans l’historique">● Clip</button>` : ""}`}
+                   <button type="button" class="cs-hbtn cs-hbtn-green" data-stact="dash-clip" data-st="dash-btn" title="Dashcam : archiver immédiatement les 15 dernières secondes + photo encadrée verte">● −15 s</button>
+                   <button type="button" class="cs-hbtn" data-stact="blink-snap" data-st="bsnap-btn" title="Photo fraîche + analyse IA locale YOLOX-s">↻ IA</button>` : ""}`}
               <button type="button" class="cs-hbtn" data-stact="fs" title="Plein écran">⛶</button>
             </div>
           </div>
+          <div class="cs-tl" data-st="timeline"></div>
         </div>
 
         <div class="cs-panel" data-st="panel"></div>
       </div>`;
     if (this.snapshotMode) this.mountSnapshotImg();
     this.applyTransform();
+    this.renderTimeline();
     this.renderPanel();
   }
 
@@ -649,33 +783,64 @@ export class CameraStudio {
       const edit = canManage();
       const ha = activeHa();
       const actEntities = [...(ha?.switches_lights ?? []), ...(ha?.locks ?? [])];
+      const conf = c.min_confidence ?? 48;
+      const days = c.schedule_days ?? [1, 2, 3, 4, 5, 6, 7];
+      const wins = c.schedule_windows ?? [];
+      const dayLabels: [number, string][] = [[1, "L"], [2, "M"], [3, "M"], [4, "J"], [5, "V"], [6, "S"], [7, "D"]];
       panel.innerHTML = `<div class="cs-trig">
         ${this.renderFrigateCard(false)}
         <div class="cs-trig-grid">
           <div class="cs-tcard">
-            <div class="cap" style="margin-bottom:10px">Déclencheurs IA sur cette caméra</div>
-            <label class="fl-chk"><input type="checkbox" data-cf="enabled" ${c.enabled ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Surveillance active</b><small class="fl-hint">Coupe ou active toutes les notifications de cette caméra</small></span></label>
-            <label class="fl-chk"><input type="checkbox" data-cf="notify_person" ${c.notify_person ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Personne détectée</b><small class="fl-hint">Alerte prioritaire (badge rouge)</small></span></label>
-            <label class="fl-chk"><input type="checkbox" data-cf="notify_motion" ${c.notify_motion ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Mouvement</b><small class="fl-hint">Tout mouvement détecté par la caméra</small></span></label>
-            <label class="fl-chk"><input type="checkbox" data-cf="notify_sound" ${c.notify_sound ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Son / Sonnette</b><small class="fl-hint">Bruit inhabituel ou appui sonnette</small></span></label>
-            <label class="fl-chk"><input type="checkbox" data-cf="save_snapshots" ${c.save_snapshots ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Archiver la photo (90 jours)</b><small class="fl-hint">Stockage local sur votre serveur Dari</small></span></label>
-            <div class="cap" style="margin:14px 0 8px">Alimentation & Réveil Frigate IA</div>
-            <label class="fl-fld"><span>Profil de cette caméra</span>
+            <div class="cap" style="margin-bottom:6px">Détection IA & Objets ciblés</div>
+            <label class="fl-chk"><input type="checkbox" data-cf="enabled" ${c.enabled ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Surveillance active</b><small class="fl-hint">Coupe ou active toutes les alertes IA de cette caméra</small></span></label>
+            <label class="fl-chk"><input type="checkbox" data-cf="notify_person" ${c.notify_person ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Personnes</b><small class="fl-hint">Alerte prioritaire avec photo & clip pré-roll</small></span></label>
+            <label class="fl-chk"><input type="checkbox" data-cf="notify_animal" ${c.notify_animal !== false ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Animaux</b><small class="fl-hint">Chiens, chats, oiseaux (YOLOX-s local)</small></span></label>
+            <label class="fl-chk"><input type="checkbox" data-cf="notify_vehicle" ${c.notify_vehicle !== false ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Véhicules</b><small class="fl-hint">Voitures, motos, vélos, camions</small></span></label>
+            <label class="fl-chk"><input type="checkbox" data-cf="notify_motion" ${c.notify_motion ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Mouvement générique</b><small class="fl-hint">Capteur PIR / mouvement natif caméra</small></span></label>
+            <label class="fl-chk"><input type="checkbox" data-cf="notify_sound" ${c.notify_sound ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Son / Sonnette</b><small class="fl-hint">Appui carillon ou bruit inhabituel</small></span></label>
+            <label class="fl-chk"><input type="checkbox" data-cf="show_bbox" ${c.show_bbox !== false ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Encadrement vert IA <span class="cs-gdot"></span></b><small class="fl-hint">Réticule #22c55e + % autour de l’objet déclencheur</small></span></label>
+            <label class="fl-chk"><input type="checkbox" data-cf="save_snapshots" ${c.save_snapshots ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Archiver photo & MP4 (90 jours)</b><small class="fl-hint">100 % local sur ton serveur Dari</small></span></label>
+
+            <div class="cs-slider-row">
+              <div class="cs-slider-hd"><span>Sensibilité IA (seuil min.)</span><b data-st="conf-val">${conf} %</b></div>
+              <input type="range" min="30" max="85" step="1" value="${conf}" data-cf="min_confidence" ${edit ? "" : "disabled"} />
+              <div class="cs-slider-leg"><span>30 % très sensible</span><span>48 % équilibré</span><span>85 % strict</span></div>
+            </div>
+
+            <div class="cap" style="margin:10px 0 4px">Alimentation, Réactivité & Clip vidéo</div>
+            <label class="fl-fld"><span>Profil caméra</span>
               <select data-cf="power_mode" ${edit ? "" : "disabled"}>
-                <option value="battery_pir"${(c.power_mode || "battery_pir") === "battery_pir" ? " selected" : ""}>Batterie · Réveil PIR intelligent (0 % conso au repos)</option>
-                <option value="always_on"${c.power_mode === "always_on" ? " selected" : ""}>Secteur / PoE · Analyse Frigate 24h/24</option>
+                <option value="always_on"${c.power_mode === "always_on" ? " selected" : ""}>Secteur / Filaire · Direct instantané (~0,2 s) + IA continue + pré-roll</option>
+                <option value="battery_pir"${(c.power_mode || "battery_pir") === "battery_pir" ? " selected" : ""}>Batterie · Veille éco + réveil sur mouvement</option>
                 <option value="manual"${c.power_mode === "manual" ? " selected" : ""}>Manuel uniquement</option>
               </select>
             </label>
-            ${(c.power_mode || "battery_pir") === "battery_pir" ? `<div class="cs-time-row" style="margin-top:8px">
-              <label class="fl-fld"><span>Durée d’analyse au réveil</span>
-                <select data-cf="wake_duration_sec" ${edit ? "" : "disabled"}>
-                  ${[[20, "20 s"], [30, "30 s"], [45, "45 s (recommandé)"], [60, "1 min"], [90, "1 min 30"], [120, "2 min"], [180, "3 min"]].map(([v, l]) => `<option value="${v}"${(c.wake_duration_sec || 45) === v ? " selected" : ""}>${l}</option>`).join("")}
+            <div class="cs-time-row" style="margin-top:6px">
+              <label class="fl-fld"><span>Pré-roll vidéo</span>
+                <select data-cf="pre_roll_sec" ${edit ? "" : "disabled"}>
+                  ${[5, 8, 10, 12, 15, 18].map((v) => `<option value="${v}"${(c.pre_roll_sec ?? 10) === v ? " selected" : ""}>−${v} s avant</option>`).join("")}
                 </select>
               </label>
-              <label class="fl-fld" style="grid-column:span 2"><span>Capteur PIR externe HA (optionnel)</span>
+              <label class="fl-fld"><span>Post-roll vidéo</span>
+                <select data-cf="post_roll_sec" ${edit ? "" : "disabled"}>
+                  ${[3, 5, 7, 10].map((v) => `<option value="${v}"${(c.post_roll_sec ?? 5) === v ? " selected" : ""}>+${v} s après</option>`).join("")}
+                </select>
+              </label>
+              <label class="fl-fld"><span>Anti-spam</span>
+                <select data-cf="cooldown_sec" ${edit ? "" : "disabled"}>
+                  ${[[0, "Aucun"], [15, "15 s"], [30, "30 s"], [60, "1 min"], [180, "3 min"], [300, "5 min"], [900, "15 min"]].map(([v, l]) => `<option value="${v}"${c.cooldown_sec === v ? " selected" : ""}>${l}</option>`).join("")}
+                </select>
+              </label>
+            </div>
+            ${(c.power_mode || "battery_pir") === "battery_pir" ? `<div class="cs-time-row" style="margin-top:6px">
+              <label class="fl-fld"><span>Durée réveil</span>
+                <select data-cf="wake_duration_sec" ${edit ? "" : "disabled"}>
+                  ${[[20, "20 s"], [30, "30 s"], [45, "45 s (reco)"], [60, "1 min"], [90, "1m30"], [120, "2 min"]].map(([v, l]) => `<option value="${v}"${(c.wake_duration_sec || 45) === v ? " selected" : ""}>${l}</option>`).join("")}
+                </select>
+              </label>
+              <label class="fl-fld" style="grid-column:span 2"><span>Capteur PIR externe HA</span>
                 <select data-cf="wake_sensor_entity" ${edit ? "" : "disabled"}>
-                  <option value="">Automatique (événement caméra natif Nest / HA)</option>
+                  <option value="">Automatique (événement caméra)</option>
                   ${(ha?.sensors ?? []).filter((x) => x.domain === "binary_sensor").map((s) => `<option value="${esc(s.entity_id)}"${c.wake_sensor_entity === s.entity_id ? " selected" : ""}>${esc(s.name)}</option>`).join("")}
                 </select>
               </label>
@@ -683,24 +848,38 @@ export class CameraStudio {
           </div>
 
           <div class="cs-tcard">
-            <div class="cap" style="margin-bottom:10px">Plage horaire, Cooldown & Actions</div>
-            <label class="fl-chk" style="margin-bottom:10px"><input type="checkbox" data-cf="schedule_enabled" ${c.schedule_enabled ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Uniquement sur plage horaire (Mode Nuit)</b><small class="fl-hint">Heure de Paris · gère le passage de minuit</small></span></label>
-            <div class="cs-time-row">
-              <label class="fl-fld"><span>De</span><input type="time" data-cf="schedule_start" value="${esc(c.schedule_start)}" ${edit ? "" : "disabled"} /></label>
-              <label class="fl-fld"><span>À</span><input type="time" data-cf="schedule_end" value="${esc(c.schedule_end)}" ${edit ? "" : "disabled"} /></label>
-              <label class="fl-fld"><span>Anti-spam</span>
-                <select data-cf="cooldown_sec" ${edit ? "" : "disabled"}>
-                  ${[[0, "Aucun"], [15, "15 s"], [30, "30 s"], [60, "1 min"], [300, "5 min"], [900, "15 min"]].map(([v, l]) => `<option value="${v}"${c.cooldown_sec === v ? " selected" : ""}>${l}</option>`).join("")}
-                </select>
-              </label>
+            <div class="cap" style="margin-bottom:6px">Plages horaires & Automatisations</div>
+            <label class="fl-chk"><input type="checkbox" data-cf="schedule_enabled" ${c.schedule_enabled ? "checked" : ""} ${edit ? "" : "disabled"} /><span><b>Restreindre à des plages horaires</b><small class="fl-hint">Heure de Paris · gère le passage de minuit</small></span></label>
+            ${edit ? `<div class="cs-presets">
+              <button type="button" class="btn xs" data-sched-pre="always">24h/24</button>
+              <button type="button" class="btn xs" data-sched-pre="night">Nuit 22h–07h</button>
+              <button type="button" class="btn xs" data-sched-pre="work">Travail 08h30–18h30</button>
+              <button type="button" class="btn xs" data-sched-pre="evening">Soirée 18h–23h</button>
+            </div>` : ""}
+            <div class="cs-sched-box${c.schedule_enabled ? "" : " dim"}">
+              ${wins.length ? wins.map((w, wi) => `
+                <div class="cs-win-row">
+                  <input type="time" data-win-s="${wi}" value="${esc(w.start)}" ${edit ? "" : "disabled"} />
+                  <span>→</span>
+                  <input type="time" data-win-e="${wi}" value="${esc(w.end)}" ${edit ? "" : "disabled"} />
+                  <div class="cs-days sm">${dayLabels.map(([d, lb]) => `<button type="button" class="cs-day${(w.days?.length ? w.days : [1,2,3,4,5,6,7]).includes(d) ? " on" : ""}" data-win-d="${wi}:${d}" ${edit ? "" : "disabled"}>${lb}</button>`).join("")}</div>
+                  ${edit ? `<button type="button" class="ibtn" data-win-del="${wi}" aria-label="Supprimer">${ic("x", 13)}</button>` : ""}
+                </div>`).join("") : `
+                <div class="cs-time-row" style="grid-template-columns:1fr 1fr">
+                  <label class="fl-fld"><span>De</span><input type="time" data-cf="schedule_start" value="${esc(c.schedule_start)}" ${edit ? "" : "disabled"} /></label>
+                  <label class="fl-fld"><span>À</span><input type="time" data-cf="schedule_end" value="${esc(c.schedule_end)}" ${edit ? "" : "disabled"} /></label>
+                </div>
+                <div class="cs-days" style="margin-top:8px">${dayLabels.map(([d, lb]) => `<button type="button" class="cs-day${days.includes(d) ? " on" : ""}" data-sday="${d}" ${edit ? "" : "disabled"}>${lb}</button>`).join("")}</div>`}
+              ${edit ? `<button type="button" class="btn xs" style="margin-top:8px" data-stact="add-win">${ic("plus", 12)} Ajouter une plage horaire</button>` : ""}
             </div>
-            <label class="fl-fld" style="margin-top:10px"><span>Action Home Assistant automatique (allumer sur détection)</span>
+
+            <label class="fl-fld" style="margin-top:10px"><span>Action Home Assistant automatique (lumière / sirène)</span>
               <select data-cf="ha_action_entity" ${edit ? "" : "disabled"}>
                 <option value="">Aucune action HA</option>
                 ${actEntities.map((e) => `<option value="${esc(e.entity_id)}"${c.ha_action_entity === e.entity_id ? " selected" : ""}>${esc(e.name)} (${esc(e.domain)})</option>`).join("")}
               </select>
             </label>
-            <label class="fl-fld" style="margin-top:10px"><span>Webhook push externe (ntfy.sh, Discord, Slack, Telegram…)</span>
+            <label class="fl-fld" style="margin-top:8px"><span>Webhook push externe (ntfy.sh, Discord, Telegram…)</span>
               <input type="url" data-cf="webhook_url" value="${esc(c.webhook_url)}" placeholder="https://ntfy.sh/mon-topic-prive" autocomplete="off" spellcheck="false" ${edit ? "" : "disabled"} />
             </label>
           </div>
@@ -723,7 +902,7 @@ export class CameraStudio {
       const hhmm = new Date(it.ts * 1000).toLocaleString("fr-FR", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
       const imgUrl = it.has_image ? `${homeApi(S.homeId, `/notifications/${it.id}/image`)}?v=${it.ts}` : "";
       const vtag = it.has_video ? `<span class="sentry-vtag">▶ Vidéo</span>` : "";
-      return `<button type="button" class="sentry-card" data-ev-id="${it.id}">
+      return `<button type="button" class="sentry-card" data-tl-ev="${it.id}">
         ${imgUrl ? `<img src="${esc(imgUrl)}" alt="" loading="lazy" />` : `<div class="sentry-ph">${ic("cam", 22)}</div>`}
         <span class="sentry-badge${it.severity === "alert" ? " alr" : ""}">${esc(it.title)}</span>${vtag}
         <div class="sentry-meta"><b>${esc(it.detail.split("·")[0].trim())}</b><span>${esc(hhmm)}</span></div>
@@ -738,6 +917,7 @@ export class CameraStudio {
     const r = await send<CameraConfig>("PUT", homeApi(S.homeId, `/camera-config/${encodeURIComponent(this.entityId)}`), this.cfg);
     if (!r.ok || !r.data) return say(msg, r.error ?? "Échec", "err");
     this.cfg = r.data;
+    this.onConfigSaved?.(r.data);
     say(msg, "Configuration enregistrée & synchronisée ✓", "ok");
     window.setTimeout(() => void this.loadFrigate(), 1500);
   }
@@ -882,6 +1062,57 @@ export class CameraStudio {
       this.renderPanel();
       return;
     }
+    const tlEv = t.closest<HTMLElement>("[data-tl-ev]");
+    if (tlEv) {
+      const id = Number(tlEv.dataset.tlEv);
+      const it = this.events.find((x) => x.id === id);
+      if (it) this.enterReplay(it);
+      return;
+    }
+    const tlH = t.closest<HTMLButtonElement>("[data-tlh]");
+    if (tlH) {
+      this.tlHours = Number(tlH.dataset.tlh) || 24;
+      this.renderTimeline();
+      return;
+    }
+    const pre = t.closest<HTMLButtonElement>("[data-sched-pre]");
+    if (pre && this.cfg) {
+      const k = pre.dataset.schedPre;
+      this.cfg.schedule_windows = [];
+      if (k === "always") { this.cfg.schedule_enabled = false; }
+      else if (k === "night") { this.cfg.schedule_enabled = true; this.cfg.schedule_start = "22:00"; this.cfg.schedule_end = "07:00"; this.cfg.schedule_days = [1,2,3,4,5,6,7]; }
+      else if (k === "work") { this.cfg.schedule_enabled = true; this.cfg.schedule_start = "08:30"; this.cfg.schedule_end = "18:30"; this.cfg.schedule_days = [1,2,3,4,5]; }
+      else if (k === "evening") { this.cfg.schedule_enabled = true; this.cfg.schedule_start = "18:00"; this.cfg.schedule_end = "23:00"; this.cfg.schedule_days = [1,2,3,4,5,6,7]; }
+      this.renderPanel();
+      return;
+    }
+    const sday = t.closest<HTMLButtonElement>("[data-sday]");
+    if (sday && this.cfg) {
+      const d = Number(sday.dataset.sday);
+      const set = new Set(this.cfg.schedule_days ?? [1,2,3,4,5,6,7]);
+      if (set.has(d)) set.delete(d); else set.add(d);
+      this.cfg.schedule_days = Array.from(set).sort();
+      this.renderPanel();
+      return;
+    }
+    const wind = t.closest<HTMLButtonElement>("[data-win-d]");
+    if (wind && this.cfg?.schedule_windows) {
+      const [wi, d] = wind.dataset.winD!.split(":").map(Number);
+      const w = this.cfg.schedule_windows[wi];
+      if (w) {
+        const set = new Set(w.days?.length ? w.days : [1,2,3,4,5,6,7]);
+        if (set.has(d)) set.delete(d); else set.add(d);
+        w.days = Array.from(set).sort();
+        this.renderPanel();
+      }
+      return;
+    }
+    const wdel = t.closest<HTMLButtonElement>("[data-win-del]");
+    if (wdel && this.cfg?.schedule_windows) {
+      this.cfg.schedule_windows.splice(Number(wdel.dataset.winDel), 1);
+      this.renderPanel();
+      return;
+    }
     const act = t.closest<HTMLElement>("[data-stact]")?.dataset.stact;
     if (!act) return;
     if (act === "back") { this.onBack?.(); return; }
@@ -892,6 +1123,17 @@ export class CameraStudio {
     }
     else if (act === "blink-snap") { void this.triggerBlinkSnap(); return; }
     else if (act === "blink-rec") { void this.triggerBlinkRecord(); return; }
+    else if (act === "dash-clip") { void this.saveDashcamClip(); return; }
+    else if (act === "exit-replay") { this.exitReplay(); return; }
+    else if (act === "add-win" && this.cfg) {
+      this.cfg.schedule_enabled = true;
+      const cur = this.cfg.schedule_windows ?? [];
+      if (!cur.length) cur.push({ start: this.cfg.schedule_start || "22:00", end: this.cfg.schedule_end || "07:00", days: [...(this.cfg.schedule_days ?? [1,2,3,4,5,6,7])] });
+      cur.push({ start: "08:30", end: "18:30", days: [1,2,3,4,5] });
+      this.cfg.schedule_windows = cur;
+      this.renderPanel();
+      return;
+    }
     else if (act === "zin") { this.zoom = Math.min(4, +(this.zoom + 0.5).toFixed(2)); this.applyTransform(); }
     else if (act === "zout") { this.zoom = Math.max(1, +(this.zoom - 0.5).toFixed(2)); this.applyTransform(); }
     else if (act === "zreset") { this.zoom = 1; this.panX = 0; this.panY = 0; this.applyTransform(); }
@@ -929,6 +1171,10 @@ export class CameraStudio {
       if (z) { z.name = t.value; this.renderZoneOverlays(); }
     } else if (t.dataset.cf === "webhook_url") {
       this.cfg.webhook_url = t.value;
+    } else if (t.dataset.cf === "min_confidence") {
+      this.cfg.min_confidence = Number(t.value);
+      const cv = this.host.querySelector<HTMLElement>('[data-st="conf-val"]');
+      if (cv) cv.textContent = `${t.value} %`;
     }
   };
 
@@ -940,12 +1186,22 @@ export class CameraStudio {
       if (z) { z.active = (t as HTMLInputElement).checked; this.renderZoneOverlays(); }
       return;
     }
+    if (t.dataset.winS !== undefined && this.cfg.schedule_windows) {
+      const w = this.cfg.schedule_windows[Number(t.dataset.winS)];
+      if (w) w.start = t.value;
+      return;
+    }
+    if (t.dataset.winE !== undefined && this.cfg.schedule_windows) {
+      const w = this.cfg.schedule_windows[Number(t.dataset.winE)];
+      if (w) w.end = t.value;
+      return;
+    }
     const k = t.dataset.cf;
     if (!k) return;
     if (t.type === "checkbox") (this.cfg as unknown as Record<string, unknown>)[k] = (t as HTMLInputElement).checked;
-    else if (k === "cooldown_sec" || k === "wake_duration_sec") (this.cfg as unknown as Record<string, unknown>)[k] = Number(t.value);
+    else if (k === "cooldown_sec" || k === "wake_duration_sec" || k === "min_confidence" || k === "pre_roll_sec" || k === "post_roll_sec") (this.cfg as unknown as Record<string, unknown>)[k] = Number(t.value);
     else (this.cfg as unknown as Record<string, unknown>)[k] = t.value;
-    if (k === "power_mode") this.renderPanel();
+    if (k === "power_mode" || k === "schedule_enabled") this.renderPanel();
   };
 
   private onWheel = (e: WheelEvent) => {

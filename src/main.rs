@@ -90,7 +90,9 @@ struct AppState {
     settings: RwLock<AppSettings>,
     latest: RwLock<TelemetrySnapshot>,
     tx: broadcast::Sender<String>,
+    ev_tx: broadcast::Sender<(String, String)>,
     http: reqwest::Client,
+    stream_http: reqwest::Client,
     cre_tariffs: RwLock<tariffs::CreTariffCatalog>,
     ha_catalog_cache: RwLock<Option<Vec<ha::CatalogItem>>>,
     ha_import_staging: RwLock<std::collections::HashMap<String, (i64, Vec<serde_json::Value>)>>,
@@ -192,10 +194,16 @@ async fn main() {
     };
 
     let (tx, _) = broadcast::channel::<String>(32);
+    let (ev_tx, _) = broadcast::channel::<(String, String)>(128);
     let http = reqwest::Client::builder()
         .pool_idle_timeout(Duration::from_secs(30))
         .build()
         .expect("failed to build reqwest client");
+    let stream_http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .build()
+        .expect("failed to build stream reqwest client");
     let state = Arc::new(AppState {
         db,
         config_path,
@@ -203,7 +211,9 @@ async fn main() {
         settings: RwLock::new(settings),
         latest: RwLock::new(initial),
         tx,
+        ev_tx,
         http,
+        stream_http,
         cre_tariffs: RwLock::new(cached_cre),
         ha_catalog_cache: RwLock::new(None),
         ha_import_staging: RwLock::new(std::collections::HashMap::new()),
@@ -282,7 +292,7 @@ async fn main() {
                     if tl.contains("personne") && !cam_cfg.notify_person { return; }
                     if tl.contains("mouvement") && !cam_cfg.notify_motion { return; }
                     if (tl.contains("son") || tl.contains("sonnette")) && !cam_cfg.notify_sound { return; }
-                    if cam_cfg.schedule_enabled && !in_paris_schedule(&cam_cfg.schedule_start, &cam_cfg.schedule_end) {
+                    if !in_camera_schedule(&cam_cfg) {
                         return;
                     }
                     // On-demand PIR wake (community best practice for battery cameras): wake Frigate briefly then auto-sleep!
@@ -315,6 +325,17 @@ async fn main() {
                 if let Ok(nid) = db_state.db.add_notification(&target_home, &hit.category, &hit.severity, &hit.title, &hit.detail, Some(&hit.entity_id)) {
                     if nid > 0 {
                         info!("Notif #{nid} [{target_home}] {} — {}", hit.title, hit.name);
+                        emit_cam_event(&db_state, &target_home, serde_json::json!({
+                            "kind": "new",
+                            "id": nid,
+                            "entity_id": hit.entity_id,
+                            "title": hit.title,
+                            "detail": hit.detail,
+                            "severity": hit.severity,
+                            "has_image": false,
+                            "has_video": false,
+                            "ts": Utc::now().timestamp(),
+                        }));
                         // Fire configured per-camera trigger actions (HA light/switch + optional webhook)
                         if !cam_cfg.webhook_url.trim().is_empty() || !cam_cfg.ha_action_entity.trim().is_empty() {
                             let st_act = db_state.clone();
@@ -372,6 +393,7 @@ async fn main() {
                                         }
                                     }
                                     let _ = st_img.db.set_notification_image(nid, &jpg_dest.to_string_lossy());
+                                    emit_cam_event(&st_img, &home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_image": true }));
                                     info!("Archived native HA event image #{nid} -> {}", jpg_dest.display());
                                 }
                                 let mut got_nest_mp4 = false;
@@ -407,12 +429,22 @@ async fn main() {
                                         },
                                         move || {
                                             let _ = st_v.db.set_notification_video(nid, &mp_str);
+                                            emit_cam_event(&st_v, &home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_video": true }));
                                             info!("Archived Frigate wake video #{nid} -> {mp_str}");
                                         },
                                     ).await;
                                 } else if !is_nest_ev && cam_eid.starts_with("camera.") {
-                                    if ha::save_blink_video(&st_img.http, &u, &t, &cam_eid, &mp4_dest).await {
+                                    // Prefer instant RAM pre-roll MP4 if hub is streaming, else Blink cloud save_video
+                                    if let Some(mp4_b) = ha::fetch_blink_preroll_clip(&st_img.http, &u, &t, &cam_eid, cfg_m.pre_roll_sec, cfg_m.post_roll_sec).await {
+                                        if let Some(parent) = mp4_dest.parent() { let _ = std::fs::create_dir_all(parent); }
+                                        if std::fs::write(&mp4_dest, &mp4_b).is_ok() {
+                                            let _ = st_img.db.set_notification_video(nid, &mp4_dest.to_string_lossy());
+                                            emit_cam_event(&st_img, &home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_video": true }));
+                                            info!("Archived Blink RAM pre-roll MP4 #{nid} ({} B)", mp4_b.len());
+                                        }
+                                    } else if ha::save_blink_video(&st_img.http, &u, &t, &cam_eid, &mp4_dest).await {
                                         let _ = st_img.db.set_notification_video(nid, &mp4_dest.to_string_lossy());
+                                        emit_cam_event(&st_img, &home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_video": true }));
                                         info!("Archived Blink event MP4 clip #{nid} -> {}", mp4_dest.display());
                                     }
                                 }
@@ -438,72 +470,163 @@ async fn main() {
         });
     }
 
-    // Spawn optional periodic YOLOX-s snapshot AI scanner for WIRED Blink/snapshot cameras
-    // ONLY triggers cameras explicitly set to `power_mode == "always_on"` (every 180s -> safe for Blink rate limits, 0% battery drain!).
+    // Continuous local YOLOX-s AI engine for warm/streaming Blink cameras (zero Blink cloud trigger spam!)
+    // - Keeps wired `always_on` Blink cameras warm in RAM (`~0.2s` instant live startup!).
+    // - Every 4s, decodes 1 live frame straight from `dari_blink_live` RAM ring (~50 ms) for ANY warm or actively watched camera.
+    // - Honors per-camera toggles (person/animal/vehicle), confidence threshold, drawn active zones & multi-slot Paris schedules.
+    // - On trigger: saves emerald-green (#22c55e) boxed JPEG + exact pre-roll/post-roll MP4 clip + pushes <50 ms SSE event!
     {
         let sc_state = state.clone();
         tokio::spawn(async move {
             let mut last_sig: std::collections::HashMap<String, (usize, u64)> = std::collections::HashMap::new();
-            tokio::time::sleep(Duration::from_secs(45)).await;
+            let mut pending_hits: std::collections::HashMap<String, u8> = std::collections::HashMap::new();
+            let mut last_warm_sync = std::time::Instant::now() - Duration::from_secs(120);
+            tokio::time::sleep(Duration::from_secs(6)).await;
             loop {
                 let sec = sc_state.secrets.read().await.clone();
                 if !sec.ha_internal_url.trim().is_empty() && !sec.ha_internal_token.trim().is_empty() {
                     let all_cfgs = sc_state.db.list_all_camera_configs();
-                    for cfg in all_cfgs {
-                        if !cfg.enabled || cfg.power_mode != "always_on" || !cfg.entity_id.starts_with("camera.") {
-                            continue;
-                        }
-                        let assigns = sc_state.db.list_entity_assignments();
-                        let def_home = sc_state.db.list_all_home_integrations().first().map(|i| i.home_id.clone()).unwrap_or_default();
-                        let cfgs_now = sc_state.db.list_all_camera_configs();
-                        if frigate::resolve_frigate_name_for_entity(&sc_state.http, &cfg.entity_id, &cfg, &cfgs_now, &assigns, &def_home).await.is_some() {
-                            continue;
-                        }
-                        if cfg.schedule_enabled && !in_paris_schedule(&cfg.schedule_start, &cfg.schedule_end) { continue; }
-                        let now_s = Utc::now().timestamp();
-                        if cfg.cooldown_sec > 0 && now_s - sc_state.db.last_notification_ts(&cfg.home_id, &cfg.entity_id) < cfg.cooldown_sec.max(120) {
-                            continue;
-                        }
-                        let _ = ha::trigger_blink_camera(&sc_state.http, &sec.ha_internal_url, &sec.ha_internal_token, &cfg.entity_id).await;
-                        tokio::time::sleep(Duration::from_secs(4)).await;
-                        let Some(jpg) = ha::fetch_camera_snapshot_bytes(&sc_state.http, &sec.ha_internal_url, &sec.ha_internal_token, &cfg.entity_id).await else { continue };
-                        let mut sum: u64 = 0;
-                        for &b in jpg.iter().step_by(64) { sum = sum.wrapping_mul(131).wrapping_add(b as u64); }
-                        let sig = (jpg.len(), sum);
-                        if last_sig.get(&cfg.entity_id).copied() == Some(sig) {
-                            continue;
-                        }
-                        last_sig.insert(cfg.entity_id.clone(), sig);
-                        if let Some(yres) = frigate::classify_snapshot_yolox(&sc_state.http, &jpg, 0.50).await {
-                            if let Some(top) = yres.detections.first() {
-                                let is_person = top.label == "person";
-                                if is_person && !cfg.notify_person { continue; }
-                                if !is_person && !cfg.notify_motion { continue; }
-                                let (title, sev) = frigate::format_yolox_hit_fr(top);
-                                let summary = yres.detections.iter().take(3)
-                                    .map(|d| format!("{} {:.0} %", d.label_fr, d.score * 100.0))
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-                                let cam_label = cfg.entity_id.trim_start_matches("camera.").replace('_', " ");
-                                let detail = format!("{cam_label} · IA continue ({summary})");
-                                if let Ok(nid) = sc_state.db.add_notification(&cfg.home_id, "camera", sev, &title, &detail, Some(&cfg.entity_id)) {
-                                    if cfg.save_snapshots {
-                                        let base_dir = sc_state.config_path.parent().unwrap_or(std::path::Path::new(".")).join("events").join(&cfg.home_id);
-                                        let _ = std::fs::create_dir_all(&base_dir);
-                                        let jpg_dest = base_dir.join(format!("{nid}.jpg"));
-                                        let out = yres.annotated_jpg.as_deref().unwrap_or(&jpg);
-                                        if std::fs::write(&jpg_dest, out).is_ok() {
-                                            let _ = sc_state.db.set_notification_image(nid, &jpg_dest.to_string_lossy());
-                                        }
-                                    }
-                                    info!("Blink wired AI scan notif #{nid} [{}] -> {title} ({summary})", cfg.home_id);
+                    let assigns = sc_state.db.list_entity_assignments();
+                    let def_home = sc_state.db.list_all_home_integrations().first().map(|i| i.home_id.clone()).unwrap_or_else(|| "bulle".to_string());
+
+                    // Sync warm wired Blink cameras every 45s (also synced instantly on PUT camera-config)
+                    if last_warm_sync.elapsed() >= Duration::from_secs(45) {
+                        last_warm_sync = std::time::Instant::now();
+                        sync_all_warm_blink(&sc_state, &sec.ha_internal_url, &sec.ha_internal_token).await;
+                    }
+
+                    // Check which Blink cameras currently have an active RAM ring (warm wired OR actively watched in browser!)
+                    let mut active_eids: Vec<String> = Vec::new();
+                    if let Ok(r) = sc_state.http
+                        .get(format!("{}/api/dari_blink_live/status", sec.ha_internal_url.trim_end_matches('/')))
+                        .bearer_auth(sec.ha_internal_token.trim())
+                        .timeout(Duration::from_secs(2))
+                        .send()
+                        .await
+                    {
+                        if let Ok(v) = r.json::<serde_json::Value>().await {
+                            if let Some(obj) = v.get("active").and_then(|a| a.as_object()) {
+                                for k in obj.keys() {
+                                    active_eids.push(k.clone());
                                 }
                             }
                         }
-                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
+
+                    for eid in active_eids {
+                        let home_id = assigns.get(&eid).cloned().unwrap_or_else(|| def_home.clone());
+                        if home_id == "__hidden__" { continue; }
+                        let cfg = all_cfgs.iter().find(|c| c.home_id == home_id && c.entity_id == eid).cloned()
+                            .unwrap_or_else(|| db::CameraConfigRecord::default_for(&home_id, &eid));
+                        if !cfg.enabled { continue; }
+                        if !in_camera_schedule(&cfg) { continue; }
+                        let now_s = Utc::now().timestamp();
+                        let cool = cfg.cooldown_sec.max(20);
+                        if now_s - sc_state.db.last_notification_ts(&home_id, &eid) < cool {
+                            continue;
+                        }
+                        let Some(jpg) = ha::fetch_blink_live_frame(&sc_state.http, &sec.ha_internal_url, &sec.ha_internal_token, &eid).await else {
+                            continue;
+                        };
+                        let mut sum: u64 = 0;
+                        for &b in jpg.iter().step_by(96) { sum = sum.wrapping_mul(131).wrapping_add(b as u64); }
+                        let sig = (jpg.len(), sum);
+                        if last_sig.get(&eid).copied() == Some(sig) {
+                            continue;
+                        }
+                        last_sig.insert(eid.clone(), sig);
+
+                        let min_conf = (cfg.min_confidence.clamp(30, 90) as f64) / 100.0;
+                        let Some(yres) = frigate::classify_snapshot_yolox_ext(&sc_state.http, &jpg, min_conf, cfg.show_bbox).await else {
+                            continue;
+                        };
+                        let matched = frigate::filter_detections_for_config(&yres.detections, &cfg);
+                        if matched.is_empty() {
+                            pending_hits.remove(&eid);
+                            continue;
+                        }
+                        let top = &matched[0];
+                        // Instant trigger on high-confidence hit (>= min_conf + 0.08 or >= 0.62); 2-frame confirm near threshold
+                        let hits = pending_hits.get(&eid).copied().unwrap_or(0) + 1;
+                        if top.score < (min_conf + 0.08).min(0.62) && hits < 2 {
+                            pending_hits.insert(eid.clone(), hits);
+                            continue;
+                        }
+                        pending_hits.remove(&eid);
+
+                        let (title, sev) = frigate::format_yolox_hit_fr(top);
+                        let summary = matched.iter().take(3)
+                            .map(|d| format!("{} {:.0} %", d.label_fr, d.score * 100.0))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let cam_label = pretty_cam_slug(&eid);
+                        let detail = format!("{cam_label} · IA locale ({summary})");
+                        if let Ok(nid) = sc_state.db.add_notification(&home_id, "camera", sev, &title, &detail, Some(&eid)) {
+                            let base_dir = sc_state.config_path.parent().unwrap_or(std::path::Path::new(".")).join("events").join(&home_id);
+                            let _ = std::fs::create_dir_all(&base_dir);
+                            let mut has_img = false;
+                            if cfg.save_snapshots {
+                                let jpg_dest = base_dir.join(format!("{nid}.jpg"));
+                                let out = if cfg.show_bbox { yres.annotated_jpg.as_deref().unwrap_or(&jpg) } else { &jpg };
+                                if std::fs::write(&jpg_dest, out).is_ok() {
+                                    let _ = sc_state.db.set_notification_image(nid, &jpg_dest.to_string_lossy());
+                                    has_img = true;
+                                }
+                            }
+                            emit_cam_event(&sc_state, &home_id, serde_json::json!({
+                                "kind": "new",
+                                "id": nid,
+                                "entity_id": eid,
+                                "title": title,
+                                "detail": detail,
+                                "severity": sev,
+                                "has_image": has_img,
+                                "has_video": false,
+                                "ts": now_s,
+                            }));
+                            info!("Continuous YOLOX AI #{nid} [{home_id}] {eid} -> {title} ({summary}, {} ms)", yres.ms);
+
+                            // Capture exact pre-roll + post-roll MP4 video of the event itself (0% CPU remux!)
+                            let st_c = sc_state.clone();
+                            let u_c = sec.ha_internal_url.clone();
+                            let t_c = sec.ha_internal_token.clone();
+                            let h_c = home_id.clone();
+                            let e_c = eid.clone();
+                            let pre_s = cfg.pre_roll_sec;
+                            let post_s = cfg.post_roll_sec;
+                            let mp4_dest = base_dir.join(format!("{nid}.mp4"));
+                            tokio::spawn(async move {
+                                if let Some(mp4_b) = ha::fetch_blink_preroll_clip(&st_c.http, &u_c, &t_c, &e_c, pre_s, post_s).await {
+                                    if std::fs::write(&mp4_dest, &mp4_b).is_ok() {
+                                        let _ = st_c.db.set_notification_video(nid, &mp4_dest.to_string_lossy());
+                                        emit_cam_event(&st_c, &h_c, serde_json::json!({
+                                            "kind": "media",
+                                            "id": nid,
+                                            "entity_id": e_c,
+                                            "has_video": true,
+                                        }));
+                                        info!("Archived exact AI pre-roll MP4 #{nid} ({} B, -{pre_s}s/+{post_s}s)", mp4_b.len());
+                                    }
+                                }
+                            });
+
+                            // Fire per-camera webhook / HA light trigger
+                            if !cfg.webhook_url.trim().is_empty() || !cfg.ha_action_entity.trim().is_empty() {
+                                let st_a = sc_state.clone();
+                                let u_a = sec.ha_internal_url.clone();
+                                let t_a = sec.ha_internal_token.clone();
+                                let h_a = home_id.clone();
+                                let cfg_a = cfg.clone();
+                                let ti_a = title.clone();
+                                let de_a = detail.clone();
+                                tokio::spawn(async move {
+                                    execute_camera_trigger_actions(&st_a.http, &u_a, &t_a, &h_a, &cfg_a, &ti_a, &de_a).await;
+                                });
+                            }
+                        }
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(180)).await;
+                tokio::time::sleep(Duration::from_secs(4)).await;
             }
         });
     }
@@ -553,7 +676,7 @@ async fn main() {
                 if !hit.label.eq_ignore_ascii_case("person") && !cam_cfg.notify_motion {
                     return;
                 }
-                if cam_cfg.schedule_enabled && !in_paris_schedule(&cam_cfg.schedule_start, &cam_cfg.schedule_end) {
+                if !in_camera_schedule(&cam_cfg) {
                     return;
                 }
                 let now_s = Utc::now().timestamp();
@@ -681,6 +804,8 @@ async fn main() {
         .route("/api/homes/{id}/ha/camera/{entity_id}", get(api_home_ha_camera))
         .route("/api/homes/{id}/ha/camera/{entity_id}/refresh", post(api_home_ha_camera_refresh))
         .route("/api/homes/{id}/ha/camera/{entity_id}/record", post(api_home_ha_camera_record))
+        .route("/api/homes/{id}/ha/camera/{entity_id}/save-clip", post(api_home_ha_camera_save_clip))
+        .route("/api/homes/{id}/ha/camera/{entity_id}/toggle-ai", post(api_home_ha_camera_toggle_ai))
         .route("/api/homes/{id}/ha/camera/{entity_id}/live.mp4", get(api_home_ha_camera_live_mp4))
         .route("/api/homes/{id}/ha/camera/{entity_id}/live.mjpeg", get(api_home_ha_camera_live_mjpeg))
         .route("/api/homes/{id}/ha/camera/{entity_id}/mse", get(api_home_ha_camera_mse))
@@ -692,6 +817,8 @@ async fn main() {
         .route("/api/homes/{id}/notifications/{nid}", delete(api_home_notification_delete))
         .route("/api/homes/{id}/notifications/{nid}/image", get(api_home_notification_image))
         .route("/api/homes/{id}/notifications/{nid}/video", get(api_home_notification_video))
+        .route("/api/homes/{id}/events", get(api_home_events_sse))
+        .route("/api/homes/{id}/camera-configs", get(api_home_camera_configs_list))
         .route("/api/homes/{id}/camera-config/{entity_id}", get(api_home_camera_config_get).put(api_home_camera_config_put))
         .route("/api/homes/{id}/camera-config/{entity_id}/test", post(api_home_camera_config_test))
         .route("/api/homes/{id}/frigate/status", get(api_home_frigate_status))
@@ -1608,7 +1735,8 @@ async fn api_home_ha_camera(
     if !ha::entity_belongs_to_home(&st.http, &url, &tok, is_builtin, &id, &entity_id, &integrations, &assignments).await {
         return Err(StatusCode::FORBIDDEN);
     }
-    ha::proxy_camera_snapshot(&st.http, &url, &tok, &entity_id).await
+    let inm = headers.get(axum::http::header::IF_NONE_MATCH).and_then(|v| v.to_str().ok());
+    ha::proxy_camera_snapshot(&st.http, &url, &tok, &entity_id, inm).await
 }
 
 async fn api_home_ha_camera_live(
@@ -1629,12 +1757,7 @@ async fn api_home_ha_camera_live(
     if !ha::entity_belongs_to_home(&st.http, &url, &tok, is_builtin, id, entity_id, &integrations, &assignments).await {
         return Err(StatusCode::FORBIDDEN);
     }
-    // Use an un-timed streaming reqwest client (only connect_timeout) so live streams aren't clipped at 30s!
-    let stream_http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .build()
-        .unwrap_or_else(|_| st.http.clone());
-    ha::proxy_blink_live(&stream_http, &url, &tok, entity_id, fmt).await
+    ha::proxy_blink_live(&st.stream_http, &url, &tok, entity_id, fmt).await
 }
 
 async fn api_home_ha_camera_live_mp4(
@@ -1699,11 +1822,7 @@ async fn api_internal_blink_ts(
     if !ha::entity_belongs_to_home(&st.http, &url, &tok, is_builtin, &id, &entity_id, &integrations, &assignments).await {
         return Err(StatusCode::FORBIDDEN);
     }
-    let stream_http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .build()
-        .unwrap_or_else(|_| st.http.clone());
-    ha::proxy_blink_live(&stream_http, &url, &tok, &entity_id, "ts").await
+    ha::proxy_blink_live(&st.stream_http, &url, &tok, &entity_id, "ts").await
 }
 
 /// Authenticated WebSocket MSE/WebRTC bridge for Blink cameras backed by local `go2rtc`.
@@ -1767,14 +1886,22 @@ async fn api_home_ha_camera_refresh(
     if !ha::entity_belongs_to_home(&st.http, &url, &tok, is_builtin, &id, &entity_id, &integrations, &assignments).await {
         return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Caméra non autorisée pour cette maison."}))));
     }
-    let triggered = ha::trigger_blink_camera(&st.http, &url, &tok, &entity_id).await.is_ok();
-    if triggered {
-        tokio::time::sleep(Duration::from_millis(2500)).await;
-    }
+    ha::invalidate_snap_cache(&entity_id);
+    let mut jpg_fast = ha::fetch_blink_live_frame(&st.http, &url, &tok, &entity_id).await;
+    let triggered = if jpg_fast.is_none() {
+        let ok = ha::trigger_blink_camera(&st.http, &url, &tok, &entity_id).await.is_ok();
+        if ok { tokio::time::sleep(Duration::from_millis(2500)).await; }
+        ok
+    } else {
+        true
+    };
     let mut detections: Vec<frigate::YoloxDetection> = Vec::new();
     let mut ms: u64 = 0;
     let mut notif_id: Option<i64> = None;
-    if let Some(jpg) = ha::fetch_camera_snapshot_bytes(&st.http, &url, &tok, &entity_id).await {
+    if jpg_fast.is_none() {
+        jpg_fast = ha::fetch_camera_snapshot_bytes(&st.http, &url, &tok, &entity_id).await;
+    }
+    if let Some(jpg) = jpg_fast {
         if let Some(yres) = frigate::classify_snapshot_yolox(&st.http, &jpg, 0.42).await {
             ms = yres.ms;
             detections = yres.detections;
@@ -1796,6 +1923,11 @@ async fn api_home_ha_camera_refresh(
                     if std::fs::write(&jpg_dest, out_bytes).is_ok() {
                         let _ = st.db.set_notification_image(nid, &jpg_dest.to_string_lossy());
                     }
+                    emit_cam_event(&st, &id, serde_json::json!({
+                        "kind": "new", "id": nid, "entity_id": entity_id,
+                        "title": title, "detail": detail, "severity": sev,
+                        "has_image": true, "has_video": false, "ts": Utc::now().timestamp(),
+                    }));
                     notif_id = Some(nid);
                 }
             }
@@ -2750,6 +2882,7 @@ async fn api_home_ha_assign_entity(
     st.db.set_entity_assignment(eid, target).map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")})))
     })?;
+    ha::invalidate_acl_cache();
     // If moving a camera, automatically move its paired motion/AI event entities too!
     if let Some(slug) = eid.strip_prefix("camera.") {
         let _ = st.db.set_entity_assignment(&format!("event.{slug}_mouvement"), target);
@@ -2844,10 +2977,20 @@ async fn api_home_notification_image(
     }
     let path = st.db.get_notification_image(&id, nid).ok_or(StatusCode::NOT_FOUND)?;
     let bytes = tokio::fs::read(&path).await.map_err(|_| StatusCode::NOT_FOUND)?;
+    let etag = ha::fast_etag(&bytes);
+    if headers.get(axum::http::header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(axum::http::header::ETAG, etag)
+            .header(axum::http::header::CACHE_CONTROL, "private, max-age=86400")
+            .body(axum::body::Body::empty())
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
+    }
     let ctype = if bytes.starts_with(b"\x89PNG") { "image/png" } else { "image/jpeg" };
     Response::builder()
         .status(StatusCode::OK)
         .header(axum::http::header::CONTENT_TYPE, ctype)
+        .header(axum::http::header::ETAG, etag)
         .header(axum::http::header::CACHE_CONTROL, "private, max-age=86400")
         .body(axum::body::Body::from(bytes))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
@@ -3015,6 +3158,9 @@ async fn api_home_camera_config_put(
     cfg.entity_id = entity_id.clone();
     cfg.cooldown_sec = cfg.cooldown_sec.clamp(0, 3600);
     cfg.wake_duration_sec = cfg.wake_duration_sec.clamp(15, 300);
+    cfg.min_confidence = cfg.min_confidence.clamp(30, 90);
+    cfg.pre_roll_sec = cfg.pre_roll_sec.clamp(3, 18);
+    cfg.post_roll_sec = cfg.post_roll_sec.clamp(2, 10);
     if !matches!(cfg.power_mode.as_str(), "battery_pir" | "always_on" | "manual") {
         cfg.power_mode = "battery_pir".to_string();
     }
@@ -3037,6 +3183,8 @@ async fn api_home_camera_config_put(
                 let _ = frigate::set_camera_enabled(&st_sync.http, &fname, false, None).await;
             }
         }
+        let sec = st_sync.secrets.read().await.clone();
+        sync_all_warm_blink(&st_sync, &sec.ha_internal_url, &sec.ha_internal_token).await;
     });
     Ok(Json(cfg))
 }
@@ -3207,5 +3355,254 @@ async fn api_home_camera_config_test(
         "notification_id": nid,
         "webhook_sent": !cfg.webhook_url.trim().is_empty(),
         "ha_action_sent": !cfg.ha_action_entity.trim().is_empty(),
+    })))
+}
+
+fn emit_cam_event(st: &AppState, home_id: &str, payload: serde_json::Value) {
+    let _ = st.ev_tx.send((home_id.to_string(), payload.to_string()));
+}
+
+fn pretty_cam_slug(eid: &str) -> String {
+    let raw = eid.trim_start_matches("camera.").replace('_', " ");
+    let mut chs = raw.chars();
+    match chs.next() {
+        None => "Caméra".to_string(),
+        Some(f) => f.to_uppercase().collect::<String>() + chs.as_str(),
+    }
+}
+
+fn in_camera_schedule(cfg: &db::CameraConfigRecord) -> bool {
+    if !cfg.schedule_enabled {
+        return true;
+    }
+    use chrono::Datelike;
+    let paris = Utc::now().with_timezone(&Paris);
+    let dow = paris.weekday().number_from_monday() as u8; // 1=Mon .. 7=Sun
+    if !cfg.schedule_windows.is_empty() {
+        return cfg.schedule_windows.iter().any(|w| {
+            let day_ok = w.days.is_empty() || w.days.contains(&dow);
+            day_ok && in_paris_schedule(&w.start, &w.end)
+        });
+    }
+    let day_ok = cfg.schedule_days.is_empty() || cfg.schedule_days.contains(&dow);
+    day_ok && in_paris_schedule(&cfg.schedule_start, &cfg.schedule_end)
+}
+
+async fn sync_all_warm_blink(st: &AppState, ha_url: &str, ha_token: &str) {
+    if ha_url.trim().is_empty() || ha_token.trim().is_empty() {
+        return;
+    }
+    let cfgs = st.db.list_all_camera_configs();
+    let assigns = st.db.list_entity_assignments();
+    let def_home = st.db.list_all_home_integrations().first().map(|i| i.home_id.clone()).unwrap_or_else(|| "bulle".to_string());
+    let mut warm: Vec<String> = Vec::new();
+    for c in &cfgs {
+        if c.enabled && c.power_mode == "always_on" && c.entity_id.starts_with("camera.") {
+            // Skip cameras already owned by Frigate (e.g. Nest / RTSP)
+            if frigate::resolve_frigate_name_for_entity(&st.http, &c.entity_id, c, &cfgs, &assigns, &def_home).await.is_none() {
+                warm.push(c.entity_id.clone());
+            }
+        }
+    }
+    ha::sync_blink_warm(&st.http, ha_url, ha_token, &warm).await;
+}
+
+/// Strictly per-home real-time SSE stream (`event: cam_event`, <50 ms delivery, zero cross-home leak).
+async fn api_home_events_sse(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>>, StatusCode> {
+    let cur = current_user_email(&headers);
+    if st.db.get_member_role(&id, cur.as_deref()).is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let rx = st.ev_tx.subscribe();
+    let target = id.clone();
+    let stream = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(move |msg| match msg {
+        Ok((hid, json_data)) if hid == target => Some(Ok(Event::default().event("cam_event").data(json_data))),
+        _ => None,
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)).text("ping")))
+}
+
+/// Batch list of all saved CameraConfigRecord entries for a home (drives Vue d'ensemble IA ON/OFF pills in 1 call).
+async fn api_home_camera_configs_list(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<db::CameraConfigRecord>>, StatusCode> {
+    let cur = current_user_email(&headers);
+    if st.db.get_member_role(&id, cur.as_deref()).is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let list: Vec<db::CameraConfigRecord> = st
+        .db
+        .list_all_camera_configs()
+        .into_iter()
+        .filter(|c| c.home_id == id)
+        .collect();
+    Ok(Json(list))
+}
+
+#[derive(Deserialize)]
+struct ToggleAiReq {
+    enabled: bool,
+    #[serde(default)]
+    power_mode: Option<String>,
+}
+
+/// 1-click detection ON/OFF (and optional power_mode switch) directly from Vue d'ensemble!
+async fn api_home_ha_camera_toggle_ai(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, entity_id)): Path<(String, String)>,
+    Json(req): Json<ToggleAiReq>,
+) -> Result<Json<db::CameraConfigRecord>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if !homes::can_manage(&role) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner ou admin requis."}))));
+    }
+    let h = st.db.get_home(&id).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Maison introuvable."})))
+    })?;
+    let (url, tok, is_builtin) = resolve_home_ha(&st, &h).await;
+    let integrations = st.db.list_home_integrations(&id);
+    let assignments = st.db.list_entity_assignments();
+    if !ha::entity_belongs_to_home(&st.http, &url, &tok, is_builtin, &id, &entity_id, &integrations, &assignments).await {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Caméra non autorisée."}))));
+    }
+    let mut cfg = st.db.get_camera_config(&id, &entity_id);
+    cfg.enabled = req.enabled;
+    if let Some(pm) = req.power_mode {
+        if matches!(pm.as_str(), "battery_pir" | "always_on" | "manual") {
+            cfg.power_mode = pm;
+        }
+    }
+    st.db.upsert_camera_config(&cfg).map_err(|e| {
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")})))
+    })?;
+
+    // Best-effort sync HA Blink camera motion switch + Frigate/Blink warm state
+    let st_bg = st.clone();
+    let cfg_bg = cfg.clone();
+    let u_bg = url.clone();
+    let t_bg = tok.clone();
+    let eid_bg = entity_id.clone();
+    tokio::spawn(async move {
+        let slug = eid_bg.trim_start_matches("camera.");
+        let sw_eid = format!("switch.{slug}_detection_de_mouvement_de_la_camera");
+        let _ = ha::call_service(
+            &st_bg.http,
+            &u_bg,
+            &t_bg,
+            &ha::HaServiceReq {
+                domain: "switch".to_string(),
+                service: if cfg_bg.enabled { "turn_on" } else { "turn_off" }.to_string(),
+                entity_id: sw_eid,
+                data: None,
+            },
+        )
+        .await;
+        sync_all_warm_blink(&st_bg, &u_bg, &t_bg).await;
+    });
+
+    Ok(Json(cfg))
+}
+
+/// Tesla Sentry Dashcam: archive the EXACT last 15s already buffered in RAM (+ emerald-green YOLOX box JPEG)!
+async fn api_home_ha_camera_save_clip(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, entity_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if !homes::can_manage(&role) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner ou admin requis."}))));
+    }
+    let h = st.db.get_home(&id).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Maison introuvable."})))
+    })?;
+    let (url, tok, is_builtin) = resolve_home_ha(&st, &h).await;
+    let integrations = st.db.list_home_integrations(&id);
+    let assignments = st.db.list_entity_assignments();
+    if !ha::entity_belongs_to_home(&st.http, &url, &tok, is_builtin, &id, &entity_id, &integrations, &assignments).await {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Caméra non autorisée."}))));
+    }
+    let cfg = st.db.get_camera_config(&id, &entity_id);
+    let mp4_opt = ha::fetch_blink_preroll_clip(&st.http, &url, &tok, &entity_id, cfg.pre_roll_sec.max(12), 2).await;
+    let jpg_opt = match ha::fetch_blink_live_frame(&st.http, &url, &tok, &entity_id).await {
+        Some(b) => Some(b),
+        None => ha::fetch_camera_snapshot_bytes(&st.http, &url, &tok, &entity_id).await,
+    };
+    if mp4_opt.is_none() && jpg_opt.is_none() {
+        return Err((StatusCode::CONFLICT, Json(serde_json::json!({"error": "Lancez d’abord le direct pour capturer les 15 dernières secondes."}))));
+    }
+    let cam_lbl = pretty_cam_slug(&entity_id);
+    let mut title = "Clip sauvegardé (−15 s)".to_string();
+    let mut sev = "info";
+    let mut detail = format!("{cam_lbl} · capture dashcam");
+    let mut final_jpg = jpg_opt.clone();
+    let mut det_count = 0usize;
+    if let Some(ref raw_j) = jpg_opt {
+        let min_c = (cfg.min_confidence.clamp(30, 90) as f64) / 100.0;
+        if let Some(yres) = frigate::classify_snapshot_yolox_ext(&st.http, raw_j, min_c, cfg.show_bbox).await {
+            if !yres.detections.is_empty() {
+                det_count = yres.detections.len();
+                if cfg.show_bbox {
+                    if let Some(ann) = yres.annotated_jpg { final_jpg = Some(ann); }
+                }
+                let (nt, ns) = frigate::format_yolox_hit_fr(&yres.detections[0]);
+                let sum = yres.detections.iter().take(3)
+                    .map(|d| format!("{} {:.0} %", d.label_fr, d.score * 100.0))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                title = nt;
+                sev = ns;
+                detail = format!("{cam_lbl} · dashcam + IA ({sum})");
+            }
+        }
+    }
+    let nid = st.db.add_notification(&id, "camera", sev, &title, &detail, Some(&entity_id)).map_err(|e| {
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")})))
+    })?;
+    let base_dir = st.config_path.parent().unwrap_or(std::path::Path::new(".")).join("events").join(&id);
+    let _ = std::fs::create_dir_all(&base_dir);
+    let mut has_img = false;
+    let mut has_vid = false;
+    if let Some(jb) = final_jpg {
+        let jp = base_dir.join(format!("{nid}.jpg"));
+        if std::fs::write(&jp, &jb).is_ok() {
+            let _ = st.db.set_notification_image(nid, &jp.to_string_lossy());
+            has_img = true;
+        }
+    }
+    if let Some(mb) = mp4_opt {
+        let mp = base_dir.join(format!("{nid}.mp4"));
+        if std::fs::write(&mp, &mb).is_ok() {
+            let _ = st.db.set_notification_video(nid, &mp.to_string_lossy());
+            has_vid = true;
+        }
+    }
+    emit_cam_event(&st, &id, serde_json::json!({
+        "kind": "new",
+        "id": nid,
+        "entity_id": entity_id,
+        "title": title,
+        "detail": detail,
+        "severity": sev,
+        "has_image": has_img,
+        "has_video": has_vid,
+        "ts": Utc::now().timestamp(),
+    }));
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "id": nid,
+        "title": title,
+        "has_image": has_img,
+        "has_video": has_vid,
+        "detections": det_count,
     })))
 }

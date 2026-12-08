@@ -70,6 +70,7 @@ export interface HaEntity {
   supports_webrtc?: boolean;
   supports_blink_live?: boolean;
   online?: boolean | null;
+  wired?: boolean | null;
   brand?: string | null;
   temperature_c?: number | null;
   wifi_dbm?: number | null;

@@ -2,7 +2,7 @@
    WebRTC sessions run ONLY while this page is active and the browser tab is visible; leaving the
    page or hiding the tab immediately closes the WebSocket so HA tears down the cloud stream. */
 import { getJSON, homeApi, send } from "./api";
-import { CameraStudio } from "./camera-studio";
+import { CameraStudio, type CameraConfig } from "./camera-studio";
 import { HaFlow } from "./ha-flow";
 import { startGo2rtcMse } from "./mse-player";
 import { pinButton, placementOf, PlaceTwin } from "./place";
@@ -189,8 +189,19 @@ export class CamerasPage implements Page {
   private root!: HTMLElement;
   private modes: Record<string, Mode> = {};
   private pausedRtc: Record<string, boolean> = {};
-  private allPaused = localStorage.getItem("dari_cams_all_paused") === "1";
+  private wallMode: "live" | "auto" | "pause" = (() => {
+    const saved = localStorage.getItem("dari_cams_wall_mode");
+    if (saved === "live" || saved === "auto" || saved === "pause") return saved;
+    return localStorage.getItem("dari_cams_all_paused") === "1" ? "pause" : "live";
+  })();
+  private get allPaused(): boolean { return this.wallMode === "pause"; }
+  private set allPaused(v: boolean) { this.wallMode = v ? "pause" : "live"; localStorage.setItem("dari_cams_wall_mode", this.wallMode); }
   private autoSlept = false;
+  private camConfigs = new Map<string, CameraConfig>();
+  private evSource: EventSource | null = null;
+  private evSourceHome = "";
+  private alertTimers = new Map<string, number>();
+  private pendingDeepEvent: number | null = null;
   private rtcSessions = new Map<string, RtcHandle>();
   private hideTimer: number | null = null;
   private lastActiveAt = Date.now();
@@ -238,6 +249,7 @@ export class CamerasPage implements Page {
         <div class="cam-tabs" data-b="cam-tabs" hidden></div>
         <div data-b="studio-host" hidden></div>
         <div class="cams" data-b="grid"></div>
+        <div class="ca-toast-wrap" data-b="toasts" aria-live="polite"></div>
         <section class="zone ca-ev" id="cam-events" data-b="events-sec">
           <div class="ca-ev-hd">
             <div>
@@ -314,13 +326,20 @@ export class CamerasPage implements Page {
     this.flow = new HaFlow(S.homeId, () => loadHa());
     this.timers.push(window.setInterval(() => this.refreshSnapshots(), 45_000));
     if (!isPrimary()) this.timers.push(window.setInterval(() => loadHa(), 60_000));
+    const mEv = location.hash.match(/[?&]event=(\d+)/);
+    if (mEv) this.pendingDeepEvent = Number(mEv[1]);
+    root.addEventListener("pointerenter", this.onCardHoverIn, true);
+    root.addEventListener("pointerleave", this.onCardHoverOut, true);
     this.render();
+    void this.loadCamConfigs();
     void this.loadEvents();
+    this.connectCamSse();
   }
 
   update(t: Topic): void {
     if (t === "cameras" || t === "ha" || t === "snap" || t === "placements" || t === "homes") this.render();
     if (t === "notifs" || t === "home") void this.loadEvents();
+    if (t === "home") { void this.loadCamConfigs(); this.connectCamSse(); }
     if (t === "homes" || t === "home") this.pt?.refresh();
   }
 
@@ -343,6 +362,11 @@ export class CamerasPage implements Page {
     window.removeEventListener("touchstart", this.onActivity);
     this.root.removeEventListener("click", this.onClick);
     this.root.removeEventListener("change", this.onChange);
+    this.disconnectCamSse();
+    this.alertTimers.forEach(clearTimeout);
+    this.alertTimers.clear();
+    this.root.removeEventListener("pointerenter", this.onCardHoverIn, true);
+    this.root.removeEventListener("pointerleave", this.onCardHoverOut, true);
     this.root.removeEventListener("input", this.onInput);
     document.removeEventListener("keydown", this.onKey);
     this.root.querySelectorAll("video").forEach((v) => { v.pause(); v.removeAttribute("src"); v.srcObject = null; v.load(); });
@@ -609,6 +633,12 @@ export class CamerasPage implements Page {
         if (this.rtcSessions.has(c.entity_id)) this.stopRtc(c.entity_id);
         continue;
       }
+      // In "Auto" (activity-driven) mode, only keep wired always_on cameras running; wake battery cams on SSE alert!
+      if (this.wallMode === "auto" && !this.selectedCam) {
+        const cfg = this.camConfigs.get(c.entity_id);
+        const keepAuto = cfg?.power_mode === "always_on" || c.wired === true;
+        if (!keepAuto && this.pausedRtc[c.entity_id] !== false) continue;
+      }
       if (!this.pausedRtc[c.entity_id] && !this.rtcSessions.has(c.entity_id)) {
         const isBlink = c.supports_webrtc === false && c.supports_blink_live;
         const delay = isBlink && !this.selectedCam ? blinkIdx * 2_500 : 0;
@@ -699,7 +729,11 @@ export class CamerasPage implements Page {
       : "";
     const anyLiveCapable = ha.some((c) => this.supportsRtc(c.entity_id));
     const liveAllPill = anyLiveCapable
-      ? `<button type="button" class="ca-pill${this.allPaused ? "" : " armed"}" data-act="toggle-all-live" title="${this.allPaused ? "Relancer le direct sur toutes les caméras en ligne" : "Mettre en pause tous les flux vidéo"}">${this.allPaused ? `${ic("play", 12)}<span>Tout en direct</span>` : `<i></i><span>Tout en pause</span>`}</button>`
+      ? `<div class="seg sm ca-wall-seg" role="group" aria-label="Mode de lecture">
+          <button type="button" data-wall="live" aria-pressed="${this.wallMode === "live"}" title="Toutes les caméras en ligne en direct">Direct</button>
+          <button type="button" data-wall="auto" aria-pressed="${this.wallMode === "auto"}" title="Filaires en direct, batterie réveillées automatiquement sur alerte">Auto</button>
+          <button type="button" data-wall="pause" aria-pressed="${this.wallMode === "pause"}" title="Mettre tous les flux en pause">Pause</button>
+        </div>`
       : "";
     this.set("head-acts", `${liveAllPill}${alarmPills}${evPill}${twinPill}${addPill}`);
 
@@ -758,14 +792,25 @@ export class CamerasPage implements Page {
     this.pt?.setItems([...local.map((c) => ({ key: c.id, label: c.name, tone: c.enabled ? "on" as const : "off" as const })), ...ha.map((c) => ({ key: c.entity_id, label: c.name, tone: "on" as const }))]);
     this.syncPins();
     if (!S.homesLoaded && ha.length) return;
-    // Patch temp / Wi-Fi dBm in-place so polling NEVER destroys playing <video> streams!
+    // Patch temp / Wi-Fi dBm & IA ON/OFF badge IN-PLACE so polling NEVER destroys playing <video> streams!
     for (const c of ha) {
-      const el = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(c.entity_id)}"] [data-cam-env]`);
+      const card = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(c.entity_id)}"]`);
+      if (!card) continue;
+      const el = card.querySelector<HTMLElement>("[data-cam-env]");
       if (el) {
         const bits: string[] = [];
         if (c.temperature_c != null) bits.push(`${c.temperature_c.toFixed(1).replace(".", ",")} °C`);
         if (c.wifi_dbm != null) bits.push(`${c.wifi_dbm} dBm`);
         el.textContent = bits.length ? ` · ${bits.join(" · ")}` : "";
+      }
+      const cfg = this.camConfigs.get(c.entity_id);
+      const aiOn = cfg ? cfg.enabled : true;
+      const aiBtn = card.querySelector<HTMLButtonElement>("[data-toggle-ai]");
+      if (aiBtn) {
+        aiBtn.classList.toggle("ai-on", aiOn);
+        aiBtn.classList.toggle("ai-off", !aiOn);
+        aiBtn.dataset.aiState = aiOn ? "1" : "0";
+        aiBtn.innerHTML = `<i></i>${aiOn ? (cfg?.power_mode === "always_on" ? "IA 24h" : "IA ON") : "IA OFF"}`;
       }
     }
     const key = JSON.stringify([S.homeId, local.map((c) => [c.id, this.modes[c.id] ?? "mp4"]), ha.map((c) => [c.entity_id, c.supports_webrtc !== false, !!c.supports_blink_live, c.online !== false]), canManagePrimary(), canManage()]);
@@ -857,8 +902,9 @@ export class CamerasPage implements Page {
                 <small><span data-rtc-status>${isPaused ? "En pause · éco" : "Connexion direct Blink…"}</span>${envHtml}</small>
               </div>
               <div class="cam-acts">
+                ${ctrl ? (() => { const cf = this.camConfigs.get(c.entity_id); const on = cf ? cf.enabled : true; return `<button type="button" class="ai-tog ${on ? "ai-on" : "ai-off"}" data-toggle-ai="${esc(c.entity_id)}" data-ai-state="${on ? "1" : "0"}" title="Activer / désactiver la détection IA sur cette caméra"><i></i>${on ? (cf?.power_mode === "always_on" ? "IA 24h" : "IA ON") : "IA OFF"}</button>`; })() : ""}
                 <button type="button" class="btn sm" data-rtc-toggle="${esc(c.entity_id)}">${isPaused ? "Direct" : "Pause"}</button>
-                ${ctrl ? `<button type="button" class="btn sm" data-snap-refresh="${esc(c.entity_id)}" title="Photo fraîche + scan IA locale YOLOX-s">${ic("refresh", 12)} IA</button>` : ""}
+                ${ctrl ? `<button type="button" class="btn sm" data-dash-save="${esc(c.entity_id)}" title="Dashcam : sauver immédiatement les 15 dernières secondes + photo encadrée verte">● −15 s</button>` : ""}
                 <button type="button" class="btn sm" data-open-cam="${esc(c.entity_id)}">Ouvrir</button>
                 ${assignSel}
                 ${pinButton("camera", c.entity_id, c.name)}
@@ -884,6 +930,7 @@ export class CamerasPage implements Page {
               <small data-rtc-status>${isPaused ? "En pause · éco" : "Connexion WebRTC…"}</small>
             </div>
             <div class="cam-acts">
+              ${ctrl ? (() => { const cf = this.camConfigs.get(c.entity_id); const on = cf ? cf.enabled : true; return `<button type="button" class="ai-tog ${on ? "ai-on" : "ai-off"}" data-toggle-ai="${esc(c.entity_id)}" data-ai-state="${on ? "1" : "0"}" title="Activer / désactiver les alertes de cette caméra"><i></i>${on ? (cf?.power_mode === "always_on" ? "IA 24h" : "IA ON") : "IA OFF"}</button>`; })() : ""}
               <button type="button" class="btn sm" data-rtc-toggle="${esc(c.entity_id)}">${isPaused ? "Direct" : "Pause"}</button>
               <button type="button" class="btn sm" data-open-cam="${esc(c.entity_id)}">Ouvrir</button>
               ${assignSel}
@@ -1111,6 +1158,10 @@ export class CamerasPage implements Page {
           this.mediaBust = Date.now();
           void this.loadEvents();
         },
+        onConfigSaved: (saved: CameraConfig) => {
+          this.camConfigs.set(saved.entity_id, saved);
+          this.render();
+        },
       },
     );
     const slot = this.studio.getStageSlot();
@@ -1168,6 +1219,14 @@ export class CamerasPage implements Page {
     }
     const jp = this.root.querySelector<HTMLElement>('[data-act="jump-ev"] span');
     if (jp) jp.textContent = `Historique${this.evItems.length ? ` (${this.evItems.length})` : ""}`;
+    if (this.pendingDeepEvent != null) {
+      const targetId = this.pendingDeepEvent;
+      const idx = this.lbFiltered.findIndex((x) => x.id === targetId);
+      if (idx !== -1) {
+        this.pendingDeepEvent = null;
+        this.openLightbox(idx);
+      }
+    }
     if (!filtered.length) {
       box.innerHTML = `<div class="empty-big">${ic("cam", 18)}<span>Aucun événement IA enregistré${q || this.evType !== "all" ? " pour ce filtre" : " — les détections Personne / Mouvement apparaîtront ici avec leur capture"}</span></div>`;
       return;
@@ -1194,7 +1253,8 @@ export class CamerasPage implements Page {
             const imgUrl = it.has_image ? `${homeApi(S.homeId, `/notifications/${it.id}/image`)}?v=${this.mediaBust}` : "";
             const badgeCls = it.severity === "alert" ? " sentry-badge alr" : " sentry-badge";
             const vtag = it.has_video ? `<span class="sentry-vtag">▶ Vidéo</span>` : "";
-            return `<button type="button" class="sentry-card" data-ev-open="${idx}">
+            const vidPrev = it.has_video ? `${homeApi(S.homeId, `/notifications/${it.id}/video`)}?v=${this.mediaBust}` : "";
+            return `<button type="button" class="sentry-card" data-ev-open="${idx}"${vidPrev ? ` data-hover-vid="${esc(vidPrev)}"` : ""}>
               ${imgUrl ? `<img src="${esc(imgUrl)}" alt="" loading="lazy" />` : `<div class="sentry-ph">${ic("cam", 22)}</div>`}
               <span class="${badgeCls}">${esc(it.title)}</span>${vtag}
               <div class="sentry-meta"><b>${esc(it.detail.split("·")[0].trim() || "Caméra")}</b><span>${esc(hhmm)}</span></div>
@@ -1272,8 +1332,188 @@ export class CamerasPage implements Page {
     }
   };
 
+  private async loadCamConfigs(): Promise<void> {
+    const list = await getJSON<CameraConfig[]>(homeApi(S.homeId, "/camera-configs"));
+    if (!list) return;
+    this.camConfigs.clear();
+    for (const c of list) this.camConfigs.set(c.entity_id, c);
+    this.render();
+  }
+
+  private disconnectCamSse(): void {
+    if (this.evSource) {
+      try { this.evSource.close(); } catch { /* noop */ }
+      this.evSource = null;
+      this.evSourceHome = "";
+    }
+  }
+
+  private connectCamSse(): void {
+    if (!S.homeId || (this.evSource && this.evSourceHome === S.homeId)) return;
+    this.disconnectCamSse();
+    this.evSourceHome = S.homeId;
+    const es = new EventSource(homeApi(S.homeId, "/events"));
+    es.addEventListener("cam_event", (ev) => {
+      try {
+        const d = JSON.parse((ev as MessageEvent).data) as {
+          kind: string; id: number; entity_id?: string; title?: string; detail?: string; severity?: string; has_image?: boolean; has_video?: boolean;
+        };
+        this.mediaBust = Date.now();
+        void this.loadEvents();
+        this.studio?.reloadEvents();
+        if (d.kind === "new" && d.entity_id) {
+          this.pulseCamera(d.entity_id);
+          this.showToast(d);
+          // In "Auto" (activity-driven) wall mode, wake the alerting camera automatically!
+          if (this.wallMode === "auto" && this.supportsRtc(d.entity_id) && !this.rtcSessions.has(d.entity_id)) {
+            this.pausedRtc[d.entity_id] = false;
+            this.startOneRtc(d.entity_id, 0);
+          }
+        }
+      } catch { /* noop */ }
+    });
+    this.evSource = es;
+  }
+
+  private pulseCamera(entityId: string): void {
+    const prev = this.alertTimers.get(entityId);
+    if (prev != null) window.clearTimeout(prev);
+    const card = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(entityId)}"]`);
+    const row = this.root.querySelector<HTMLElement>(`.ca-mrow:has([data-open-cam="${CSS.escape(entityId)}"])`);
+    card?.classList.add("is-alert");
+    row?.classList.add("is-alert");
+    const tm = window.setTimeout(() => {
+      card?.classList.remove("is-alert");
+      row?.classList.remove("is-alert");
+      this.alertTimers.delete(entityId);
+    }, 12_000);
+    this.alertTimers.set(entityId, tm);
+  }
+
+  private showToast(d: { id: number; title?: string; detail?: string; has_image?: boolean }): void {
+    const wrap = this.root.querySelector<HTMLElement>('[data-b="toasts"]');
+    if (!wrap) return;
+    const el = document.createElement("button");
+    el.type = "button";
+    el.className = "ca-toast";
+    el.dataset.evId = String(d.id);
+    const img = d.has_image ? `<img src="${esc(homeApi(S.homeId, `/notifications/${d.id}/image`))}?v=${Date.now()}" alt="" />` : `<span class="ca-toast-ic">${ic("cam", 16)}</span>`;
+    el.innerHTML = `${img}<span><b>${esc(d.title || "Événement IA")}</b><small>${esc(d.detail || "")}</small></span><em>Voir →</em>`;
+    wrap.prepend(el);
+    while (wrap.children.length > 3) wrap.lastElementChild?.remove();
+    window.setTimeout(() => { el.classList.add("out"); window.setTimeout(() => el.remove(), 260); }, 7_500);
+  }
+
+  private onCardHoverIn = (e: Event) => {
+    const card = (e.target as HTMLElement)?.closest<HTMLElement>("[data-hover-vid]");
+    if (!card || card.querySelector("video.sentry-prev")) return;
+    const url = card.dataset.hoverVid;
+    if (!url) return;
+    const v = document.createElement("video");
+    v.className = "sentry-prev";
+    v.muted = true;
+    v.autoplay = true;
+    v.loop = true;
+    v.playsInline = true;
+    v.src = url;
+    card.prepend(v);
+    void v.play().catch(() => {});
+  };
+
+  private onCardHoverOut = (e: Event) => {
+    const card = (e.target as HTMLElement)?.closest<HTMLElement>("[data-hover-vid]");
+    if (!card) return;
+    const v = card.querySelector<HTMLVideoElement>("video.sentry-prev");
+    if (v) { v.pause(); v.removeAttribute("src"); v.load(); v.remove(); }
+  };
+
+  private setWallMode(mode: "live" | "auto" | "pause"): void {
+    this.wallMode = mode;
+    localStorage.setItem("dari_cams_wall_mode", mode);
+    localStorage.setItem("dari_cams_all_paused", mode === "pause" ? "1" : "0");
+    if (mode === "pause") {
+      this.setAllPaused(true);
+      return;
+    }
+    this.autoSlept = false;
+    for (const c of this.haCams()) {
+      if (!this.supportsRtc(c.entity_id)) continue;
+      if (mode === "live") {
+        this.pausedRtc[c.entity_id] = false;
+      } else {
+        const cfg = this.camConfigs.get(c.entity_id);
+        const keep = cfg?.power_mode === "always_on" || c.wired === true;
+        this.pausedRtc[c.entity_id] = !keep;
+        if (!keep) {
+          this.stopRtc(c.entity_id);
+          const card = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(c.entity_id)}"]`);
+          const v = card?.querySelector<HTMLVideoElement>("video");
+          const img = card?.querySelector<HTMLImageElement>("img[data-snap]");
+          const wk = card?.querySelector<HTMLElement>("[data-rtc-wake]");
+          const chip = card?.querySelector<HTMLElement>("[data-cam-chip]");
+          const qual = card?.querySelector<HTMLElement>("[data-rtc-qual]");
+          const st = card?.querySelector<HTMLElement>("[data-rtc-status]");
+          const btn = card?.querySelector<HTMLButtonElement>(`[data-rtc-toggle="${CSS.escape(c.entity_id)}"]`);
+          if (wk) wk.hidden = true;
+          if (v) v.hidden = true;
+          if (img) img.hidden = false;
+          if (chip) chip.className = "cam-chip snap";
+          if (qual) qual.textContent = "Veille Auto";
+          if (st) st.textContent = "Auto · réveil sur alerte";
+          if (btn) btn.textContent = "Direct";
+        }
+      }
+    }
+    this.startActiveRtc();
+    this.render();
+  }
+
   private onClick = async (e: Event) => {
     const t = e.target as HTMLElement;
+    const wallBtn = t.closest<HTMLButtonElement>("[data-wall]");
+    if (wallBtn) {
+      this.setWallMode(wallBtn.dataset.wall as "live" | "auto" | "pause");
+      return;
+    }
+    const aiBtn = t.closest<HTMLButtonElement>("[data-toggle-ai]");
+    if (aiBtn) {
+      e.stopPropagation();
+      const eid = aiBtn.dataset.toggleAi!;
+      const next = aiBtn.dataset.aiState !== "1";
+      aiBtn.disabled = true;
+      const r = await send<CameraConfig>("POST", homeApi(S.homeId, `/ha/camera/${encodeURIComponent(eid)}/toggle-ai`), { enabled: next });
+      aiBtn.disabled = false;
+      if (r.ok && r.data) {
+        this.camConfigs.set(eid, r.data);
+        this.render();
+      }
+      return;
+    }
+    const dashBtn = t.closest<HTMLButtonElement>("[data-dash-save]");
+    if (dashBtn) {
+      e.stopPropagation();
+      const eid = dashBtn.dataset.dashSave!;
+      const card = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(eid)}"]`);
+      const resEl = card?.querySelector<HTMLElement>("[data-ai-res]");
+      dashBtn.disabled = true;
+      const old = dashBtn.textContent;
+      dashBtn.textContent = "Export…";
+      const r = await send<{ ok: boolean; title?: string; has_video?: boolean }>(
+        "POST",
+        homeApi(S.homeId, `/ha/camera/${encodeURIComponent(eid)}/save-clip`),
+        {},
+      );
+      dashBtn.disabled = false;
+      dashBtn.textContent = old || "● −15 s";
+      if (resEl) {
+        resEl.hidden = false;
+        resEl.textContent = r.ok && r.data
+          ? `${r.data.title || "Clip −15 s"} archivé${r.data.has_video ? " (MP4 + photo)" : " (photo)"} ✓`
+          : (r.error ?? "Échec capture");
+      }
+      if (r.ok) { this.mediaBust = Date.now(); void this.loadEvents(); }
+      return;
+    }
     const alarmBtn = t.closest<HTMLButtonElement>("[data-alarm]");
     if (alarmBtn) {
       const eid = alarmBtn.dataset.alarm!;
@@ -1397,6 +1637,7 @@ export class CamerasPage implements Page {
     }
     if (t.closest('[data-act="lb-close"]') || t.matches('[data-b="ev-lb"]')) {
       this.root.querySelector<HTMLDialogElement>('[data-b="ev-lb"]')?.close();
+      if (location.hash.includes("?event=")) history.replaceState(null, "", "#cameras");
       return;
     }
     if (t.closest('[data-act="lb-prev"]')) { this.openLightbox(this.lbIdx - 1); return; }

@@ -34,6 +34,7 @@ pub struct HaEntity {
     pub supports_webrtc: bool,
     pub supports_blink_live: bool,
     pub online: Option<bool>,
+    pub wired: Option<bool>,
     pub brand: Option<String>,
     pub temperature_c: Option<f64>,
     pub wifi_dbm: Option<i64>,
@@ -376,6 +377,7 @@ pub async fn fetch_overview(
     });
     let mut blink_live_available = false;
     let mut blink_online_map: HashMap<String, bool> = HashMap::new();
+    let mut blink_wired_map: HashMap<String, bool> = HashMap::new();
     if has_any_blink {
         if let Ok(r) = client
             .get(format!("{base}/api/dari_blink_live/status"))
@@ -390,11 +392,14 @@ pub async fn fetch_overview(
                         blink_live_available = true;
                         if let Some(arr) = v.get("cameras").and_then(|a| a.as_array()) {
                             for c in arr {
-                                if let (Some(nm), Some(on)) = (
-                                    c.get("name").and_then(|s| s.as_str()),
-                                    c.get("online").and_then(|b| b.as_bool()),
-                                ) {
-                                    blink_online_map.insert(nm.trim().to_lowercase(), on);
+                                if let Some(nm) = c.get("name").and_then(|s| s.as_str()) {
+                                    let key = nm.trim().to_lowercase();
+                                    if let Some(on) = c.get("online").and_then(|b| b.as_bool()) {
+                                        blink_online_map.insert(key.clone(), on);
+                                    }
+                                    if let Some(wd) = c.get("wired").and_then(|b| b.as_bool()) {
+                                        blink_wired_map.insert(key, wd);
+                                    }
                                 }
                             }
                         }
@@ -501,6 +506,11 @@ pub async fn fetch_overview(
                 blink_online_map.get(&name.to_lowercase()).copied()
             } else if domain == "camera" {
                 Some(state != "unavailable" && state != "unknown")
+            } else {
+                None
+            },
+            wired: if domain == "camera" && is_blink {
+                blink_wired_map.get(&name.to_lowercase()).copied()
             } else {
                 None
             },
@@ -795,63 +805,204 @@ pub async fn proxy_blink_live(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
+fn snap_cache() -> &'static std::sync::Mutex<HashMap<String, (std::time::Instant, String, String, axum::body::Bytes)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (std::time::Instant, String, String, axum::body::Bytes)>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub fn fast_etag(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes.iter().step_by(32.min(bytes.len().max(1))) {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("\"{}-{h:016x}\"", bytes.len())
+}
+
+pub fn invalidate_snap_cache(entity_id: &str) {
+    if let Ok(mut g) = snap_cache().lock() {
+        g.retain(|k, _| !k.ends_with(entity_id));
+    }
+}
+
 pub async fn proxy_camera_snapshot(
     client: &reqwest::Client,
     url: &str,
     token: &str,
     entity_id: &str,
+    if_none_match: Option<&str>,
 ) -> Result<Response, StatusCode> {
     let base = clean_base(url);
     let tok = token.trim();
     if base.is_empty() || tok.is_empty() || !entity_id.starts_with("camera.") {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let cache_key = format!("{base}|{entity_id}");
+    if let Ok(g) = snap_cache().lock() {
+        if let Some((at, ct, etag, data)) = g.get(&cache_key) {
+            if at.elapsed() < Duration::from_secs(6) {
+                if if_none_match == Some(etag.as_str()) {
+                    return Response::builder()
+                        .status(StatusCode::NOT_MODIFIED)
+                        .header(header::ETAG, etag.as_str())
+                        .header(header::CACHE_CONTROL, "private, no-cache")
+                        .body(Body::empty())
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
+                }
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, ct.as_str())
+                    .header(header::ETAG, etag.as_str())
+                    .header(header::CACHE_CONTROL, "private, no-cache")
+                    .body(Body::from(data.clone()))
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        }
+    }
+
+    // Prefer fresh live frame extracted by dari_blink_live hub when a stream is warm/running
+    let mut fetched: Option<(String, axum::body::Bytes)> = None;
     if let Ok(fr) = client
         .get(format!("{base}/api/dari_blink_live/{entity_id}.jpg"))
         .bearer_auth(tok)
-        .timeout(Duration::from_millis(800))
+        .timeout(Duration::from_millis(600))
         .send()
         .await
     {
         if fr.status().is_success() {
             if let Ok(jb) = fr.bytes().await {
                 if jb.len() >= 4096 && jb.starts_with(&[0xFF, 0xD8]) {
-                    if let Ok(res) = Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, "image/jpeg")
-                        .header(header::CACHE_CONTROL, "no-store")
-                        .body(Body::from(jb))
-                    {
-                        return Ok(res);
-                    }
+                    fetched = Some(("image/jpeg".to_string(), jb));
                 }
             }
         }
     }
-    let resp = client
-        .get(format!("{base}/api/camera_proxy/{entity_id}"))
-        .bearer_auth(tok)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
 
-    if !resp.status().is_success() {
-        return Err(StatusCode::BAD_GATEWAY);
+    let (ct, bytes) = match fetched {
+        Some(pair) => pair,
+        None => {
+            let resp = client
+                .get(format!("{base}/api/camera_proxy/{entity_id}"))
+                .bearer_auth(tok)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            if !resp.status().is_success() {
+                return Err(StatusCode::BAD_GATEWAY);
+            }
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("image/jpeg")
+                .to_string();
+            let bytes = resp.bytes().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+            (ct, bytes)
+        }
+    };
+
+    let etag = fast_etag(&bytes);
+    if let Ok(mut g) = snap_cache().lock() {
+        if g.len() > 64 {
+            g.clear();
+        }
+        g.insert(cache_key, (std::time::Instant::now(), ct.clone(), etag.clone(), bytes.clone()));
     }
-    let ct = resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("image/jpeg")
-        .to_string();
-    let bytes = resp.bytes().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if if_none_match == Some(etag.as_str()) {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, etag)
+            .header(header::CACHE_CONTROL, "private, no-cache")
+            .body(Body::empty())
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
+    }
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, ct)
-        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::ETAG, etag)
+        .header(header::CACHE_CONTROL, "private, no-cache")
         .body(Body::from(bytes))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// Sync the set of wired `always_on` Blink cameras kept warm in `dari_blink_live` RAM for 0.2s live & AI.
+pub async fn sync_blink_warm(
+    client: &reqwest::Client,
+    ha_url: &str,
+    ha_token: &str,
+    entities: &[String],
+) {
+    let base = clean_base(ha_url);
+    let tok = ha_token.trim();
+    if base.is_empty() || tok.is_empty() {
+        return;
+    }
+    let _ = client
+        .post(format!("{base}/api/dari_blink_live/warm"))
+        .bearer_auth(tok)
+        .json(&json!({ "entities": entities }))
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await;
+}
+
+/// Grab the latest decoded live JPEG frame straight from `dari_blink_live`'s RAM ring (~50 ms, zero Blink API call).
+pub async fn fetch_blink_live_frame(
+    client: &reqwest::Client,
+    ha_url: &str,
+    ha_token: &str,
+    entity_id: &str,
+) -> Option<Vec<u8>> {
+    let base = clean_base(ha_url);
+    let tok = ha_token.trim();
+    let resp = client
+        .get(format!("{base}/api/dari_blink_live/{entity_id}.frame.jpg"))
+        .bearer_auth(tok)
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.len() >= 4096 && bytes.starts_with(&[0xFF, 0xD8]) {
+        Some(bytes.to_vec())
+    } else {
+        None
+    }
+}
+
+/// Export an exact zero-reencode MP4 clip from `dari_blink_live`'s 18s RAM pre-roll buffer (+ optional post_sec tail).
+pub async fn fetch_blink_preroll_clip(
+    client: &reqwest::Client,
+    ha_url: &str,
+    ha_token: &str,
+    entity_id: &str,
+    pre_sec: u8,
+    post_sec: u8,
+) -> Option<Vec<u8>> {
+    let base = clean_base(ha_url);
+    let tok = ha_token.trim();
+    let pre = pre_sec.clamp(3, 18);
+    let post = post_sec.clamp(0, 10);
+    let resp = client
+        .get(format!("{base}/api/dari_blink_live/{entity_id}.clip.mp4?pre_sec={pre}&post_sec={post}"))
+        .bearer_auth(tok)
+        .timeout(Duration::from_secs(post as u64 + 18))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.len() >= 8192 && bytes.get(4..8).map(|m| m == b"ftyp").unwrap_or(false) {
+        Some(bytes.to_vec())
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1694,6 +1845,19 @@ pub async fn bridge_camera_webrtc(
 
 /// Strict server-side authorization check: verifies `entity_id` belongs to `home_id`.
 /// Enforces HTTP 403 across snapshot proxy, WebRTC signaling, and HA service calls.
+fn acl_cache() -> &'static std::sync::Mutex<HashMap<String, (std::time::Instant, HashSet<String>)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (std::time::Instant, HashSet<String>)>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Immediately invalidate cached HA entity ACLs (called when assignments or integrations change).
+pub fn invalidate_acl_cache() {
+    if let Ok(mut g) = acl_cache().lock() {
+        g.clear();
+    }
+}
+
+/// Verify strict per-home entity ownership using a 20s in-RAM ACL cache (< 0.05 ms hot path vs ~50 ms HA WS RPC).
 pub async fn entity_belongs_to_home(
     client: &reqwest::Client,
     url: &str,
@@ -1713,8 +1877,26 @@ pub async fn entity_belongs_to_home(
     if integrations.is_empty() {
         return false;
     }
-    let allowed = allowed_entities_for_entries(client, &clean_base(url), token.trim(), integrations).await;
-    allowed.contains(entity_id)
+    let base = clean_base(url);
+    let mut ids: Vec<&str> = integrations.iter().map(|i| i.entry_id.as_str()).collect();
+    ids.sort_unstable();
+    let cache_key = format!("{base}|{home_id}|{}", ids.join(","));
+    if let Ok(g) = acl_cache().lock() {
+        if let Some((at, set)) = g.get(&cache_key) {
+            if at.elapsed() < Duration::from_secs(20) {
+                return set.contains(entity_id);
+            }
+        }
+    }
+    let allowed = allowed_entities_for_entries(client, &base, token.trim(), integrations).await;
+    let ok = allowed.contains(entity_id);
+    if let Ok(mut g) = acl_cache().lock() {
+        if g.len() > 64 {
+            g.clear();
+        }
+        g.insert(cache_key, (std::time::Instant::now(), allowed));
+    }
+    ok
 }
 
 fn format_camera_event_fr(ev_type: &str) -> Option<(&'static str, &'static str)> {

@@ -151,7 +151,7 @@ export async function loadNotifs(id = S.homeId): Promise<void> {
       if (typeof Notification !== "undefined" && Notification.permission === "granted" && localStorage.getItem("dari_browser_notifs") === "1") {
         const hName = S.homes.find((h) => h.id === id)?.name ?? id;
         const n = new Notification(`Dari · ${hName} — ${top.title}`, { body: top.detail });
-        n.onclick = () => { window.focus(); location.hash = top.category === "camera" ? "#cameras" : "#notifs"; };
+        n.onclick = () => { window.focus(); location.hash = top.category === "camera" ? `#cameras?event=${top.id}` : "#notifs"; };
       }
     }
     S.lastNotifId[id] = top.id;

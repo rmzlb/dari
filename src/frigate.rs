@@ -989,8 +989,59 @@ where
 pub struct YoloxDetection {
     pub label: String,
     pub label_fr: String,
+    #[serde(default)]
+    pub group: Option<String>,
     pub score: f64,
     pub bbox: [i32; 4],
+    #[serde(default)]
+    pub norm: Option<[f64; 4]>,
+}
+
+/// Filter YOLOX detections against per-camera class toggles & active drawn alert zones.
+pub fn filter_detections_for_config(
+    dets: &[YoloxDetection],
+    cfg: &crate::db::CameraConfigRecord,
+) -> Vec<YoloxDetection> {
+    let active_zones: Vec<&crate::db::CameraZone> = cfg.zones.iter().filter(|z| z.active).collect();
+    dets.iter()
+        .filter(|d| {
+            let grp = d.group.as_deref().unwrap_or(match d.label.as_str() {
+                "person" => "person",
+                "dog" | "cat" | "bird" => "animal",
+                "car" | "truck" | "bus" | "motorcycle" | "bicycle" => "vehicle",
+                _ => "other",
+            });
+            let class_ok = match grp {
+                "person" => cfg.notify_person,
+                "animal" => cfg.notify_animal,
+                "vehicle" => cfg.notify_vehicle,
+                _ => cfg.notify_motion,
+            };
+            if !class_ok {
+                return false;
+            }
+            if active_zones.is_empty() {
+                return true;
+            }
+            if let Some([x1, y1, x2, y2]) = d.norm {
+                let cx = (x1 + x2) * 0.5;
+                let cy = (y1 + y2) * 0.5;
+                // Trigger if detection center OR foot point overlaps any active zone (+3% margin)
+                let fy = y1 + (y2 - y1) * 0.85;
+                active_zones.iter().any(|z| {
+                    let zx1 = (z.x - 0.03).max(0.0);
+                    let zy1 = (z.y - 0.03).max(0.0);
+                    let zx2 = (z.x + z.w + 0.03).min(1.0);
+                    let zy2 = (z.y + z.h + 0.03).min(1.0);
+                    (cx >= zx1 && cx <= zx2 && cy >= zy1 && cy <= zy2)
+                        || (cx >= zx1 && cx <= zx2 && fy >= zy1 && fy <= zy2)
+                })
+            } else {
+                true
+            }
+        })
+        .cloned()
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -1015,10 +1066,23 @@ pub async fn classify_snapshot_yolox(
     jpg: &[u8],
     min_score: f64,
 ) -> Option<YoloxResult> {
+    classify_snapshot_yolox_ext(http, jpg, min_score, true).await
+}
+
+pub async fn classify_snapshot_yolox_ext(
+    http: &reqwest::Client,
+    jpg: &[u8],
+    min_score: f64,
+    annotate: bool,
+) -> Option<YoloxResult> {
     if jpg.len() < 4096 || !jpg.starts_with(&[0xFF, 0xD8]) {
         return None;
     }
-    let url = format!("{}/detect?format=jpg&min={:.2}", yolox_base_url(), min_score.clamp(0.2, 0.95));
+    let url = if annotate {
+        format!("{}/detect?format=jpg&min={:.2}", yolox_base_url(), min_score.clamp(0.2, 0.95))
+    } else {
+        format!("{}/detect?annotate=0&min={:.2}", yolox_base_url(), min_score.clamp(0.2, 0.95))
+    };
     let resp = http
         .post(&url)
         .header(reqwest::header::CONTENT_TYPE, "image/jpeg")

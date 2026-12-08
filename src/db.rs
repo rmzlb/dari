@@ -138,6 +138,18 @@ fn default_power_mode() -> String {
 fn default_wake_duration_sec() -> i64 {
     45
 }
+fn default_min_confidence() -> u8 { 48 }
+fn default_pre_roll_sec() -> u8 { 10 }
+fn default_post_roll_sec() -> u8 { 5 }
+fn default_all_days() -> Vec<u8> { vec![1, 2, 3, 4, 5, 6, 7] }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduleWindow {
+    pub start: String,
+    pub end: String,
+    #[serde(default = "default_all_days")]
+    pub days: Vec<u8>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CameraConfigRecord {
@@ -163,6 +175,22 @@ pub struct CameraConfigRecord {
     pub wake_sensor_entity: String, // optional binary_sensor.* / event.* HA trigger
     #[serde(default)]
     pub frigate_name: String,       // optional explicit Frigate camera slug override
+    #[serde(default = "default_true_db")]
+    pub notify_animal: bool,        // dogs, cats, birds
+    #[serde(default = "default_true_db")]
+    pub notify_vehicle: bool,       // cars, trucks, bikes, motorcycles
+    #[serde(default = "default_min_confidence")]
+    pub min_confidence: u8,         // 30..=90 % YOLOX confidence threshold
+    #[serde(default = "default_true_db")]
+    pub show_bbox: bool,            // draw crisp #22c55e emerald green bounding box
+    #[serde(default = "default_all_days")]
+    pub schedule_days: Vec<u8>,     // 1=Mon .. 7=Sun (Europe/Paris)
+    #[serde(default)]
+    pub schedule_windows: Vec<ScheduleWindow>, // optional multi-slot schedules
+    #[serde(default = "default_pre_roll_sec")]
+    pub pre_roll_sec: u8,           // 3..=18 s before trigger
+    #[serde(default = "default_post_roll_sec")]
+    pub post_roll_sec: u8,          // 2..=10 s after trigger
 }
 
 impl CameraConfigRecord {
@@ -186,6 +214,14 @@ impl CameraConfigRecord {
             wake_duration_sec: default_wake_duration_sec(),
             wake_sensor_entity: String::new(),
             frigate_name: String::new(),
+            notify_animal: true,
+            notify_vehicle: true,
+            min_confidence: default_min_confidence(),
+            show_bbox: true,
+            schedule_days: default_all_days(),
+            schedule_windows: Vec::new(),
+            pre_roll_sec: default_pre_roll_sec(),
+            post_roll_sec: default_post_roll_sec(),
         }
     }
 }

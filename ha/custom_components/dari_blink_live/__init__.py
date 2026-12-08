@@ -1,14 +1,16 @@
-"""Production multi-client Blink IMMIS live-stream hub for Dari & go2rtc.
+"""Production multi-client Blink IMMIS live-stream & pre-roll NVR hub for Dari + go2rtc.
 
-Key features:
+Features:
 - Reuses Home Assistant's already-authenticated Blink coordinator in memory (zero extra 2FA/secrets).
-- ONE shared IMMIS TLS producer per camera across unlimited concurrent consumers
-  (prevents Chrome/Safari Range double-fetch & tab switching from tripping Blink 307 System is busy).
-- Staggered per-network handshake lock so multiple cameras on the same Sync Module start cleanly.
-- 12s linger grace period after the last viewer disconnects (0 ms resume on card <-> Studio switch).
-- Seamless continuous auto-renew when Blink ends a cloud liveview window (holds stream open for go2rtc MSE!).
-- Captures a fresh live JPEG frame cache while streaming so overview thumbnails are never stale.
-- Clean teardown when idle (0% background traffic or battery drain once viewers leave).
+- ONE shared IMMIS TLS producer per camera across unlimited concurrent consumers.
+- 18-second rolling RAM MPEG-TS pre-roll ring buffer (~2.2 MB per active camera):
+  * Instant live startup (~0.2s) for wired cameras in `warm` mode (`POST /api/dari_blink_live/warm`).
+  * `GET /api/dari_blink_live/{eid}.clip.mp4?post_sec=5` captures the EXACT passage (pre-roll + event + post-roll)
+    with zero video re-encoding (`-c:v copy`, 0% CPU) — works even without a Blink Cloud subscription!
+  * `GET /api/dari_blink_live/{eid}.frame.jpg` decodes the latest live keyframe straight from RAM (~40 ms)
+    for continuous local YOLOX-s detection with ZERO extra Blink API calls!
+- Staggered per-network handshake lock + instant idle-sibling release on Sync Module switches.
+- Seamless continuous auto-renew when Blink closes a cloud liveview window.
 """
 from __future__ import annotations
 
@@ -32,17 +34,20 @@ DOMAIN = "dari_blink_live"
 CONFIG_SCHEMA = cv.empty_config_schema(DOMAIN)
 _LOGGER = logging.getLogger(__name__)
 
-LINGER_SEC = 12.0
-MAX_CONTINUOUS_SEC = 1800.0  # 30 min safety cap per uninterrupted watch
-STAGGER_GAP_SEC = 2.0        # Spacing between liveview starts on the same Blink Sync Module
+LINGER_SEC = 18.0
+LINGER_WIRED_SEC = 45.0
+MAX_CONTINUOUS_SEC = 1800.0
+PREROLL_SECONDS = 18.0
+PREROLL_MAX_BYTES = 2_800_000  # ~2.8 MB = ~22s of 720p Blink H.264 @ 100 KB/s
+STAGGER_GAP_SEC = 2.0
 
 _HUBS: dict[str, "BlinkCameraHub"] = {}
+_WARM_TARGETS: set[str] = set()
 _NET_START_LOCKS: dict[str, asyncio.Lock] = {}
 _NET_LAST_START: dict[str, float] = {}
 
 
 def _find_blink_camera(hass: HomeAssistant, entity_id: str):
-    """Resolve `camera.<slug>` to the live authenticated `blinkpy` BlinkCamera object."""
     st = hass.states.get(entity_id)
     attr_name = st.attributes.get("name") if st else None
     friendly = st.attributes.get("friendly_name") if st else None
@@ -66,7 +71,6 @@ def _find_blink_camera(hass: HomeAssistant, entity_id: str):
 
 
 def _build_immi_auth_header(serial: str, target: urllib.parse.ParseResult) -> bytearray:
-    """Build exact 122-byte Blink IMMIS binary authentication header."""
     hdr = bytearray([0x00, 0x00, 0x00, 0x28])
 
     def add_field(val: str, max_len: int) -> None:
@@ -87,15 +91,13 @@ def _build_immi_auth_header(serial: str, target: urllib.parse.ParseResult) -> by
 
 
 async def _quiet_command_done(blink, network_id, command_id) -> None:
-    """Close a Blink liveview command quietly without spamming blinkpy.auth logs on empty bodies."""
     if not command_id:
         return
     with suppress(Exception):
         url = f"{blink.urls.base_url}/network/{network_id}/command/{command_id}/done/"
-        headers = blink.auth.header
         session = blink.auth.session
         if session is not None:
-            async with session.post(url, headers=headers, timeout=5) as resp:
+            async with session.post(url, headers=blink.auth.header, timeout=5) as resp:
                 await resp.read()
 
 
@@ -107,11 +109,12 @@ LATENCY_PKT = bytes([
 
 
 class BlinkCameraHub:
-    """Shared single IMMIS session per camera with linger grace period & seamless auto-renew."""
+    """Shared single IMMIS session per camera with 18s RAM pre-roll ring, warm mode & auto-renew."""
 
     def __init__(self, hass: HomeAssistant, entity_id: str) -> None:
         self.hass = hass
         self.entity_id = entity_id
+        self.is_wired = False
         self.subscribers: set[asyncio.Queue[bytes | None]] = set()
         self._task: asyncio.Task | None = None
         self._stop_req = asyncio.Event()
@@ -119,21 +122,34 @@ class BlinkCameraHub:
         self._last_error: str | None = None
         self._empty_since: float | None = None
         self._session_started_at: float = 0.0
-        # Small ring buffer of recent TS chunks (~380 KB) for fast late-joiners
-        self._ring: deque[bytes] = deque()
-        self._ring_bytes = 0
+        # Fast late-joiner seed (~260 KB) + 18s pre-roll ring (deque of (mono_ts, chunk))
+        self._fast_ring: deque[bytes] = deque()
+        self._fast_bytes = 0
+        self._preroll: deque[tuple[float, bytes]] = deque()
+        self._preroll_bytes = 0
         self._pat_pmt: list[bytes] = []
         self.last_jpg: bytes | None = None
         self.last_jpg_ts: float = 0.0
+        self._last_chunk_ts: float = 0.0
         self._snap_busy = False
 
+    def is_warm(self) -> bool:
+        return self.entity_id in _WARM_TARGETS
+
+    def is_running(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    def ensure_warm(self) -> None:
+        if self.is_warm():
+            self._empty_since = None
+            self._ensure_running()
+
     def subscribe(self) -> asyncio.Queue[bytes | None]:
-        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=96)
-        # Pre-seed late joiners with PAT/PMT + recent TS chunks so ffmpeg/go2rtc locks instantly
+        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=128)
         for ch in self._pat_pmt:
             with suppress(asyncio.QueueFull):
                 q.put_nowait(ch)
-        for ch in self._ring:
+        for ch in self._fast_ring:
             with suppress(asyncio.QueueFull):
                 q.put_nowait(ch)
         self.subscribers.add(q)
@@ -143,30 +159,41 @@ class BlinkCameraHub:
 
     def unsubscribe(self, q: asyncio.Queue[bytes | None]) -> None:
         self.subscribers.discard(q)
-        if not self.subscribers:
+        if not self.subscribers and not self.is_warm():
             self._empty_since = time.monotonic()
 
     def _ensure_running(self) -> None:
-        if self._task is not None and not self._task.done():
+        if self.is_running():
             return
         self._stop_req.clear()
         self._first_chunk.clear()
         self._last_error = None
-        self._ring.clear()
-        self._ring_bytes = 0
+        self._fast_ring.clear()
+        self._fast_bytes = 0
         self._pat_pmt.clear()
         self._session_started_at = time.monotonic()
         self._task = self.hass.async_create_task(self._run_loop())
 
     def _broadcast(self, payload: bytes) -> None:
-        # Remember first few chunks (PAT/PMT) for late-joining clients
+        now = time.monotonic()
+        self._last_chunk_ts = now
         if len(self._pat_pmt) < 4:
             self._pat_pmt.append(payload)
-        self._ring.append(payload)
-        self._ring_bytes += len(payload)
-        while self._ring_bytes > 380_000 and len(self._ring) > 1:
-            old = self._ring.popleft()
-            self._ring_bytes -= len(old)
+
+        # Fast-joiner ring (~260 KB -> ~2.5s -> instant go2rtc H.264 SPS/PPS lock!)
+        self._fast_ring.append(payload)
+        self._fast_bytes += len(payload)
+        while self._fast_bytes > 260_000 and len(self._fast_ring) > 1:
+            self._fast_bytes -= len(self._fast_ring.popleft())
+
+        # Full 18-second pre-roll ring for exact Dashcam & AI event clips!
+        self._preroll.append((now, payload))
+        self._preroll_bytes += len(payload)
+        cutoff = now - PREROLL_SECONDS
+        while len(self._preroll) > 2 and (self._preroll_bytes > PREROLL_MAX_BYTES or self._preroll[0][0] < cutoff):
+            _, old = self._preroll.popleft()
+            self._preroll_bytes -= len(old)
+
         if not self._first_chunk.is_set():
             self._first_chunk.set()
         for q in list(self.subscribers):
@@ -175,58 +202,131 @@ class BlinkCameraHub:
                     q.get_nowait()
             with suppress(asyncio.QueueFull):
                 q.put_nowait(payload)
-        # Refresh in-memory JPEG thumbnail every 45s while streaming (0 extra Blink traffic!)
-        now = time.monotonic()
-        if not self._snap_busy and self._ring_bytes >= 180_000 and (now - self.last_jpg_ts > 45.0):
-            self._snap_busy = True
-            sample = b"".join(self._pat_pmt[:2]) + b"".join(self._ring)
-            self.hass.async_create_task(self._extract_live_jpg(sample))
 
-    async def _extract_live_jpg(self, ts_bytes: bytes) -> None:
+        # Background refresh of in-memory JPEG thumbnail every 25s while streaming (0 extra Blink traffic)
+        if not self._snap_busy and self._fast_bytes >= 140_000 and (now - self.last_jpg_ts > 25.0):
+            self._snap_busy = True
+            sample = b"".join(self._pat_pmt[:2]) + b"".join(self._fast_ring)
+            self.hass.async_create_task(self._decode_jpg_bg(sample))
+
+    async def _decode_jpg_bytes(self, ts_bytes: bytes) -> bytes | None:
+        if len(ts_bytes) < 20_000:
+            return None
         try:
             proc = await asyncio.create_subprocess_exec(
                 "/usr/bin/ffmpeg", "-hide_banner", "-loglevel", "quiet",
+                "-fflags", "+discardcorrupt",
+                "-analyzeduration", "3000000", "-probesize", "2000000",
                 "-f", "mpegts", "-i", "pipe:0",
-                "-frames:v", "1", "-q:v", "4", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+                "-frames:v", "1", "-q:v", "3",
+                "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            out, _ = await asyncio.wait_for(proc.communicate(ts_bytes), timeout=6)
+            out, _ = await asyncio.wait_for(proc.communicate(ts_bytes), timeout=5)
             if out and len(out) >= 4096 and out[:2] == b"\xff\xd8":
-                self.last_jpg = out
-                self.last_jpg_ts = time.monotonic()
+                return out
         except Exception:
             pass
+        return None
+
+    async def _decode_jpg_bg(self, ts_bytes: bytes) -> None:
+        try:
+            out = await self._decode_jpg_bytes(ts_bytes)
+            if out:
+                self.last_jpg = out
+                self.last_jpg_ts = time.monotonic()
         finally:
             self._snap_busy = False
 
+    async def grab_fresh_frame(self) -> bytes | None:
+        """Decode the newest live frame straight from the active RAM ring (~50 ms, zero Blink API call)."""
+        if time.monotonic() - self._last_chunk_ts > 12.0 or self._fast_bytes < 40_000:
+            return None
+        sample = b"".join(self._pat_pmt[:2]) + b"".join(self._fast_ring)
+        out = await self._decode_jpg_bytes(sample)
+        if out:
+            self.last_jpg = out
+            self.last_jpg_ts = time.monotonic()
+        return out
+
+    async def export_preroll_mp4(self, pre_sec: float = 12.0, post_sec: float = 0.0) -> bytes | None:
+        """Export an exact zero-reencode MP4 clip from RAM pre-roll (+ optional post_sec live tail)."""
+        if post_sec > 0 and self.is_running():
+            # Hold a lightweight subscriber reference during post-roll so stream doesn't idle out
+            hold_q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=4)
+            self.subscribers.add(hold_q)
+            try:
+                await asyncio.sleep(min(12.0, post_sec))
+            finally:
+                self.unsubscribe(hold_q)
+
+        if self._preroll_bytes < 40_000:
+            return None
+        now = time.monotonic()
+        window = min(PREROLL_SECONDS + 12.0, max(4.0, pre_sec + post_sec))
+        cutoff = now - window
+        parts = list(self._pat_pmt[:2]) + [b for (ts, b) in self._preroll if ts >= cutoff]
+        ts_raw = b"".join(parts)
+        if len(ts_raw) < 40_000:
+            return None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "/usr/bin/ffmpeg", "-hide_banner", "-loglevel", "quiet",
+                "-fflags", "+genpts+igndts+discardcorrupt",
+                "-analyzeduration", "5000000", "-probesize", "3000000",
+                "-f", "mpegts", "-i", "pipe:0",
+                "-map", "0:v:0", "-c:v", "copy", "-an",
+                "-f", "mp4",
+                "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                "pipe:1",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(ts_raw), timeout=14)
+            if out and len(out) >= 8192 and out[4:8] == b"ftyp":
+                return out
+        except Exception:
+            pass
+        return None
+
     def _idle_expired(self) -> bool:
+        if self.is_warm():
+            return False
+        linger = LINGER_WIRED_SEC if self.is_wired else LINGER_SEC
         return (
             not self.subscribers
             and self._empty_since is not None
-            and (time.monotonic() - self._empty_since) >= LINGER_SEC
+            and (time.monotonic() - self._empty_since) >= linger
         )
 
     async def _request_liveview_staggered(self, cam, blink):
-        # Blink Mini (owl / mini) connects direct over Wi-Fi; Outdoor/Doorbell share Sync Module RF
         is_mini = (getattr(cam, "camera_type", "") or "").lower() in ("mini", "owl")
+        self.is_wired = is_mini or (getattr(cam, "battery", None) is None)
         key = f"mini:{cam.camera_id}" if is_mini else f"net:{cam.network_id}"
         lock = _NET_START_LOCKS.setdefault(key, asyncio.Lock())
         async with lock:
-            # Immediately release any idle lingering sibling hub on the same Sync Module so camera switches are instant!
+            # Release any idle lingering sibling on the same Sync Module for instant camera switches
             if not is_mini:
                 freed = False
                 for other_eid, other_hub in list(_HUBS.items()):
-                    if other_eid != self.entity_id and not other_hub.subscribers and other_hub._task and not other_hub._task.done():
+                    if (
+                        other_eid != self.entity_id
+                        and not other_hub.subscribers
+                        and not other_hub.is_warm()
+                        and other_hub.is_running()
+                    ):
                         other_hub._stop_req.set()
                         freed = True
                 if freed:
-                    await asyncio.sleep(0.8)
+                    await asyncio.sleep(0.7)
             last = _NET_LAST_START.get(key, 0.0)
             wait = STAGGER_GAP_SEC - (time.monotonic() - last)
             if wait > 0:
                 await asyncio.sleep(wait)
+            resp = None
             for attempt in range(3):
                 resp = await blink_api.request_camera_liveview(
                     blink, cam.network_id, cam.camera_id, camera_type=cam.camera_type
@@ -237,8 +337,7 @@ class BlinkCameraHub:
                 code = resp.get("code") if isinstance(resp, dict) else None
                 msg = str(resp.get("message", "")) if isinstance(resp, dict) else str(resp)
                 if code == 307 or "busy" in msg.lower():
-                    _LOGGER.info("Blink %s busy (307), retrying in %ds...", self.entity_id, 2 + attempt * 2)
-                    await asyncio.sleep(2 + attempt * 2)
+                    await asyncio.sleep(2.5 + attempt * 2.5)
                     if self._idle_expired() or self._stop_req.is_set():
                         return resp
                     continue
@@ -251,8 +350,7 @@ class BlinkCameraHub:
             while not self._stop_req.is_set():
                 if self._idle_expired():
                     break
-                if time.monotonic() - self._session_started_at > MAX_CONTINUOUS_SEC:
-                    _LOGGER.info("Blink hub %s reached 30m cap, closing cleanly", self.entity_id)
+                if not self.is_warm() and (time.monotonic() - self._session_started_at > MAX_CONTINUOUS_SEC):
                     break
 
                 cam, blink = _find_blink_camera(self.hass, self.entity_id)
@@ -261,6 +359,9 @@ class BlinkCameraHub:
                     break
                 if getattr(cam, "online", True) is False:
                     self._last_error = "Caméra Blink hors ligne"
+                    if self.is_warm():
+                        await asyncio.sleep(45.0)
+                        continue
                     break
 
                 try:
@@ -268,20 +369,20 @@ class BlinkCameraHub:
                 except Exception as err:
                     self._last_error = f"Erreur API Blink: {err}"
                     failures += 1
-                    if failures >= 3 or not self.subscribers:
+                    if not self.is_warm() and (failures >= 3 or not self.subscribers):
                         break
-                    await asyncio.sleep(2.5)
+                    await asyncio.sleep(min(30.0, 4.0 * failures))
                     continue
 
                 server_url = resp.get("server", "") if isinstance(resp, dict) else ""
                 command_id = resp.get("command_id") if isinstance(resp, dict) else None
-                poll_iv = max(2, int(resp.get("polling_interval", 2) or 2)) if isinstance(resp, dict) else 2
+                poll_iv = max(3, int(resp.get("polling_interval", 3) or 3)) if isinstance(resp, dict) else 3
                 if not server_url.startswith("immis://"):
-                    self._last_error = (resp.get("message") if isinstance(resp, dict) else None) or "Liveview Blink indisponible"
+                    self._last_error = (resp.get("message") if isinstance(resp, dict) else None) or "Liveview Blink occupé"
                     failures += 1
-                    if failures >= 2 or not self.subscribers:
+                    if not self.is_warm() and (failures >= 2 or not self.subscribers):
                         break
-                    await asyncio.sleep(3.0)
+                    await asyncio.sleep(min(25.0, 4.0 * failures))
                     continue
 
                 got_bytes = await self._pump_single_immi(cam, blink, server_url, command_id, poll_iv)
@@ -289,21 +390,19 @@ class BlinkCameraHub:
                     failures = 0
                 else:
                     failures += 1
-                    if failures >= 3:
+                    if not self.is_warm() and failures >= 3:
                         self._last_error = "Aucun flux vidéo reçu de Blink"
                         break
 
-                if self._stop_req.is_set() or self._idle_expired() or not self.subscribers:
+                if self._stop_req.is_set() or self._idle_expired() or (not self.subscribers and not self.is_warm()):
                     break
-                # Brief breath before seamlessly chaining the next IMMIS liveview window!
-                _LOGGER.info("Blink hub %s chaining next live window (%d viewer(s))...", self.entity_id, len(self.subscribers))
-                await asyncio.sleep(1.0)
+                # Gentle pause before seamlessly chaining next IMMIS window
+                await asyncio.sleep(1.5 if self.subscribers else 4.0)
         finally:
             self._first_chunk.set()
             for q in list(self.subscribers):
                 with suppress(asyncio.QueueFull):
                     q.put_nowait(None)
-            _LOGGER.info("Blink hub %s stopped cleanly", self.entity_id)
 
     async def _pump_single_immi(self, cam, blink, server_url: str, command_id, poll_iv: int) -> int:
         target = urllib.parse.urlparse(server_url)
@@ -371,7 +470,7 @@ class BlinkCameraHub:
 
         async def poll_loop():
             try:
-                await asyncio.sleep(max(3, poll_iv))
+                await asyncio.sleep(poll_iv)
                 while not end_ev.is_set() and not self._stop_req.is_set() and command_id:
                     st = await blink_api.request_command_status(blink, cam.network_id, command_id)
                     if isinstance(st, dict):
@@ -382,7 +481,7 @@ class BlinkCameraHub:
                             if cmd.get("id") == command_id and cmd.get("state_condition") in ("done", "error", "failed"):
                                 end_ev.set()
                                 return
-                    await asyncio.sleep(max(3, poll_iv))
+                    await asyncio.sleep(poll_iv)
             except Exception:
                 pass
 
@@ -428,29 +527,98 @@ class DariBlinkStatusView(HomeAssistantView):
                         "name": k.strip(),
                         "type": getattr(c, "camera_type", None),
                         "online": getattr(c, "online", None),
+                        "wired": (getattr(c, "camera_type", "") or "").lower() in ("mini", "owl") or getattr(c, "battery", None) is None,
                     })
-        active = {eid: len(h.subscribers) for eid, h in _HUBS.items() if h._task and not h._task.done()}
-        return web.json_response({"ok": True, "cameras": cams, "active": active})
+        active = {
+            eid: {
+                "viewers": len(h.subscribers),
+                "warm": h.is_warm(),
+                "preroll_kb": h._preroll_bytes // 1024,
+            }
+            for eid, h in _HUBS.items()
+            if h.is_running()
+        }
+        return web.json_response({"ok": True, "cameras": cams, "active": active, "warm": sorted(_WARM_TARGETS)})
+
+
+class DariBlinkWarmView(HomeAssistantView):
+    """Sync the set of wired `always_on` Blink cameras kept warm in RAM for 0.2s live & continuous YOLOX AI."""
+    url = "/api/dari_blink_live/warm"
+    name = "api:dari_blink_live:warm"
+    requires_auth = True
+
+    async def post(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "invalid json"}, status=400)
+        wanted = {str(e) for e in (body.get("entities") or []) if str(e).startswith("camera.")}
+        removed = _WARM_TARGETS - wanted
+        _WARM_TARGETS.clear()
+        _WARM_TARGETS.update(wanted)
+        for eid in removed:
+            h = _HUBS.get(eid)
+            if h and not h.subscribers:
+                h._empty_since = time.monotonic()
+        for eid in wanted:
+            cam, _ = _find_blink_camera(hass, eid)
+            if cam and getattr(cam, "online", True) is not False:
+                _get_hub(hass, eid).ensure_warm()
+        return web.json_response({"ok": True, "warm": sorted(_WARM_TARGETS)})
 
 
 class DariBlinkSnapView(HomeAssistantView):
-    url = r"/api/dari_blink_live/{entity_id}.jpg"
+    url = r"/api/dari_blink_live/{entity_id:camera\.[a-zA-Z0-9_]+}.jpg"
     name = "api:dari_blink_live:snap"
     requires_auth = True
 
     async def get(self, request: web.Request, entity_id: str) -> web.Response:
         hub = _HUBS.get(entity_id)
         if hub and hub.last_jpg:
-            return web.Response(
-                body=hub.last_jpg,
-                content_type="image/jpeg",
-                headers={"Cache-Control": "no-store"},
-            )
+            return web.Response(body=hub.last_jpg, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
         return web.Response(status=404)
 
 
+class DariBlinkFrameView(HomeAssistantView):
+    """Decode the very latest live keyframe straight from the active RAM ring (~50 ms, zero Blink API call)."""
+    url = r"/api/dari_blink_live/{entity_id:camera\.[a-zA-Z0-9_]+}.frame.jpg"
+    name = "api:dari_blink_live:frame"
+    requires_auth = True
+
+    async def get(self, request: web.Request, entity_id: str) -> web.Response:
+        hub = _HUBS.get(entity_id)
+        if not hub or not hub.is_running():
+            return web.Response(status=404)
+        jpg = await hub.grab_fresh_frame()
+        if not jpg:
+            return web.Response(status=404)
+        return web.Response(body=jpg, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+class DariBlinkClipView(HomeAssistantView):
+    """Export an exact zero-reencode MP4 from the 18s RAM pre-roll buffer (+ optional post_sec live tail)."""
+    url = r"/api/dari_blink_live/{entity_id:camera\.[a-zA-Z0-9_]+}.clip.mp4"
+    name = "api:dari_blink_live:clip"
+    requires_auth = True
+
+    async def get(self, request: web.Request, entity_id: str) -> web.Response:
+        hub = _HUBS.get(entity_id)
+        if not hub:
+            return web.Response(status=404)
+        try:
+            pre_sec = max(3.0, min(18.0, float(request.query.get("pre_sec", "12"))))
+            post_sec = max(0.0, min(10.0, float(request.query.get("post_sec", "0"))))
+        except ValueError:
+            pre_sec, post_sec = 12.0, 0.0
+        mp4 = await hub.export_preroll_mp4(pre_sec=pre_sec, post_sec=post_sec)
+        if not mp4:
+            return web.Response(status=404)
+        return web.Response(body=mp4, content_type="video/mp4", headers={"Cache-Control": "no-store"})
+
+
 class DariBlinkStreamView(HomeAssistantView):
-    url = r"/api/dari_blink_live/{entity_id}.{fmt:(mp4|ts|mjpeg)}"
+    url = r"/api/dari_blink_live/{entity_id:camera\.[a-zA-Z0-9_]+}.{fmt:(mp4|ts|mjpeg)}"
     name = "api:dari_blink_live:stream"
     requires_auth = True
 
@@ -467,7 +635,6 @@ class DariBlinkStreamView(HomeAssistantView):
         hub = _get_hub(hass, entity_id)
         q = hub.subscribe()
         try:
-            # Wait briefly for first TS chunk so offline/error cameras return clean 502 instead of empty 200
             if q.empty() and not hub._first_chunk.is_set():
                 with suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(hub._first_chunk.wait(), timeout=20)
@@ -477,10 +644,7 @@ class DariBlinkStreamView(HomeAssistantView):
             if fmt == "ts":
                 resp = web.StreamResponse(
                     status=200,
-                    headers={
-                        "Content-Type": "video/mp2t",
-                        "Cache-Control": "no-store, no-cache, must-revalidate",
-                    },
+                    headers={"Content-Type": "video/mp2t", "Cache-Control": "no-store, no-cache, must-revalidate"},
                 )
                 await resp.prepare(request)
                 try:
@@ -498,43 +662,26 @@ class DariBlinkStreamView(HomeAssistantView):
             if fmt == "mp4":
                 ctype = "video/mp4"
                 ff_args = [
-                    "-map", "0:v:0",
-                    "-c:v", "copy",
-                    "-an",
-                    "-f", "mp4",
-                    "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-                    "pipe:1",
+                    "-map", "0:v:0", "-c:v", "copy", "-an",
+                    "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "pipe:1",
                 ]
             else:
                 ctype = "multipart/x-mixed-replace; boundary=dari"
                 ff_args = [
-                    "-map", "0:v:0",
-                    "-vf", "fps=10",
-                    "-c:v", "mjpeg", "-q:v", "5",
-                    "-f", "mpjpeg", "-boundary_tag", "dari",
-                    "pipe:1",
+                    "-map", "0:v:0", "-vf", "fps=10", "-c:v", "mjpeg", "-q:v", "5",
+                    "-f", "mpjpeg", "-boundary_tag", "dari", "pipe:1",
                 ]
 
             proc = await asyncio.create_subprocess_exec(
-                "/usr/bin/ffmpeg",
-                "-hide_banner", "-loglevel", "error",
-                "-fflags", "+nobuffer+genpts+igndts+discardcorrupt",
-                "-flags", "low_delay",
-                "-analyzeduration", "5000000",
-                "-probesize", "3000000",
-                "-f", "mpegts", "-i", "pipe:0",
-                *ff_args,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
+                "/usr/bin/ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-fflags", "+nobuffer+genpts+igndts+discardcorrupt", "-flags", "low_delay",
+                "-analyzeduration", "5000000", "-probesize", "3000000",
+                "-f", "mpegts", "-i", "pipe:0", *ff_args,
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             )
-
             resp = web.StreamResponse(
                 status=200,
-                headers={
-                    "Content-Type": ctype,
-                    "Cache-Control": "no-store, no-cache, must-revalidate",
-                },
+                headers={"Content-Type": ctype, "Cache-Control": "no-store, no-cache, must-revalidate"},
             )
             prepared = False
             done = asyncio.Event()
@@ -597,7 +744,10 @@ class DariBlinkStreamView(HomeAssistantView):
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     hass.http.register_view(DariBlinkStatusView())
+    hass.http.register_view(DariBlinkWarmView())
+    hass.http.register_view(DariBlinkFrameView())
+    hass.http.register_view(DariBlinkClipView())
     hass.http.register_view(DariBlinkSnapView())
     hass.http.register_view(DariBlinkStreamView())
-    _LOGGER.info("Dari Blink Live Hub registered (/api/dari_blink_live/{entity_id}.{ts,mp4,mjpeg,jpg})")
+    _LOGGER.info("Dari Blink Live Hub v3 registered (18s pre-roll + warm mode + live frame decode)")
     return True
