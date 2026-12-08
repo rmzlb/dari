@@ -128,9 +128,13 @@ pub struct CameraZone {
     pub h: f64,
     #[serde(default = "default_true_db")]
     pub active: bool,
+    /// `"include"` (alert zone, default) or `"exclude"` (Frigate-style object filter mask)
+    #[serde(default = "default_zone_mode")]
+    pub mode: String,
 }
 
 fn default_true_db() -> bool { true }
+fn default_zone_mode() -> String { "include".to_string() }
 
 fn default_power_mode() -> String {
     "battery_pir".to_string()
@@ -239,6 +243,8 @@ pub struct NotificationRecord {
     pub has_image: bool,
     pub has_video: bool,
     pub read: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -503,6 +509,7 @@ impl Db {
         )?;
         let _ = conn.execute("ALTER TABLE notifications ADD COLUMN image_path TEXT", []);
         let _ = conn.execute("ALTER TABLE notifications ADD COLUMN video_path TEXT", []);
+        let _ = conn.execute("ALTER TABLE notifications ADD COLUMN meta_json TEXT", []);
         let _ = conn.execute("ALTER TABLE homes ADD COLUMN ha_url TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE homes ADD COLUMN ha_token TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE homes ADD COLUMN address TEXT NOT NULL DEFAULT ''", []);
@@ -1922,7 +1929,7 @@ impl Db {
             )
             .unwrap_or(0) as usize;
         let mut stmt = match c.prepare(
-            "SELECT id, ts, home_id, category, severity, title, detail, entity_id, image_path, video_path, read
+            "SELECT id, ts, home_id, category, severity, title, detail, entity_id, image_path, video_path, read, meta_json
              FROM notifications WHERE home_id = ?1 ORDER BY ts DESC, id DESC LIMIT ?2",
         ) {
             Ok(s) => s,
@@ -1932,6 +1939,8 @@ impl Db {
             .query_map(params![home_id, limit as i64], |r| {
                 let img: Option<String> = r.get(8)?;
                 let vid: Option<String> = r.get(9)?;
+                let meta_raw: Option<String> = r.get(11).ok().flatten();
+                let meta = meta_raw.as_deref().and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok());
                 Ok(NotificationRecord {
                     id: r.get(0)?,
                     ts: r.get(1)?,
@@ -1944,6 +1953,7 @@ impl Db {
                     has_image: img.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
                     has_video: vid.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
                     read: r.get::<_, i64>(10)? != 0,
+                    meta,
                 })
             })
             .ok()
@@ -1992,7 +2002,7 @@ impl Db {
             .map(|s| format!("%{s}%"));
 
         let mut stmt = match c.prepare(
-            "SELECT id, ts, home_id, category, severity, title, detail, entity_id, image_path, video_path, read
+            "SELECT id, ts, home_id, category, severity, title, detail, entity_id, image_path, video_path, read, meta_json
              FROM notifications
              WHERE home_id = ?1
                AND ts >= ?2
@@ -2008,6 +2018,8 @@ impl Db {
             .query_map(params![home_id, min_ts, cat, pat, limit as i64], |r| {
                 let img: Option<String> = r.get(8)?;
                 let vid: Option<String> = r.get(9)?;
+                let meta_raw: Option<String> = r.get(11).ok().flatten();
+                let meta = meta_raw.as_deref().and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok());
                 Ok(NotificationRecord {
                     id: r.get(0)?,
                     ts: r.get(1)?,
@@ -2020,6 +2032,7 @@ impl Db {
                     has_image: img.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
                     has_video: vid.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
                     read: r.get::<_, i64>(10)? != 0,
+                    meta,
                 })
             })
             .ok()
@@ -2049,6 +2062,46 @@ impl Db {
     pub fn set_notification_video(&self, id: i64, video_path: &str) -> rusqlite::Result<()> {
         let c = self.conn.lock().unwrap();
         c.execute("UPDATE notifications SET video_path = ?1 WHERE id = ?2", params![video_path, id])?;
+        Ok(())
+    }
+
+    pub fn set_notification_meta(&self, id: i64, meta_json: &str) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute("UPDATE notifications SET meta_json = ?1 WHERE id = ?2", params![meta_json, id])?;
+        Ok(())
+    }
+
+    pub fn merge_notification_clip_timing(
+        &self,
+        id: i64,
+        trigger_offset_sec: Option<f64>,
+        clip_duration_sec: Option<f64>,
+    ) -> rusqlite::Result<()> {
+        if trigger_offset_sec.is_none() && clip_duration_sec.is_none() {
+            return Ok(());
+        }
+        let c = self.conn.lock().unwrap();
+        let cur: Option<String> = c
+            .query_row("SELECT meta_json FROM notifications WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?
+            .flatten();
+        let mut val = cur
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(obj) = val.as_object_mut() {
+            if let Some(off) = trigger_offset_sec {
+                obj.insert("trigger_offset_sec".to_string(), serde_json::json!(off));
+            }
+            if let Some(dur) = clip_duration_sec {
+                obj.insert("clip_duration_sec".to_string(), serde_json::json!(dur));
+            }
+        }
+        c.execute(
+            "UPDATE notifications SET meta_json = ?1 WHERE id = ?2",
+            params![val.to_string(), id],
+        )?;
         Ok(())
     }
 

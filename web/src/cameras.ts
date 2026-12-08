@@ -2,7 +2,7 @@
    WebRTC sessions run ONLY while this page is active and the browser tab is visible; leaving the
    page or hiding the tab immediately closes the WebSocket so HA tears down the cloud stream. */
 import { getJSON, homeApi, send } from "./api";
-import { CameraStudio, type CameraConfig } from "./camera-studio";
+import { CameraStudio, renderAiOverlayHtml, type CameraConfig, type StudioTab } from "./camera-studio";
 import { HaFlow } from "./ha-flow";
 import { startGo2rtcMse } from "./mse-player";
 import { pinButton, placementOf, PlaceTwin } from "./place";
@@ -202,6 +202,10 @@ export class CamerasPage implements Page {
   private evSourceHome = "";
   private alertTimers = new Map<string, number>();
   private pendingDeepEvent: number | null = null;
+  private pendingRouteSlug: string | null = null;
+  private pendingRouteTab: StudioTab = "live";
+  private lbShowBoxes = true;
+  private lbMode: "video" | "image" = "video";
   private rtcSessions = new Map<string, RtcHandle>();
   private hideTimer: number | null = null;
   private lastActiveAt = Date.now();
@@ -286,8 +290,10 @@ export class CamerasPage implements Page {
             <div class="dm-hd-acts">
               <div class="seg sm" data-b="lb-sw" hidden>
                 <button type="button" data-lbm="video" aria-pressed="true">Vidéo</button>
-                <button type="button" data-lbm="image" aria-pressed="false">Photo</button>
+                <button type="button" data-lbm="image" aria-pressed="false">Photo IA</button>
               </div>
+              <button type="button" class="btn sm on-green" data-act="lb-box" hidden title="Afficher/masquer le cadre vert IA sur la vidéo">Cadre IA</button>
+              <button type="button" class="btn sm" data-act="lb-trig" hidden title="Aller au moment exact de la détection">⌖ Pic</button>
               <button type="button" class="btn sm" data-act="lb-prev" aria-label="Précédent">←</button>
               <button type="button" class="btn sm" data-act="lb-next" aria-label="Suivant">→</button>
               <a class="btn sm" data-b="lb-dl" download>Télécharger</a>
@@ -326,14 +332,111 @@ export class CamerasPage implements Page {
     this.flow = new HaFlow(S.homeId, () => loadHa());
     this.timers.push(window.setInterval(() => this.refreshSnapshots(), 45_000));
     if (!isPrimary()) this.timers.push(window.setInterval(() => loadHa(), 60_000));
-    const mEv = location.hash.match(/[?&]event=(\d+)/);
-    if (mEv) this.pendingDeepEvent = Number(mEv[1]);
+    this.readHashIntent();
     root.addEventListener("pointerenter", this.onCardHoverIn, true);
     root.addEventListener("pointerleave", this.onCardHoverOut, true);
     this.render();
     void this.loadCamConfigs();
     void this.loadEvents();
     this.connectCamSse();
+  }
+
+  private camSlug(entityId: string): string {
+    const raw = entityId.replace(/^camera\./i, "").toLowerCase();
+    const dup = raw.match(/^([a-z0-9_]+)_camera_\1$/);
+    return dup ? dup[1] : raw;
+  }
+
+  private findCamBySlug(slug: string): string | null {
+    const want = decodeURIComponent(slug).trim().toLowerCase();
+    if (!want) return null;
+    for (const c of this.haCams()) {
+      const eid = c.entity_id.toLowerCase();
+      if (eid === want || eid === `camera.${want}` || this.camSlug(eid) === want) return c.entity_id;
+    }
+    return null;
+  }
+
+  private parseCamHash(): { slug: string | null; tab: StudioTab; eventId: number | null } {
+    const h = location.hash.replace(/^#/, "");
+    const [pathPart, qs = ""] = h.split("?");
+    const segs = pathPart.split("/").filter(Boolean);
+    const slug = segs[0] === "cameras" && segs[1] ? decodeURIComponent(segs[1]) : null;
+    const rawTab = segs[0] === "cameras" && segs[2] ? segs[2].toLowerCase() : "live";
+    const tab: StudioTab = (["live", "zones", "triggers", "events"].includes(rawTab) ? rawTab : "live") as StudioTab;
+    const mEv = qs.match(/(?:^|&)event=(\d+)/);
+    return { slug, tab, eventId: mEv ? Number(mEv[1]) : null };
+  }
+
+  private readHashIntent(): void {
+    const r = this.parseCamHash();
+    this.pendingRouteSlug = r.slug;
+    this.pendingRouteTab = r.tab;
+    this.pendingDeepEvent = r.eventId;
+  }
+
+  private updateBreadcrumb(camName?: string | null): void {
+    const el = document.querySelector<HTMLElement>('[data-b="cur-sec"]');
+    if (el && S.section === "cameras") {
+      el.textContent = camName ? `Caméras / ${camName}` : "Caméras";
+    }
+  }
+
+  private syncHash(push = false, evOverride?: number | null): void {
+    if (S.section !== "cameras") return;
+    let next = "#cameras";
+    if (this.selectedCam) {
+      next = `#cameras/${encodeURIComponent(this.camSlug(this.selectedCam))}`;
+      const tab = this.studio?.getTab() ?? "live";
+      if (tab !== "live") next += `/${tab}`;
+      const evId = evOverride !== undefined ? evOverride : (this.studio?.getReplayEventId() ?? null);
+      if (evId != null) next += `?event=${evId}`;
+    } else if (evOverride != null) {
+      next = `#cameras?event=${evOverride}`;
+    }
+    if (location.hash === next) return;
+    if (push) history.pushState(null, "", location.pathname + next);
+    else history.replaceState(null, "", location.pathname + next);
+  }
+
+  onRoute(): void {
+    const r = this.parseCamHash();
+    if (!r.slug) {
+      if (this.studio || this.selectedCam) {
+        this.closeStudio(false, true);
+        this.startActiveRtc();
+      }
+      this.updateBreadcrumb(null);
+      if (r.eventId != null) {
+        const idx = this.lbFiltered.findIndex((x) => x.id === r.eventId);
+        if (idx !== -1) this.openLightbox(idx);
+        else this.pendingDeepEvent = r.eventId;
+      } else {
+        const dlg = this.root.querySelector<HTMLDialogElement>('[data-b="ev-lb"]');
+        if (dlg?.open) dlg.close();
+      }
+      return;
+    }
+    const eid = this.findCamBySlug(r.slug);
+    if (!eid) {
+      this.pendingRouteSlug = r.slug;
+      this.pendingRouteTab = r.tab;
+      this.pendingDeepEvent = r.eventId;
+      return;
+    }
+    const dlg = this.root.querySelector<HTMLDialogElement>('[data-b="ev-lb"]');
+    if (dlg?.open) dlg.close();
+    this.openStudio(eid, { tab: r.tab, eventId: r.eventId, skipUrl: true });
+    this.ensureLiveStarted(eid);
+  }
+
+  private ensureLiveStarted(eid: string): void {
+    if (this.supportsRtc(eid)) {
+      this.pausedRtc[eid] = false;
+      const pb = this.studio?.getPauseBtn();
+      if (pb) pb.textContent = "Pause";
+      if (!this.rtcSessions.has(eid)) this.startOneRtc(eid);
+    }
   }
 
   update(t: Topic): void {
@@ -941,11 +1044,24 @@ export class CamerasPage implements Page {
       }),
     ];
     this.set("grid", cards.length ? cards.join("") : `<div class="zone empty-big">${ic("cam", 20)}<span>Aucune caméra</span></div>`);
-    // Always land on Vue d'ensemble unless user explicitly clicked a camera!
-    if (this.selectedCam && ha.some((c) => c.entity_id === this.selectedCam)) {
-      this.openStudio(this.selectedCam);
+    // Restore deep-linked camera (#cameras/facade[/tab][?event=ID]) on load/refresh; otherwise land on Vue d'ensemble
+    if (!this.selectedCam && this.pendingRouteSlug) {
+      const resolved = this.findCamBySlug(this.pendingRouteSlug);
+      if (resolved) {
+        const tab = this.pendingRouteTab;
+        const evId = this.pendingDeepEvent;
+        this.pendingRouteSlug = null;
+        this.pendingDeepEvent = null;
+        this.openStudio(resolved, { tab, eventId: evId, skipUrl: true });
+        this.ensureLiveStarted(resolved);
+      } else {
+        this.renderCamTabs();
+      }
+    } else if (this.selectedCam && ha.some((c) => c.entity_id === this.selectedCam)) {
+      this.openStudio(this.selectedCam, { skipUrl: true });
     } else {
       this.selectedCam = null;
+      this.updateBreadcrumb(null);
       this.renderCamTabs();
     }
     this.startActiveRtc();
@@ -1079,7 +1195,7 @@ export class CamerasPage implements Page {
       + ha.map((c) => `<button type="button" class="dm-pill${this.selectedCam === c.entity_id ? " on" : ""}" data-cam-tab="${esc(c.entity_id)}">${ic("cam", 13)} ${esc(c.name)}</button>`).join("");
   }
 
-  private closeStudio(skipTabs = false): void {
+  private closeStudio(skipTabs = false, skipUrl = false): void {
     if (this.studio) {
       // Reparent the live <video> back into its overview card seamlessly (ZERO WebRTC reconnect!)
       const eid = this.studio.entityId;
@@ -1100,15 +1216,34 @@ export class CamerasPage implements Page {
     if (host) { host.hidden = true; host.innerHTML = ""; }
     if (grid) grid.hidden = false;
     if (evSec) evSec.hidden = false;
-    if (!skipTabs) this.renderCamTabs();
+    if (!skipTabs) {
+      this.renderCamTabs();
+      this.updateBreadcrumb(null);
+      if (!skipUrl) this.syncHash(true, null);
+    }
   }
 
-  private openStudio(entityId: string): void {
+  private openStudio(
+    entityId: string,
+    opts?: { tab?: StudioTab; eventId?: number | null; push?: boolean; skipUrl?: boolean },
+  ): void {
     const cam = this.haCams().find((c) => c.entity_id === entityId);
     if (!cam) return this.closeStudio();
-    if (this.studio?.entityId === entityId) return;
+    const wantTab = opts?.tab ?? "live";
+    if (this.studio?.entityId === entityId) {
+      if (opts?.eventId != null) {
+        this.studio.openEventById(opts.eventId);
+      } else {
+        // Opening a camera always returns directly to LIVE view (never stuck on an old replay!)
+        this.studio.exitReplay(true);
+      }
+      if (opts?.tab) this.studio.setTab(opts.tab, true);
+      this.updateBreadcrumb(cam.name);
+      if (!opts?.skipUrl) this.syncHash(Boolean(opts?.push), opts?.eventId ?? null);
+      return;
+    }
     this.stopBlinkCard();
-    this.closeStudio(true);
+    this.closeStudio(true, true);
     this.selectedCam = entityId;
     for (const eid of Array.from(this.rtcSessions.keys())) {
       if (eid !== entityId) this.stopRtc(eid);
@@ -1150,9 +1285,17 @@ export class CamerasPage implements Page {
         supportsBlinkLive: Boolean(cam.supports_blink_live),
         online: cam.online ?? true,
         brand: cam.brand ?? null,
+        initialTab: wantTab,
+        initialEventId: opts?.eventId ?? null,
         onBack: () => {
           this.closeStudio();
           this.startActiveRtc();
+        },
+        onTabChange: () => {
+          this.syncHash(false);
+        },
+        onReplayChange: (evId) => {
+          this.syncHash(false, evId);
         },
         onEventCreated: () => {
           this.mediaBust = Date.now();
@@ -1175,6 +1318,8 @@ export class CamerasPage implements Page {
     const pb = this.studio.getPauseBtn();
     if (pb) pb.textContent = this.pausedRtc[entityId] ? "Direct" : "Pause";
     this.renderCamTabs();
+    this.updateBreadcrumb(cam.name);
+    if (!opts?.skipUrl) this.syncHash(opts?.push !== false, opts?.eventId ?? null);
   }
 
   private async loadEvents(): Promise<void> {
@@ -1219,7 +1364,7 @@ export class CamerasPage implements Page {
     }
     const jp = this.root.querySelector<HTMLElement>('[data-act="jump-ev"] span');
     if (jp) jp.textContent = `Historique${this.evItems.length ? ` (${this.evItems.length})` : ""}`;
-    if (this.pendingDeepEvent != null) {
+    if (this.pendingDeepEvent != null && !this.pendingRouteSlug && !this.selectedCam) {
       const targetId = this.pendingDeepEvent;
       const idx = this.lbFiltered.findIndex((x) => x.id === targetId);
       if (idx !== -1) {
@@ -1281,6 +1426,20 @@ export class CamerasPage implements Page {
     const imgUrl = it.has_image ? `${homeApi(S.homeId, `/notifications/${it.id}/image`)}?v=${this.mediaBust}` : "";
     const vidUrl = it.has_video ? `${homeApi(S.homeId, `/notifications/${it.id}/video`)}?v=${this.mediaBust}` : "";
     const mode: "video" | "image" = forceMode ?? (vidUrl ? "video" : "image");
+    this.lbMode = mode;
+    const boxHtml = renderAiOverlayHtml(it);
+    const hasBoxes = boxHtml.length > 0;
+    const trigOff = typeof it.meta?.trigger_offset_sec === "number" ? it.meta.trigger_offset_sec : null;
+    const boxBtn = this.root.querySelector<HTMLButtonElement>('[data-act="lb-box"]');
+    const trigBtn = this.root.querySelector<HTMLButtonElement>('[data-act="lb-trig"]');
+    if (boxBtn) {
+      boxBtn.hidden = !(mode === "video" && vidUrl && hasBoxes);
+      boxBtn.classList.toggle("on-green", this.lbShowBoxes);
+    }
+    if (trigBtn) {
+      trigBtn.hidden = !(mode === "video" && vidUrl && trigOff != null && trigOff > 1.5);
+      if (trigOff != null) trigBtn.textContent = `⌖ ${trigOff.toFixed(0)} s`;
+    }
     if (sw) {
       sw.hidden = !(vidUrl && imgUrl);
       sw.querySelectorAll<HTMLButtonElement>("[data-lbm]").forEach((b) =>
@@ -1288,7 +1447,22 @@ export class CamerasPage implements Page {
       );
     }
     if (mode === "video" && vidUrl) {
-      stg.innerHTML = `<video class="nf-lb-vid" controls autoplay muted playsinline loop${imgUrl ? ` poster="${esc(imgUrl)}"` : ""} src="${esc(vidUrl)}"></video>`;
+      stg.innerHTML = `<div class="ai-media-frame nf-lb-frame" data-b="lb-frame">
+        <video class="nf-lb-vid" controls autoplay muted playsinline loop${imgUrl ? ` poster="${esc(imgUrl)}"` : ""} src="${esc(vidUrl)}"></video>
+        ${hasBoxes ? `<div class="ai-box-layer" data-b="lb-boxes"${this.lbShowBoxes ? "" : " hidden"}>${boxHtml}</div>` : ""}
+      </div>`;
+      const v = stg.querySelector<HTMLVideoElement>("video");
+      const fr = stg.querySelector<HTMLElement>('[data-b="lb-frame"]');
+      if (v && fr) {
+        v.addEventListener("loadedmetadata", () => {
+          if (v.videoWidth > 0 && v.videoHeight > 0) {
+            fr.style.aspectRatio = `${v.videoWidth} / ${v.videoHeight}`;
+          }
+          if (trigOff != null && Number.isFinite(v.duration) && v.duration > 3.5 && trigOff > 2.5 && trigOff < v.duration - 0.5) {
+            try { v.currentTime = Math.max(0, trigOff - 2.0); } catch {}
+          }
+        }, { once: true });
+      }
       if (dl) { dl.hidden = false; dl.href = vidUrl; dl.download = `dari-event-${it.id}.mp4`; dl.textContent = "MP4"; }
     } else if (imgUrl) {
       stg.innerHTML = `<img class="nf-lb-img" src="${esc(imgUrl)}" alt="" />`;
@@ -1297,6 +1471,7 @@ export class CamerasPage implements Page {
       stg.innerHTML = `<div class="empty-big">${ic("cam", 24)}<span>Capture en cours de préparation ou indisponible</span></div>`;
       if (dl) dl.hidden = true;
     }
+    if (!this.selectedCam) this.syncHash(false, it.id);
     if (!dlg.open) dlg.showModal();
   }
 
@@ -1498,7 +1673,7 @@ export class CamerasPage implements Page {
       dashBtn.disabled = true;
       const old = dashBtn.textContent;
       dashBtn.textContent = "Export…";
-      const r = await send<{ ok: boolean; title?: string; has_video?: boolean }>(
+      const r = await send<{ ok: boolean; title?: string; has_video?: boolean; duration_sec?: number | null }>(
         "POST",
         homeApi(S.homeId, `/ha/camera/${encodeURIComponent(eid)}/save-clip`),
         {},
@@ -1507,8 +1682,9 @@ export class CamerasPage implements Page {
       dashBtn.textContent = old || "● −15 s";
       if (resEl) {
         resEl.hidden = false;
+        const ds = r.data && typeof r.data.duration_sec === "number" ? ` ${r.data.duration_sec.toFixed(1)} s` : "";
         resEl.textContent = r.ok && r.data
-          ? `${r.data.title || "Clip −15 s"} archivé${r.data.has_video ? " (MP4 + photo)" : " (photo)"} ✓`
+          ? `${r.data.title || "Clip sauvegardé"} archivé${r.data.has_video ? ` (MP4${ds} + photo)` : " (photo)"} ✓`
           : (r.error ?? "Échec capture");
       }
       if (r.ok) { this.mediaBust = Date.now(); void this.loadEvents(); }
@@ -1578,8 +1754,8 @@ export class CamerasPage implements Page {
         this.closeStudio();
         this.startActiveRtc();
       } else {
-        this.openStudio(target);
-        if (this.supportsRtc(target) && !this.pausedRtc[target] && !this.rtcSessions.has(target)) this.startOneRtc(target);
+        this.openStudio(target, { tab: "live", eventId: null, push: true });
+        this.ensureLiveStarted(target);
       }
       return;
     }
@@ -1599,13 +1775,8 @@ export class CamerasPage implements Page {
     const openEl = t.closest<HTMLElement>("[data-open-cam]");
     if (openEl) {
       const eid = openEl.dataset.openCam!;
-      this.openStudio(eid);
-      if (this.supportsRtc(eid) && (this.pausedRtc[eid] || !this.rtcSessions.has(eid))) {
-        this.pausedRtc[eid] = false;
-        const pb = this.studio?.getPauseBtn();
-        if (pb) pb.textContent = "Pause";
-        this.startOneRtc(eid);
-      }
+      this.openStudio(eid, { tab: "live", eventId: null, push: true });
+      this.ensureLiveStarted(eid);
       return;
     }
     const evIdBtn = t.closest<HTMLElement>("[data-ev-id]");
@@ -1640,7 +1811,21 @@ export class CamerasPage implements Page {
       if (location.hash.includes("?event=")) history.replaceState(null, "", "#cameras");
       return;
     }
-    if (t.closest('[data-act="lb-prev"]')) { this.openLightbox(this.lbIdx - 1); return; }
+    if (t.closest('[data-act="lb-box"]')) {
+      this.lbShowBoxes = !this.lbShowBoxes;
+      const bEl = this.root.querySelector<HTMLElement>('[data-b="lb-boxes"]');
+      if (bEl) bEl.hidden = !this.lbShowBoxes;
+      const btn = this.root.querySelector<HTMLElement>('[data-act="lb-box"]');
+      if (btn) btn.classList.toggle("on-green", this.lbShowBoxes);
+      return;
+    }
+    if (t.closest('[data-act="lb-trig"]') && this.lbIdx >= 0) {
+      const off = this.lbFiltered[this.lbIdx]?.meta?.trigger_offset_sec;
+      const v = this.root.querySelector<HTMLVideoElement>('[data-b="lb-stage"] video');
+      if (v && typeof off === "number") { try { v.currentTime = Math.max(0, off - 1.5); void v.play(); } catch {} }
+      return;
+    }
+    if (t.closest('[data-act="lb-prev"]')) { this.openLightbox(this.lbIdx - 1, this.lbMode); return; }
     if (t.closest('[data-act="lb-next"]')) { this.openLightbox(this.lbIdx + 1); return; }
     if (t.closest('[data-act="lb-del"]') && this.lbIdx >= 0 && this.lbFiltered[this.lbIdx]) {
       const id = this.lbFiltered[this.lbIdx].id;

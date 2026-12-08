@@ -17,6 +17,29 @@ export interface CameraZone {
   w: number;
   h: number;
   active: boolean;
+  /** "include" = zone d'alerte (défaut), "exclude" = masque IA anti-faux positifs (Frigate best practice) */
+  mode?: "include" | "exclude";
+}
+
+/** Render crisp #22c55e emerald-green optical reticle overlays from saved normalized detection boxes. */
+export function renderAiOverlayHtml(it: NotificationItem): string {
+  const dets = (it.meta?.detections ?? []).filter((d) => Array.isArray(d.norm) && d.norm.length === 4);
+  if (!dets.length) return "";
+  return dets.slice(0, 8).map((d) => {
+    const [x1, y1, x2, y2] = d.norm!;
+    const left = Math.max(0, Math.min(99, x1 * 100));
+    const top = Math.max(0, Math.min(99, y1 * 100));
+    const width = Math.max(1.5, Math.min(100 - left, (x2 - x1) * 100));
+    const height = Math.max(1.5, Math.min(100 - top, (y2 - y1) * 100));
+    const pct = Math.round((d.score || 0) * 100);
+    const mot = typeof d.motion_pct === "number" ? ` · mvt ${Math.round(d.motion_pct)}%` : "";
+    const lbl = d.label_fr || d.label || "Objet";
+    const below = top < 8 ? " is-below" : "";
+    return `<div class="ai-reticle" style="left:${left.toFixed(2)}%;top:${top.toFixed(2)}%;width:${width.toFixed(2)}%;height:${height.toFixed(2)}%">
+      <i class="c tl"></i><i class="c tr"></i><i class="c bl"></i><i class="c br"></i>
+      <span class="ai-ret-lbl${below}"><em></em>${esc(lbl)} ${pct}%${esc(mot)}</span>
+    </div>`;
+  }).join("");
 }
 
 export interface ScheduleWindow {
@@ -77,7 +100,7 @@ interface FrigateStatusResp {
   cameras: FrigateCamStatus[];
 }
 
-type StudioTab = "live" | "zones" | "triggers" | "events";
+export type StudioTab = "live" | "zones" | "triggers" | "events";
 type ClarityMode = "auto" | "night" | "max" | "off";
 type AppliedClarity = "off" | "day" | "night" | "max";
 const CLARITY_LABELS: Record<ClarityMode, string> = { auto: "Image: Auto", night: "Clarté Nuit+", max: "Netteté Max", off: "Image: Brut" };
@@ -119,8 +142,12 @@ export class CameraStudio {
   private snapBusy = false;
   private snapNote = "";
   private replayItem: NotificationItem | null = null;
+  private showAiBoxes = true;
+  private pendingReplayId: number | null = null;
   private tlHours = 24;
   private onConfigSaved?: (cfg: CameraConfig) => void;
+  private onTabChange?: (tab: StudioTab) => void;
+  private onReplayChange?: (eventId: number | null) => void;
 
   constructor(
     private host: HTMLElement,
@@ -129,15 +156,31 @@ export class CameraStudio {
     private getVideoEl: () => HTMLVideoElement | null,
     private getPc: () => RTCPeerConnection | null,
     private onRequestRtc: (paused: boolean) => void,
-    opts?: { supportsWebrtc?: boolean; supportsBlinkLive?: boolean; online?: boolean | null; brand?: string | null; onBack?: () => void; onEventCreated?: () => void; onConfigSaved?: (cfg: CameraConfig) => void },
+    opts?: {
+      supportsWebrtc?: boolean;
+      supportsBlinkLive?: boolean;
+      online?: boolean | null;
+      brand?: string | null;
+      initialTab?: StudioTab;
+      initialEventId?: number | null;
+      onBack?: () => void;
+      onEventCreated?: () => void;
+      onConfigSaved?: (cfg: CameraConfig) => void;
+      onTabChange?: (tab: StudioTab) => void;
+      onReplayChange?: (eventId: number | null) => void;
+    },
   ) {
     this.blinkLive = Boolean(opts?.supportsBlinkLive);
     this.camOnline = opts?.online !== false;
     this.snapshotMode = opts?.supportsWebrtc === false && !(this.blinkLive && this.camOnline);
     this.brand = opts?.brand || "";
+    if (opts?.initialTab) this.tab = opts.initialTab;
+    if (opts?.initialEventId != null) this.pendingReplayId = opts.initialEventId;
     this.onBack = opts?.onBack;
     this.onEventCreated = opts?.onEventCreated;
     this.onConfigSaved = opts?.onConfigSaved;
+    this.onTabChange = opts?.onTabChange;
+    this.onReplayChange = opts?.onReplayChange;
     host.addEventListener("click", this.onClick);
     host.addEventListener("dblclick", this.onDblClick);
     host.addEventListener("input", this.onInput);
@@ -149,6 +192,12 @@ export class CameraStudio {
     document.addEventListener("fullscreenchange", this.onFsChange);
     document.addEventListener("keydown", this.onStudioKey);
     this.renderShell();
+    if (this.tab !== "live") {
+      this.host.querySelectorAll<HTMLButtonElement>("[data-stab]").forEach((b) =>
+        b.setAttribute("aria-pressed", String(b.dataset.stab === this.tab))
+      );
+      this.renderPanel();
+    }
     void this.loadConfig();
     void this.loadCamEvents();
     void this.loadFrigate();
@@ -228,33 +277,96 @@ export class CameraStudio {
     }
   };
 
-  public enterReplay(it: NotificationItem): void {
+  public getTab(): StudioTab {
+    return this.tab;
+  }
+
+  public getReplayEventId(): number | null {
+    return this.replayItem?.id ?? null;
+  }
+
+  public setTab(tab: StudioTab, silent = false): void {
+    if (this.tab === tab) return;
+    this.tab = tab;
+    if (this.tab !== "zones") this.showZones = false;
+    this.host.querySelectorAll<HTMLButtonElement>("[data-stab]").forEach((b) =>
+      b.setAttribute("aria-pressed", String(b.dataset.stab === this.tab))
+    );
+    if (this.tab === "events") void this.loadCamEvents();
+    this.renderPanel();
+    if (!silent) this.onTabChange?.(tab);
+  }
+
+  public openEventById(id: number): void {
+    const hit = this.events.find((x) => x.id === id);
+    if (hit) {
+      this.pendingReplayId = null;
+      this.enterReplay(hit);
+    } else {
+      this.pendingReplayId = id;
+    }
+  }
+
+  public enterReplay(it: NotificationItem, forceMode?: "video" | "image", silent = false): void {
+    if (this.tab === "triggers" || this.tab === "events") {
+      this.setTab("live", true);
+    }
     this.replayItem = it;
     const layer = this.host.querySelector<HTMLElement>('[data-st="replay-layer"]');
     if (!layer) return;
     const bust = Date.now();
     const imgUrl = it.has_image ? `${homeApi(S.homeId, `/notifications/${it.id}/image`)}?v=${bust}` : "";
     const vidUrl = it.has_video ? `${homeApi(S.homeId, `/notifications/${it.id}/video`)}?v=${bust}` : "";
+    const mode: "video" | "image" = forceMode ?? (vidUrl ? "video" : "image");
     const dt = new Date(it.ts * 1000).toLocaleString("fr-FR", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    const boxHtml = renderAiOverlayHtml(it);
+    const hasBoxes = boxHtml.length > 0;
+    const trigOff = typeof it.meta?.trigger_offset_sec === "number" ? it.meta.trigger_offset_sec : null;
     layer.hidden = false;
     layer.innerHTML = `
-      ${vidUrl
-        ? `<video class="cs-replay-media" controls autoplay muted playsinline loop${imgUrl ? ` poster="${esc(imgUrl)}"` : ""} src="${esc(vidUrl)}"></video>`
+      ${mode === "video" && vidUrl
+        ? `<div class="ai-media-frame" data-st="replay-frame">
+             <video class="cs-replay-media" controls autoplay muted playsinline loop${imgUrl ? ` poster="${esc(imgUrl)}"` : ""} src="${esc(vidUrl)}"></video>
+             ${hasBoxes ? `<div class="ai-box-layer" data-st="replay-boxes"${this.showAiBoxes ? "" : " hidden"}>${boxHtml}</div>` : ""}
+           </div>`
         : imgUrl
-        ? `<img class="cs-replay-media" src="${esc(imgUrl)}" alt="" />`
+        ? `<div class="ai-media-frame" data-st="replay-frame">
+             <img class="cs-replay-media" src="${esc(imgUrl)}" alt="" />
+           </div>`
         : `<div class="cam-ph">${ic("cam", 24)}<span>Capture indisponible</span></div>`}
       <div class="cs-replay-bar">
-        <span class="cs-replay-tag">REPLAY · ${esc(it.title)} · ${esc(dt)}</span>
-        <div style="display:flex;gap:6px;align-items:center">
-          ${vidUrl && imgUrl ? `<a class="cs-hbtn" href="${esc(vidUrl)}" download="dari-${it.id}.mp4">MP4</a><a class="cs-hbtn" href="${esc(imgUrl)}" download="dari-${it.id}.jpg">Photo</a>` : vidUrl ? `<a class="cs-hbtn" href="${esc(vidUrl)}" download="dari-${it.id}.mp4">MP4</a>` : imgUrl ? `<a class="cs-hbtn" href="${esc(imgUrl)}" download="dari-${it.id}.jpg">Photo</a>` : ""}
+        <span class="cs-replay-tag">REPLAY · ${esc(it.title)} · ${esc(dt)}${trigOff != null ? ` · pic ${trigOff.toFixed(0)}s` : ""}</span>
+        <div class="cs-replay-acts">
+          ${vidUrl && imgUrl ? `<div class="cs-rseg">
+            <button type="button" data-rmode="video" aria-pressed="${mode === "video"}">Vidéo</button>
+            <button type="button" data-rmode="image" aria-pressed="${mode === "image"}">Photo IA</button>
+          </div>` : ""}
+          ${mode === "video" && hasBoxes ? `<button type="button" class="cs-hbtn${this.showAiBoxes ? " cs-hbtn-green" : ""}" data-stact="toggle-rbox" title="Afficher/masquer le cadre vert IA sur la vidéo">Cadre IA</button>` : ""}
+          ${mode === "video" && trigOff != null && trigOff > 1.5 ? `<button type="button" class="cs-hbtn" data-stact="seek-trig" title="Sauter au moment exact de la détection">⌖ ${trigOff.toFixed(0)} s</button>` : ""}
+          ${mode === "video" && vidUrl ? `<a class="cs-hbtn" href="${esc(vidUrl)}" download="dari-${it.id}.mp4">MP4</a>` : imgUrl ? `<a class="cs-hbtn" href="${esc(imgUrl)}" download="dari-${it.id}.jpg">Photo</a>` : ""}
           <button type="button" class="cs-live-back" data-stact="exit-replay"><i></i>Direct <kbd>L</kbd></button>
         </div>
       </div>`;
+    const rv = layer.querySelector<HTMLVideoElement>("video");
+    const frame = layer.querySelector<HTMLElement>('[data-st="replay-frame"]');
+    if (rv && frame) {
+      rv.addEventListener("loadedmetadata", () => {
+        if (rv.videoWidth > 0 && rv.videoHeight > 0) {
+          frame.style.aspectRatio = `${rv.videoWidth} / ${rv.videoHeight}`;
+        }
+        if (trigOff != null && Number.isFinite(rv.duration) && rv.duration > 3.5 && trigOff > 2.5 && trigOff < rv.duration - 0.5) {
+          try { rv.currentTime = Math.max(0, trigOff - 2.0); } catch {}
+        }
+      }, { once: true });
+    }
     this.renderTimeline();
+    if (!silent) this.onReplayChange?.(it.id);
   }
 
-  public exitReplay(): void {
+  public exitReplay(silent = false): void {
+    const had = this.replayItem !== null;
     this.replayItem = null;
+    this.pendingReplayId = null;
     const layer = this.host.querySelector<HTMLElement>('[data-st="replay-layer"]');
     if (layer) {
       const rv = layer.querySelector("video");
@@ -263,6 +375,7 @@ export class CameraStudio {
       layer.innerHTML = "";
     }
     this.renderTimeline();
+    if (had && !silent) this.onReplayChange?.(null);
   }
 
   private renderTimeline(): void {
@@ -302,14 +415,15 @@ export class CameraStudio {
     const btn = this.host.querySelector<HTMLButtonElement>('[data-st="dash-btn"]');
     if (btn) { btn.disabled = true; btn.textContent = "Sauvegarde…"; }
     this.setLiveStatus("Export pré-roll −15 s + analyse IA verte…");
-    const r = await send<{ ok: boolean; id?: number; title?: string; has_video?: boolean }>(
+    const r = await send<{ ok: boolean; id?: number; title?: string; has_video?: boolean; duration_sec?: number | null }>(
       "POST",
       homeApi(S.homeId, `/ha/camera/${encodeURIComponent(this.entityId)}/save-clip`),
       {},
     );
     if (btn) { btn.disabled = false; btn.textContent = "● −15 s"; }
     if (r.ok && r.data) {
-      this.setLiveStatus(`${r.data.title || "Clip sauvegardé"}${r.data.has_video ? " (MP4 + photo)" : " (photo)"} ✓`);
+      const ds = typeof r.data.duration_sec === "number" ? ` ${r.data.duration_sec.toFixed(1)} s` : "";
+      this.setLiveStatus(`${r.data.title || "Clip sauvegardé"}${r.data.has_video ? ` (MP4${ds} + photo)` : " (photo)"} ✓`);
       void loadNotifs();
       void this.loadCamEvents();
       this.onEventCreated?.();
@@ -444,6 +558,10 @@ export class CameraStudio {
     if (r?.items) {
       this.events = r.items.filter((x) => !x.entity_id || x.entity_id === this.entityId);
       this.renderTimeline();
+      if (this.pendingReplayId != null) {
+        const hit = this.events.find((x) => x.id === this.pendingReplayId);
+        if (hit) { this.pendingReplayId = null; this.enterReplay(hit, undefined, true); }
+      }
       if (this.tab === "events") this.renderPanel();
     }
   }
@@ -721,7 +839,11 @@ export class CameraStudio {
     if (zbtn) zbtn.classList.toggle("on", show);
     const boxes = zones
       .filter((z) => z.active || this.tab === "zones")
-      .map((z) => `<div class="cs-zone-box${z.active ? "" : " off"}" style="left:${(z.x * 100).toFixed(2)}%;top:${(z.y * 100).toFixed(2)}%;width:${(z.w * 100).toFixed(2)}%;height:${(z.h * 100).toFixed(2)}%;--zc:${esc(z.color)}"><span>${esc(z.name)}</span></div>`)
+      .map((z) => {
+        const excl = z.mode === "exclude";
+        const col = excl ? "#ef4444" : z.color;
+        return `<div class="cs-zone-box${z.active ? "" : " off"}${excl ? " is-excl" : ""}" style="left:${(z.x * 100).toFixed(2)}%;top:${(z.y * 100).toFixed(2)}%;width:${(z.w * 100).toFixed(2)}%;height:${(z.h * 100).toFixed(2)}%;--zc:${esc(col)}"><span>${excl ? "⊘ " : ""}${esc(z.name)}</span></div>`;
+      })
       .join("");
     const draft = this.zDraft
       ? `<div class="cs-zone-box draft" style="left:${(this.zDraft.x * 100).toFixed(2)}%;top:${(this.zDraft.y * 100).toFixed(2)}%;width:${(this.zDraft.w * 100).toFixed(2)}%;height:${(this.zDraft.h * 100).toFixed(2)}%;--zc:#e8b53e"><span>Nouvelle zone</span></div>`
@@ -762,15 +884,22 @@ export class CameraStudio {
       const edit = canManage();
       panel.innerHTML = `<div class="cs-zones-ed">
         <div class="dt-h"><span class="cap">Zones dessinées sur ${esc(this.name)}</span><span class="cap">${zones.length}</span></div>
-        ${edit ? `<p class="s" style="margin-bottom:10px">Tracez un rectangle directement sur l’image ci-dessus (ex. Portail, Terrasse, Allée), renommez-le puis cliquez sur Enregistrer.</p>` : ""}
+        ${edit ? `<p class="s" style="margin-bottom:10px">Tracez un rectangle sur l’image : choisissez <b>Alerte (inclure)</b> pour surveiller une entrée/portail, ou <b>Masque (exclure)</b> pour ignorer un objet fixe (plante, vélo garé, grille) — ancrage Frigate bas-centre.</p>` : ""}
         <div class="cs-zlist">
-          ${zones.length ? zones.map((z) => `
+          ${zones.length ? zones.map((z) => {
+            const excl = z.mode === "exclude";
+            return `
             <div class="cs-zrow">
-              <span class="cs-zdot" style="background:${esc(z.color)}"></span>
+              <span class="cs-zdot" style="background:${esc(excl ? "#ef4444" : z.color)}"></span>
               <input type="text" data-zname="${esc(z.id)}" value="${esc(z.name)}" ${edit ? "" : "disabled"} />
+              <select class="cs-zmode" data-zmode="${esc(z.id)}" ${edit ? "" : "disabled"} title="Type de zone IA">
+                <option value="include"${excl ? "" : " selected"}>Alerte (inclure)</option>
+                <option value="exclude"${excl ? " selected" : ""}>Masque (exclure)</option>
+              </select>
               <label class="cs-ztog"><input type="checkbox" data-zact="${esc(z.id)}" ${z.active ? "checked" : ""} ${edit ? "" : "disabled"} /><span>Active</span></label>
               ${edit ? `<button type="button" class="ibtn" data-zdel="${esc(z.id)}" aria-label="Supprimer">${ic("x", 14)}</button>` : ""}
-            </div>`).join("") : `<span class="empty">Aucune zone définie — cliquez-glissez sur la vidéo ci-dessus pour en créer une.</span>`}
+            </div>`;
+          }).join("") : `<span class="empty">Aucune zone définie — cliquez-glissez sur la vidéo ci-dessus pour en créer une.</span>`}
         </div>
         ${edit ? `<div class="acts" style="margin-top:12px"><button type="button" class="btn pri sm" data-stact="save-cfg">Enregistrer les zones</button><span class="msg" data-st="cfg-msg"></span></div>` : ""}
       </div>`;
@@ -1048,11 +1177,14 @@ export class CameraStudio {
     const t = e.target as HTMLElement;
     const tb = t.closest<HTMLButtonElement>("[data-stab]");
     if (tb) {
-      this.tab = tb.dataset.stab as StudioTab;
-      if (this.tab !== "zones") this.showZones = false;
-      this.host.querySelectorAll<HTMLButtonElement>("[data-stab]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.stab === this.tab)));
-      if (this.tab === "events") void this.loadCamEvents();
-      this.renderPanel();
+      const next = tb.dataset.stab as StudioTab;
+      if (next === "live" && this.replayItem) this.exitReplay();
+      this.setTab(next);
+      return;
+    }
+    const rm = t.closest<HTMLButtonElement>("[data-rmode]");
+    if (rm && this.replayItem) {
+      this.enterReplay(this.replayItem, rm.dataset.rmode === "image" ? "image" : "video", true);
       return;
     }
     const zdel = t.closest<HTMLButtonElement>("[data-zdel]");
@@ -1125,6 +1257,22 @@ export class CameraStudio {
     else if (act === "blink-rec") { void this.triggerBlinkRecord(); return; }
     else if (act === "dash-clip") { void this.saveDashcamClip(); return; }
     else if (act === "exit-replay") { this.exitReplay(); return; }
+    else if (act === "toggle-rbox") {
+      this.showAiBoxes = !this.showAiBoxes;
+      const box = this.host.querySelector<HTMLElement>('[data-st="replay-boxes"]');
+      if (box) box.hidden = !this.showAiBoxes;
+      const btn = t.closest<HTMLElement>('[data-stact="toggle-rbox"]');
+      if (btn) btn.classList.toggle("cs-hbtn-green", this.showAiBoxes);
+      return;
+    }
+    else if (act === "seek-trig") {
+      const rv = this.host.querySelector<HTMLVideoElement>('[data-st="replay-layer"] video');
+      const off = this.replayItem?.meta?.trigger_offset_sec;
+      if (rv && typeof off === "number") {
+        try { rv.currentTime = Math.max(0, off - 1.5); void rv.play(); } catch {}
+      }
+      return;
+    }
     else if (act === "add-win" && this.cfg) {
       this.cfg.schedule_enabled = true;
       const cur = this.cfg.schedule_windows ?? [];
@@ -1184,6 +1332,15 @@ export class CameraStudio {
     if (t.dataset.zact) {
       const z = this.cfg.zones.find((x) => x.id === t.dataset.zact);
       if (z) { z.active = (t as HTMLInputElement).checked; this.renderZoneOverlays(); }
+      return;
+    }
+    if (t.dataset.zmode) {
+      const z = this.cfg.zones.find((x) => x.id === t.dataset.zmode);
+      if (z) {
+        z.mode = t.value === "exclude" ? "exclude" : "include";
+        this.renderZoneOverlays();
+        this.renderPanel();
+      }
       return;
     }
     if (t.dataset.winS !== undefined && this.cfg.schedule_windows) {
@@ -1268,6 +1425,7 @@ export class CameraStudio {
           w: +this.zDraft.w.toFixed(4),
           h: +this.zDraft.h.toFixed(4),
           active: true,
+          mode: "include",
         });
         this.renderPanel();
       }

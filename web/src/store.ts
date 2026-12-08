@@ -180,4 +180,5 @@ export interface Page {
   mount(root: HTMLElement): void;
   update(t: Topic): void;
   unmount(): void;
+  onRoute?(): void;
 }

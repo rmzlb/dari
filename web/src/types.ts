@@ -200,6 +200,19 @@ export interface LoadsReport { available: boolean; from: number; to: number; see
 export type PlaceKind = "lan" | "camera" | "ha";
 export interface Placement { kind: PlaceKind; key: string; level: number; x: number | null; y: number | null; angle: number | null; owner: string; }
 
+export interface AiDetectionBox {
+  label: string;
+  label_fr: string;
+  score: number;
+  norm?: [number, number, number, number];
+  motion_pct?: number;
+}
+export interface NotificationMeta {
+  detections?: AiDetectionBox[];
+  frame_motion_pct?: number;
+  trigger_offset_sec?: number;
+  clip_duration_sec?: number;
+}
 export interface NotificationItem {
   id: number;
   ts: number;
@@ -212,6 +225,7 @@ export interface NotificationItem {
   has_image?: boolean;
   has_video?: boolean;
   read: boolean;
+  meta?: NotificationMeta | null;
 }
 export interface NotificationsResponse {
   items: NotificationItem[];

@@ -54,7 +54,10 @@ function mount(section: Section): void {
 function route(): void {
   const want = location.hash.slice(1).split("?")[0].split("/")[0] as Section;
   const section = SECTIONS.includes(want) ? want : "energy";
-  if (page && section === S.section) return;
+  if (page && section === S.section) {
+    try { page.onRoute?.(); } catch (e) { console.error("onRoute error:", e); }
+    return;
+  }
   mount(section);
   window.scrollTo(0, 0);
 }
@@ -129,6 +132,7 @@ async function start(): Promise<void> {
   }
   // Register routing IMMEDIATELY so links and refresh NEVER deadlock on slow API calls
   window.addEventListener("hashchange", route);
+window.addEventListener("popstate", route);
   route();
 
   await loadHomes();

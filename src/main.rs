@@ -387,6 +387,8 @@ async fn main() {
                                                         .join(", ");
                                                     let new_detail = format!("{hit_name_m} · IA locale ({summary})");
                                                     let _ = st_img.db.update_notification_summary(nid, &new_title, new_sev, &new_detail);
+                                                    let meta_s = frigate::build_notif_meta(&yres.detections, yres.frame_motion_pct, None, None);
+                                                    let _ = st_img.db.set_notification_meta(nid, &meta_s);
                                                     info!("YOLOX upgraded notif #{nid} [{home_dir}] -> {new_title} ({summary}, {} ms)", yres.ms);
                                                 }
                                             }
@@ -435,12 +437,13 @@ async fn main() {
                                     ).await;
                                 } else if !is_nest_ev && cam_eid.starts_with("camera.") {
                                     // Prefer instant RAM pre-roll MP4 if hub is streaming, else Blink cloud save_video
-                                    if let Some(mp4_b) = ha::fetch_blink_preroll_clip(&st_img.http, &u, &t, &cam_eid, cfg_m.pre_roll_sec, cfg_m.post_roll_sec).await {
+                                    if let Some((mp4_b, trig_off, dur_s)) = ha::fetch_blink_preroll_clip_meta(&st_img.http, &u, &t, &cam_eid, cfg_m.pre_roll_sec, cfg_m.post_roll_sec).await {
                                         if let Some(parent) = mp4_dest.parent() { let _ = std::fs::create_dir_all(parent); }
                                         if std::fs::write(&mp4_dest, &mp4_b).is_ok() {
                                             let _ = st_img.db.set_notification_video(nid, &mp4_dest.to_string_lossy());
-                                            emit_cam_event(&st_img, &home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_video": true }));
-                                            info!("Archived Blink RAM pre-roll MP4 #{nid} ({} B)", mp4_b.len());
+                                            let _ = st_img.db.merge_notification_clip_timing(nid, trig_off, dur_s);
+                                            emit_cam_event(&st_img, &home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_video": true, "trigger_offset_sec": trig_off }));
+                                            info!("Archived Blink RAM pre-roll MP4 #{nid} ({} B, offset={trig_off:?}s)", mp4_b.len());
                                         }
                                     } else if ha::save_blink_video(&st_img.http, &u, &t, &cam_eid, &mp4_dest).await {
                                         let _ = st_img.db.set_notification_video(nid, &mp4_dest.to_string_lossy());
@@ -479,7 +482,7 @@ async fn main() {
         let sc_state = state.clone();
         tokio::spawn(async move {
             let mut last_sig: std::collections::HashMap<String, (usize, u64)> = std::collections::HashMap::new();
-            let mut pending_hits: std::collections::HashMap<String, u8> = std::collections::HashMap::new();
+            let mut tracker = frigate::StationaryTracker::default();
             let mut last_warm_sync = std::time::Instant::now() - Duration::from_secs(120);
             tokio::time::sleep(Duration::from_secs(6)).await;
             loop {
@@ -495,8 +498,8 @@ async fn main() {
                         sync_all_warm_blink(&sc_state, &sec.ha_internal_url, &sec.ha_internal_token).await;
                     }
 
-                    // Check which Blink cameras currently have an active RAM ring (warm wired OR actively watched in browser!)
-                    let mut active_eids: Vec<String> = Vec::new();
+                    // Active RAM-ring cameras (warm wired OR actively watched in browser) with current pre-roll duration
+                    let mut active_cams: Vec<(String, f64)> = Vec::new();
                     if let Ok(r) = sc_state.http
                         .get(format!("{}/api/dari_blink_live/status", sec.ha_internal_url.trim_end_matches('/')))
                         .bearer_auth(sec.ha_internal_token.trim())
@@ -506,20 +509,25 @@ async fn main() {
                     {
                         if let Ok(v) = r.json::<serde_json::Value>().await {
                             if let Some(obj) = v.get("active").and_then(|a| a.as_object()) {
-                                for k in obj.keys() {
-                                    active_eids.push(k.clone());
+                                for (k, info_v) in obj {
+                                    let pr_sec = info_v.get("preroll_sec").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                    active_cams.push((k.clone(), pr_sec));
                                 }
                             }
                         }
                     }
 
-                    for eid in active_eids {
+                    let now_mono = std::time::Instant::now();
+                    for (eid, preroll_sec) in active_cams {
                         let home_id = assigns.get(&eid).cloned().unwrap_or_else(|| def_home.clone());
                         if home_id == "__hidden__" { continue; }
                         let cfg = all_cfgs.iter().find(|c| c.home_id == home_id && c.entity_id == eid).cloned()
                             .unwrap_or_else(|| db::CameraConfigRecord::default_for(&home_id, &eid));
                         if !cfg.enabled { continue; }
                         if !in_camera_schedule(&cfg) { continue; }
+                        // Wait until >= 2.5s of pre-roll buffer exists before inspecting (avoids truncated 5s clips on open!)
+                        if preroll_sec < 2.5 { continue; }
+
                         let now_s = Utc::now().timestamp();
                         let cool = cfg.cooldown_sec.max(20);
                         if now_s - sc_state.db.last_notification_ts(&home_id, &eid) < cool {
@@ -536,38 +544,58 @@ async fn main() {
                         }
                         last_sig.insert(eid.clone(), sig);
 
+                        // Stage 1: two-stage pixel motion gate (~1.5 ms skip when scene is static!)
                         let min_conf = (cfg.min_confidence.clamp(30, 90) as f64) / 100.0;
-                        let Some(yres) = frigate::classify_snapshot_yolox_ext(&sc_state.http, &jpg, min_conf, cfg.show_bbox).await else {
+                        let query_min = (min_conf - 0.04).max(0.30);
+                        let Some(yres) = frigate::classify_snapshot_yolox_motion(
+                            &sc_state.http,
+                            &jpg,
+                            query_min,
+                            Some(&eid),
+                            true,
+                            false,
+                        ).await else {
                             continue;
                         };
-                        let matched = frigate::filter_detections_for_config(&yres.detections, &cfg);
-                        if matched.is_empty() {
-                            pending_hits.remove(&eid);
+                        if yres.skipped_static || yres.warmup {
+                            tracker.prune(&eid, now_mono);
                             continue;
                         }
-                        let top = &matched[0];
-                        // Instant trigger on high-confidence hit (>= min_conf + 0.08 or >= 0.62); 2-frame confirm near threshold
-                        let hits = pending_hits.get(&eid).copied().unwrap_or(0) + 1;
-                        if top.score < (min_conf + 0.08).min(0.62) && hits < 2 {
-                            pending_hits.insert(eid.clone(), hits);
-                            continue;
-                        }
-                        pending_hits.remove(&eid);
 
+                        // Stage 2: class toggles + Frigate exclude masks / include zones (bottom-center anchor)
+                        let filtered = frigate::filter_detections_for_config(&yres.detections, &cfg);
+                        // Stage 3: pure-Rust stationary IoU tracker + per-bbox motion_pct + median score
+                        let confirmed = tracker.evaluate(&eid, now_mono, &filtered, min_conf);
+                        if confirmed.is_empty() {
+                            continue;
+                        }
+
+                        let top = &confirmed[0];
                         let (title, sev) = frigate::format_yolox_hit_fr(top);
-                        let summary = matched.iter().take(3)
+                        let summary = confirmed.iter().take(3)
                             .map(|d| format!("{} {:.0} %", d.label_fr, d.score * 100.0))
                             .collect::<Vec<_>>()
                             .join(", ");
                         let cam_label = pretty_cam_slug(&eid);
                         let detail = format!("{cam_label} · IA locale ({summary})");
+                        let meta_str = frigate::build_notif_meta(&confirmed, yres.frame_motion_pct, None, None);
+                        let meta_val: serde_json::Value = serde_json::from_str(&meta_str).unwrap_or_default();
+
+                        // Annotate strictly the confirmed moving object(s) (~8 ms) — never static background items!
+                        let annotated = if cfg.save_snapshots && cfg.show_bbox {
+                            frigate::annotate_snapshot_yolox(&sc_state.http, &jpg, &confirmed).await
+                        } else {
+                            None
+                        };
+
                         if let Ok(nid) = sc_state.db.add_notification(&home_id, "camera", sev, &title, &detail, Some(&eid)) {
+                            let _ = sc_state.db.set_notification_meta(nid, &meta_str);
                             let base_dir = sc_state.config_path.parent().unwrap_or(std::path::Path::new(".")).join("events").join(&home_id);
                             let _ = std::fs::create_dir_all(&base_dir);
                             let mut has_img = false;
                             if cfg.save_snapshots {
                                 let jpg_dest = base_dir.join(format!("{nid}.jpg"));
-                                let out = if cfg.show_bbox { yres.annotated_jpg.as_deref().unwrap_or(&jpg) } else { &jpg };
+                                let out = annotated.as_deref().unwrap_or(&jpg);
                                 if std::fs::write(&jpg_dest, out).is_ok() {
                                     let _ = sc_state.db.set_notification_image(nid, &jpg_dest.to_string_lossy());
                                     has_img = true;
@@ -582,9 +610,13 @@ async fn main() {
                                 "severity": sev,
                                 "has_image": has_img,
                                 "has_video": false,
+                                "meta": meta_val,
                                 "ts": now_s,
                             }));
-                            info!("Continuous YOLOX AI #{nid} [{home_id}] {eid} -> {title} ({summary}, {} ms)", yres.ms);
+                            info!(
+                                "Continuous YOLOX AI #{nid} [{home_id}] {eid} -> {title} ({summary}, bbox_mot={:?}%, frame_mot={:?}%, {} ms)",
+                                top.motion_pct, yres.frame_motion_pct, yres.ms
+                            );
 
                             // Capture exact pre-roll + post-roll MP4 video of the event itself (0% CPU remux!)
                             let st_c = sc_state.clone();
@@ -596,16 +628,19 @@ async fn main() {
                             let post_s = cfg.post_roll_sec;
                             let mp4_dest = base_dir.join(format!("{nid}.mp4"));
                             tokio::spawn(async move {
-                                if let Some(mp4_b) = ha::fetch_blink_preroll_clip(&st_c.http, &u_c, &t_c, &e_c, pre_s, post_s).await {
+                                if let Some((mp4_b, trig_off, dur_s)) = ha::fetch_blink_preroll_clip_meta(&st_c.http, &u_c, &t_c, &e_c, pre_s, post_s).await {
                                     if std::fs::write(&mp4_dest, &mp4_b).is_ok() {
                                         let _ = st_c.db.set_notification_video(nid, &mp4_dest.to_string_lossy());
+                                        let _ = st_c.db.merge_notification_clip_timing(nid, trig_off, dur_s);
                                         emit_cam_event(&st_c, &h_c, serde_json::json!({
                                             "kind": "media",
                                             "id": nid,
                                             "entity_id": e_c,
                                             "has_video": true,
+                                            "trigger_offset_sec": trig_off,
+                                            "clip_duration_sec": dur_s,
                                         }));
-                                        info!("Archived exact AI pre-roll MP4 #{nid} ({} B, -{pre_s}s/+{post_s}s)", mp4_b.len());
+                                        info!("Archived exact AI pre-roll MP4 #{nid} ({} B, offset={trig_off:?}s / dur={dur_s:?}s)", mp4_b.len());
                                     }
                                 }
                             });
@@ -626,7 +661,8 @@ async fn main() {
                         }
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(4)).await;
+                // 2.5s cadence catches brisk passersby while costing ~0.1% CPU idle (1.5 ms motion skip!)
+                tokio::time::sleep(Duration::from_millis(2500)).await;
             }
         });
     }
@@ -1920,6 +1956,8 @@ async fn api_home_ha_camera_refresh(
                     let _ = std::fs::create_dir_all(&base_dir);
                     let jpg_dest = base_dir.join(format!("{nid}.jpg"));
                     let out_bytes = yres.annotated_jpg.as_deref().unwrap_or(&jpg);
+                    let meta_s = frigate::build_notif_meta(&detections, yres.frame_motion_pct, None, None);
+                    let _ = st.db.set_notification_meta(nid, &meta_s);
                     if std::fs::write(&jpg_dest, out_bytes).is_ok() {
                         let _ = st.db.set_notification_image(nid, &jpg_dest.to_string_lossy());
                     }
@@ -1984,6 +2022,7 @@ async fn api_home_ha_camera_record(
                     let mut sev = "info";
                     let mut detail = format!("{cam_lbl} · enregistrement manuel Blink");
                     let mut final_jpg = jpg_opt.clone();
+                    let mut meta_rec: Option<String> = None;
                     if let Some(ref raw_j) = jpg_opt {
                         if let Some(yres) = frigate::classify_snapshot_yolox(&st_bg.http, raw_j, 0.42).await {
                             if let Some(ann) = yres.annotated_jpg { final_jpg = Some(ann); }
@@ -1996,10 +2035,12 @@ async fn api_home_ha_camera_record(
                                     .collect::<Vec<_>>()
                                     .join(", ");
                                 detail = format!("{cam_lbl} · clip Blink + IA ({sum})");
+                                meta_rec = Some(frigate::build_notif_meta(&yres.detections, yres.frame_motion_pct, None, None));
                             }
                         }
                     }
                     if let Ok(nid) = st_bg.db.add_notification(&id_bg, "camera", sev, &title, &detail, Some(&eid_bg)) {
+                        if let Some(ref ms) = meta_rec { let _ = st_bg.db.set_notification_meta(nid, ms); }
                         if let Some(jb) = final_jpg {
                             let jp = base_dir.join(format!("{nid}.jpg"));
                             if std::fs::write(&jp, &jb).is_ok() {
@@ -3532,25 +3573,39 @@ async fn api_home_ha_camera_save_clip(
         return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Caméra non autorisée."}))));
     }
     let cfg = st.db.get_camera_config(&id, &entity_id);
-    let mp4_opt = ha::fetch_blink_preroll_clip(&st.http, &url, &tok, &entity_id, cfg.pre_roll_sec.max(12), 2).await;
+    let clip_opt = ha::fetch_blink_preroll_clip_opts(&st.http, &url, &tok, &entity_id, cfg.pre_roll_sec.max(15), 2, 10, true).await;
+    let (mp4_opt, trig_off, dur_s) = match clip_opt {
+        Some((b, off, dur)) => (Some(b), off, dur),
+        None => (None, None, None),
+    };
     let jpg_opt = match ha::fetch_blink_live_frame(&st.http, &url, &tok, &entity_id).await {
         Some(b) => Some(b),
         None => ha::fetch_camera_snapshot_bytes(&st.http, &url, &tok, &entity_id).await,
     };
     if mp4_opt.is_none() && jpg_opt.is_none() {
-        return Err((StatusCode::CONFLICT, Json(serde_json::json!({"error": "Lancez d’abord le direct pour capturer les 15 dernières secondes."}))));
+        return Err((StatusCode::CONFLICT, Json(serde_json::json!({"error": "Flux vidéo indisponible ou caméra hors ligne — ouvrez le direct puis réessayez."}))));
     }
     let cam_lbl = pretty_cam_slug(&entity_id);
-    let mut title = "Clip sauvegardé (−15 s)".to_string();
+    let dur_tag = dur_s.map(|d| format!("{} s", d.round() as u32)).unwrap_or_else(|| "−15 s".to_string());
+    let mut title = if mp4_opt.is_some() {
+        format!("Clip sauvegardé ({dur_tag})")
+    } else {
+        "Photo sauvegardée".to_string()
+    };
     let mut sev = "info";
-    let mut detail = format!("{cam_lbl} · capture dashcam");
+    let mut detail = match dur_s {
+        Some(d) => format!("{cam_lbl} · dashcam {d:.1} s"),
+        None => format!("{cam_lbl} · capture instantanée (pas de tampon pré-roll sur cette caméra)"),
+    };
     let mut final_jpg = jpg_opt.clone();
     let mut det_count = 0usize;
+    let mut saved_dets: Vec<frigate::YoloxDetection> = Vec::new();
     if let Some(ref raw_j) = jpg_opt {
         let min_c = (cfg.min_confidence.clamp(30, 90) as f64) / 100.0;
         if let Some(yres) = frigate::classify_snapshot_yolox_ext(&st.http, raw_j, min_c, cfg.show_bbox).await {
             if !yres.detections.is_empty() {
                 det_count = yres.detections.len();
+                saved_dets = yres.detections.clone();
                 if cfg.show_bbox {
                     if let Some(ann) = yres.annotated_jpg { final_jpg = Some(ann); }
                 }
@@ -3568,6 +3623,10 @@ async fn api_home_ha_camera_save_clip(
     let nid = st.db.add_notification(&id, "camera", sev, &title, &detail, Some(&entity_id)).map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")})))
     })?;
+    if !saved_dets.is_empty() || trig_off.is_some() {
+        let ms = frigate::build_notif_meta(&saved_dets, None, trig_off, dur_s);
+        let _ = st.db.set_notification_meta(nid, &ms);
+    }
     let base_dir = st.config_path.parent().unwrap_or(std::path::Path::new(".")).join("events").join(&id);
     let _ = std::fs::create_dir_all(&base_dir);
     let mut has_img = false;
@@ -3604,5 +3663,6 @@ async fn api_home_ha_camera_save_clip(
         "has_image": has_img,
         "has_video": has_vid,
         "detections": det_count,
+        "duration_sec": dur_s,
     })))
 }

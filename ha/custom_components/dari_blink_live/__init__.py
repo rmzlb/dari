@@ -18,7 +18,10 @@ import asyncio
 from collections import deque
 from contextlib import suppress
 import logging
+import os
+import shutil
 import ssl
+import tempfile
 import time
 import urllib.parse
 
@@ -37,8 +40,8 @@ _LOGGER = logging.getLogger(__name__)
 LINGER_SEC = 18.0
 LINGER_WIRED_SEC = 45.0
 MAX_CONTINUOUS_SEC = 1800.0
-PREROLL_SECONDS = 18.0
-PREROLL_MAX_BYTES = 2_800_000  # ~2.8 MB = ~22s of 720p Blink H.264 @ 100 KB/s
+PREROLL_SECONDS = 30.0
+PREROLL_MAX_BYTES = 4_800_000  # ~4.8 MB = ~30s+ of 720p Blink H.264 @ 100-140 KB/s
 STAGGER_GAP_SEC = 2.0
 
 _HUBS: dict[str, "BlinkCameraHub"] = {}
@@ -108,6 +111,24 @@ LATENCY_PKT = bytes([
 ])
 
 
+def _chunk_has_keyframe(payload: bytes) -> bool:
+    """Fast O(n) check for MPEG-TS random_access_indicator or H.264 SPS/IDR NAL."""
+    n = len(payload)
+    if n >= 188 and payload[0] == 0x47:
+        for off in range(0, n - 6, 188):
+            if payload[off] != 0x47:
+                break
+            afc = (payload[off + 3] >> 4) & 0x03
+            if afc in (2, 3) and payload[off + 4] > 0 and (payload[off + 5] & 0x40):
+                return True
+    return (
+        b"\x00\x00\x00\x01\x67" in payload
+        or b"\x00\x00\x01\x67" in payload
+        or b"\x00\x00\x00\x01\x65" in payload
+        or b"\x00\x00\x01\x65" in payload
+    )
+
+
 class BlinkCameraHub:
     """Shared single IMMIS session per camera with 18s RAM pre-roll ring, warm mode & auto-renew."""
 
@@ -125,9 +146,11 @@ class BlinkCameraHub:
         # Fast late-joiner seed (~260 KB) + 18s pre-roll ring (deque of (mono_ts, chunk))
         self._fast_ring: deque[bytes] = deque()
         self._fast_bytes = 0
-        self._preroll: deque[tuple[float, bytes]] = deque()
+        self._session_seq = 0
+        self._preroll: deque[tuple[float, int, bool, bytes]] = deque()
         self._preroll_bytes = 0
         self._pat_pmt: list[bytes] = []
+        self._session_pat_pmt: dict[int, list[bytes]] = {}
         self.last_jpg: bytes | None = None
         self.last_jpg_ts: float = 0.0
         self._last_chunk_ts: float = 0.0
@@ -177,8 +200,12 @@ class BlinkCameraHub:
     def _broadcast(self, payload: bytes) -> None:
         now = time.monotonic()
         self._last_chunk_ts = now
+        sid = self._session_seq
         if len(self._pat_pmt) < 4:
             self._pat_pmt.append(payload)
+        sp = self._session_pat_pmt.setdefault(sid, [])
+        if len(sp) < 4:
+            sp.append(payload)
 
         # Fast-joiner ring (~260 KB -> ~2.5s -> instant go2rtc H.264 SPS/PPS lock!)
         self._fast_ring.append(payload)
@@ -186,13 +213,16 @@ class BlinkCameraHub:
         while self._fast_bytes > 260_000 and len(self._fast_ring) > 1:
             self._fast_bytes -= len(self._fast_ring.popleft())
 
-        # Full 18-second pre-roll ring for exact Dashcam & AI event clips!
-        self._preroll.append((now, payload))
+        # Full 30-second session-tagged pre-roll ring for exact seekable +faststart MP4 clips!
+        has_kf = _chunk_has_keyframe(payload)
+        self._preroll.append((now, sid, has_kf, payload))
         self._preroll_bytes += len(payload)
         cutoff = now - PREROLL_SECONDS
         while len(self._preroll) > 2 and (self._preroll_bytes > PREROLL_MAX_BYTES or self._preroll[0][0] < cutoff):
-            _, old = self._preroll.popleft()
+            _, old_sid, _, old = self._preroll.popleft()
             self._preroll_bytes -= len(old)
+            if self._preroll and self._preroll[0][1] != old_sid:
+                self._session_pat_pmt.pop(old_sid, None)
 
         if not self._first_chunk.is_set():
             self._first_chunk.set()
@@ -209,24 +239,43 @@ class BlinkCameraHub:
             sample = b"".join(self._pat_pmt[:2]) + b"".join(self._fast_ring)
             self.hass.async_create_task(self._decode_jpg_bg(sample))
 
-    async def _decode_jpg_bytes(self, ts_bytes: bytes) -> bytes | None:
+    @staticmethod
+    def _extract_last_jpeg(buf: bytes) -> bytes | None:
+        if not buf or len(buf) < 4096:
+            return None
+        end = buf.rfind(b"\xff\xd9")
+        while end > 0:
+            start = buf.rfind(b"\xff\xd8", 0, end)
+            if start < 0:
+                break
+            cand = buf[start : end + 2]
+            if len(cand) >= 4096:
+                return cand
+            end = buf.rfind(b"\xff\xd9", 0, start)
+        return None
+
+    async def _decode_jpg_bytes(self, ts_bytes: bytes, newest: bool = True) -> bytes | None:
         if len(ts_bytes) < 20_000:
             return None
         try:
+            vf_args = ["-vf", "fps=2"] if newest else ["-frames:v", "1"]
             proc = await asyncio.create_subprocess_exec(
                 "/usr/bin/ffmpeg", "-hide_banner", "-loglevel", "quiet",
                 "-fflags", "+discardcorrupt",
                 "-analyzeduration", "3000000", "-probesize", "2000000",
                 "-f", "mpegts", "-i", "pipe:0",
-                "-frames:v", "1", "-q:v", "3",
+                *vf_args, "-q:v", "3",
                 "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            out, _ = await asyncio.wait_for(proc.communicate(ts_bytes), timeout=5)
-            if out and len(out) >= 4096 and out[:2] == b"\xff\xd8":
-                return out
+            out, _ = await asyncio.wait_for(proc.communicate(ts_bytes), timeout=6)
+            last_jpg = self._extract_last_jpeg(out)
+            if last_jpg:
+                return last_jpg
+            if newest:
+                return await self._decode_jpg_bytes(ts_bytes, newest=False)
         except Exception:
             pass
         return None
@@ -251,46 +300,171 @@ class BlinkCameraHub:
             self.last_jpg_ts = time.monotonic()
         return out
 
-    async def export_preroll_mp4(self, pre_sec: float = 12.0, post_sec: float = 0.0) -> bytes | None:
-        """Export an exact zero-reencode MP4 clip from RAM pre-roll (+ optional post_sec live tail)."""
-        if post_sec > 0 and self.is_running():
-            # Hold a lightweight subscriber reference during post-roll so stream doesn't idle out
-            hold_q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=4)
-            self.subscribers.add(hold_q)
-            try:
-                await asyncio.sleep(min(12.0, post_sec))
-            finally:
-                self.unsubscribe(hold_q)
+    def preroll_duration_sec(self) -> float:
+        if len(self._preroll) < 2:
+            return 0.0
+        return round(max(0.0, self._preroll[-1][0] - self._preroll[0][0]), 1)
 
-        if self._preroll_bytes < 40_000:
-            return None
-        now = time.monotonic()
-        window = min(PREROLL_SECONDS + 12.0, max(4.0, pre_sec + post_sec))
-        cutoff = now - window
-        parts = list(self._pat_pmt[:2]) + [b for (ts, b) in self._preroll if ts >= cutoff]
-        ts_raw = b"".join(parts)
-        if len(ts_raw) < 40_000:
-            return None
+    async def _remux_ts_to_mp4(self, ts_bytes: bytes, out_path: str) -> float:
+        """Zero-reencode MPEG-TS -> standard seekable +faststart MP4; returns duration in seconds."""
+        if len(ts_bytes) < 24_000:
+            return 0.0
+        ts_path = out_path + ".ts"
+        with open(ts_path, "wb") as f:
+            f.write(ts_bytes)
         try:
             proc = await asyncio.create_subprocess_exec(
-                "/usr/bin/ffmpeg", "-hide_banner", "-loglevel", "quiet",
-                "-fflags", "+genpts+igndts+discardcorrupt",
+                "/usr/bin/ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-fflags", "+genpts+discardcorrupt",
                 "-analyzeduration", "5000000", "-probesize", "3000000",
-                "-f", "mpegts", "-i", "pipe:0",
+                "-f", "mpegts", "-i", ts_path,
                 "-map", "0:v:0", "-c:v", "copy", "-an",
-                "-f", "mp4",
-                "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-                "pipe:1",
-                stdin=asyncio.subprocess.PIPE,
+                "-avoid_negative_ts", "make_zero",
+                "-movflags", "+faststart",
+                out_path,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, err = await asyncio.wait_for(proc.communicate(), timeout=14)
+            if proc.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) < 8192:
+                if err:
+                    _LOGGER.debug("remux failed for %s: %s", self.entity_id, err.decode(errors="ignore")[:200])
+                return 0.0
+            pr = await asyncio.create_subprocess_exec(
+                "/usr/bin/ffprobe", "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                out_path,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            out, _ = await asyncio.wait_for(proc.communicate(ts_raw), timeout=14)
-            if out and len(out) >= 8192 and out[4:8] == b"ftyp":
-                return out
-        except Exception:
-            pass
-        return None
+            dout, _ = await asyncio.wait_for(pr.communicate(), timeout=4)
+            try:
+                dur = float(dout.decode().strip())
+                return dur if 0.0 < dur < 300.0 else 0.0
+            except Exception:
+                return 0.0
+        finally:
+            with suppress(Exception):
+                os.remove(ts_path)
+
+    async def export_preroll_mp4(
+        self,
+        pre_sec: float = 15.0,
+        post_sec: float = 0.0,
+        min_sec: float = 0.0,
+        autostart: bool = False,
+    ) -> tuple[bytes, float, float] | None:
+        """Export a rock-solid seekable +faststart MP4 clip from RAM pre-roll (+ optional post_sec live tail).
+        Splits & concatenates cleanly across IMMIS auto-renew PTS resets, trims to first keyframe,
+        and verifies real duration via ffprobe. Returns (mp4_bytes, trigger_offset_sec, duration_sec).
+        """
+        hold_q: asyncio.Queue[bytes | None] | None = None
+        if autostart and not self.is_running():
+            hold_q = self.subscribe()
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._first_chunk.wait(), timeout=14.0)
+        elif self.is_running() and (post_sec > 0 or min_sec > 0):
+            hold_q = asyncio.Queue(maxsize=4)
+            self.subscribers.add(hold_q)
+
+        try:
+            trigger_mono = time.monotonic()
+            avail_pre = self.preroll_duration_sec()
+            extra_for_min = max(0.0, min(10.0, min_sec - avail_pre)) if min_sec > 0 else 0.0
+            wait_s = min(12.0, max(post_sec, extra_for_min))
+            if wait_s > 0 and self.is_running():
+                await asyncio.sleep(wait_s)
+        finally:
+            if hold_q is not None:
+                self.unsubscribe(hold_q)
+
+        if self._preroll_bytes < 32_000 or len(self._preroll) < 2:
+            return None
+
+        cutoff = trigger_mono - max(3.0, min(25.0, pre_sec))
+        soft_cutoff = cutoff - 3.0
+        all_items = list(self._preroll)
+        selected = [it for it in all_items if it[0] >= soft_cutoff]
+        if len(selected) < 2:
+            selected = all_items
+        if len(selected) < 2:
+            return None
+
+        groups: list[tuple[int, list[tuple[float, int, bool, bytes]]]] = []
+        for it in selected:
+            sid = it[1]
+            if not groups or groups[-1][0] != sid:
+                groups.append((sid, [it]))
+            else:
+                groups[-1][1].append(it)
+
+        tmpdir = tempfile.mkdtemp(prefix="dari_clip_")
+        try:
+            seg_files: list[tuple[str, float, float]] = []
+            for gi, (sid, chunk_list) in enumerate(groups):
+                kf_idx = None
+                for i, (ts, _, hkf, _) in enumerate(chunk_list):
+                    if hkf and ts >= cutoff - 2.5:
+                        kf_idx = i
+                        if ts >= cutoff:
+                            break
+                if kf_idx is None:
+                    for i, (_, _, hkf, _) in enumerate(chunk_list):
+                        if hkf:
+                            kf_idx = i
+                            break
+                trimmed = chunk_list[kf_idx:] if kf_idx is not None else chunk_list
+                if len(trimmed) < 2:
+                    continue
+                hdr = self._session_pat_pmt.get(sid) or self._pat_pmt
+                ts_raw = b"".join(hdr[:2]) + b"".join(b for (_, _, _, b) in trimmed)
+                seg_path = os.path.join(tmpdir, f"seg_{gi}.mp4")
+                dur = await self._remux_ts_to_mp4(ts_raw, seg_path)
+                if dur >= 0.6:
+                    seg_files.append((seg_path, trimmed[0][0], dur))
+
+            if not seg_files:
+                return None
+
+            final_path = seg_files[0][0]
+            total_dur = seg_files[0][2]
+            first_ts = seg_files[0][1]
+
+            if len(seg_files) > 1:
+                list_path = os.path.join(tmpdir, "list.txt")
+                with open(list_path, "w", encoding="utf-8") as lf:
+                    for sp, _, _ in seg_files:
+                        lf.write(f"file '{sp}'\n")
+                merged = os.path.join(tmpdir, "merged.mp4")
+                proc = await asyncio.create_subprocess_exec(
+                    "/usr/bin/ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "concat", "-safe", "0", "-i", list_path,
+                    "-c", "copy", "-movflags", "+faststart", merged,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(proc.communicate(), timeout=12)
+                if proc.returncode == 0 and os.path.exists(merged) and os.path.getsize(merged) >= 8192:
+                    final_path = merged
+                    total_dur = sum(d for (_, _, d) in seg_files)
+                else:
+                    best = max(seg_files, key=lambda x: x[2])
+                    final_path, first_ts, total_dur = best
+
+            if total_dur < 0.8:
+                return None
+            with open(final_path, "rb") as rf:
+                out = rf.read()
+            if len(out) < 8192 or out[4:8] != b"ftyp":
+                return None
+            actual_pre = round(max(0.0, min(total_dur, trigger_mono - first_ts)), 1)
+            return (out, actual_pre, round(total_dur, 1))
+        except Exception as err:
+            _LOGGER.debug("export_preroll_mp4 error for %s: %s", self.entity_id, err)
+            return None
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
     def _idle_expired(self) -> bool:
         if self.is_warm():
@@ -426,6 +600,7 @@ class BlinkCameraHub:
 
         end_ev = asyncio.Event()
         total_bytes = 0
+        self._session_seq += 1
         self._pat_pmt.clear()
 
         async def recv_loop():
@@ -534,6 +709,8 @@ class DariBlinkStatusView(HomeAssistantView):
                 "viewers": len(h.subscribers),
                 "warm": h.is_warm(),
                 "preroll_kb": h._preroll_bytes // 1024,
+                "preroll_sec": h.preroll_duration_sec(),
+                "uptime_sec": round(max(0.0, time.monotonic() - h._session_started_at), 1) if h._session_started_at > 0 else 0.0,
             }
             for eid, h in _HUBS.items()
             if h.is_running()
@@ -603,18 +780,35 @@ class DariBlinkClipView(HomeAssistantView):
     requires_auth = True
 
     async def get(self, request: web.Request, entity_id: str) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        autostart = request.query.get("autostart", "0") == "1"
         hub = _HUBS.get(entity_id)
         if not hub:
-            return web.Response(status=404)
+            if not autostart:
+                return web.Response(status=404)
+            cam, _ = _find_blink_camera(hass, entity_id)
+            if not cam or getattr(cam, "online", True) is False:
+                return web.Response(status=404)
+            hub = _get_hub(hass, entity_id)
         try:
-            pre_sec = max(3.0, min(18.0, float(request.query.get("pre_sec", "12"))))
+            pre_sec = max(3.0, min(25.0, float(request.query.get("pre_sec", "15"))))
             post_sec = max(0.0, min(10.0, float(request.query.get("post_sec", "0"))))
+            min_sec = max(0.0, min(15.0, float(request.query.get("min_sec", "0"))))
         except ValueError:
-            pre_sec, post_sec = 12.0, 0.0
-        mp4 = await hub.export_preroll_mp4(pre_sec=pre_sec, post_sec=post_sec)
-        if not mp4:
+            pre_sec, post_sec, min_sec = 15.0, 0.0, 0.0
+        res = await hub.export_preroll_mp4(pre_sec=pre_sec, post_sec=post_sec, min_sec=min_sec, autostart=autostart)
+        if not res:
             return web.Response(status=404)
-        return web.Response(body=mp4, content_type="video/mp4", headers={"Cache-Control": "no-store"})
+        mp4, trig_off, dur_s = res
+        return web.Response(
+            body=mp4,
+            content_type="video/mp4",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Trigger-Offset-Sec": f"{trig_off:.1f}",
+                "X-Clip-Duration-Sec": f"{dur_s:.1f}",
+            },
+        )
 
 
 class DariBlinkStreamView(HomeAssistantView):
@@ -749,5 +943,5 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     hass.http.register_view(DariBlinkClipView())
     hass.http.register_view(DariBlinkSnapView())
     hass.http.register_view(DariBlinkStreamView())
-    _LOGGER.info("Dari Blink Live Hub v3 registered (18s pre-roll + warm mode + live frame decode)")
+    _LOGGER.info("Dari Blink Live Hub v4 registered (30s pre-roll + newest-frame decode + exact trigger offset)")
     return True

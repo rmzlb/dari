@@ -974,32 +974,61 @@ pub async fn fetch_blink_live_frame(
     }
 }
 
-/// Export an exact zero-reencode MP4 clip from `dari_blink_live`'s 18s RAM pre-roll buffer (+ optional post_sec tail).
-pub async fn fetch_blink_preroll_clip(
+/// Export an exact zero-reencode MP4 clip from `dari_blink_live`'s 30s RAM pre-roll buffer (+ optional post_sec tail).
+/// Returns `(mp4_bytes, trigger_offset_sec, clip_duration_sec)`.
+pub async fn fetch_blink_preroll_clip_meta(
     client: &reqwest::Client,
     ha_url: &str,
     ha_token: &str,
     entity_id: &str,
     pre_sec: u8,
     post_sec: u8,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, Option<f64>, Option<f64>)> {
+    fetch_blink_preroll_clip_opts(client, ha_url, ha_token, entity_id, pre_sec, post_sec, 0, false).await
+}
+
+pub async fn fetch_blink_preroll_clip_opts(
+    client: &reqwest::Client,
+    ha_url: &str,
+    ha_token: &str,
+    entity_id: &str,
+    pre_sec: u8,
+    post_sec: u8,
+    min_sec: u8,
+    autostart: bool,
+) -> Option<(Vec<u8>, Option<f64>, Option<f64>)> {
     let base = clean_base(ha_url);
     let tok = ha_token.trim();
-    let pre = pre_sec.clamp(3, 18);
+    let pre = pre_sec.clamp(3, 25);
     let post = post_sec.clamp(0, 10);
+    let min_s = min_sec.clamp(0, 15);
+    let auto_q = if autostart { "&autostart=1" } else { "" };
+    let wait_budget = (post.max(min_s) as u64) + if autostart { 28 } else { 18 };
     let resp = client
-        .get(format!("{base}/api/dari_blink_live/{entity_id}.clip.mp4?pre_sec={pre}&post_sec={post}"))
+        .get(format!("{base}/api/dari_blink_live/{entity_id}.clip.mp4?pre_sec={pre}&post_sec={post}&min_sec={min_s}{auto_q}"))
         .bearer_auth(tok)
-        .timeout(Duration::from_secs(post as u64 + 18))
+        .timeout(Duration::from_secs(wait_budget))
         .send()
         .await
         .ok()?;
     if !resp.status().is_success() {
         return None;
     }
+    let trig_off = resp
+        .headers()
+        .get("x-trigger-offset-sec")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|x| x.is_finite() && *x >= 0.0);
+    let dur_s = resp
+        .headers()
+        .get("x-clip-duration-sec")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|x| x.is_finite() && *x >= 0.0);
     let bytes = resp.bytes().await.ok()?;
     if bytes.len() >= 8192 && bytes.get(4..8).map(|m| m == b"ftyp").unwrap_or(false) {
-        Some(bytes.to_vec())
+        Some((bytes.to_vec(), trig_off, dur_s))
     } else {
         None
     }

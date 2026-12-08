@@ -995,14 +995,50 @@ pub struct YoloxDetection {
     pub bbox: [i32; 4],
     #[serde(default)]
     pub norm: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_pct: Option<f64>,
 }
 
-/// Filter YOLOX detections against per-camera class toggles & active drawn alert zones.
+/// Frigate-style per-class confidence threshold relative to the user's base slider.
+/// Noisy classes (bicycles, birds, parked vehicles) require higher confidence to eliminate
+/// false positives on static vines, wrought-iron gates, or shadows.
+pub fn class_threshold_for(label: &str, base: f64) -> f64 {
+    let b = base.clamp(0.30, 0.90);
+    match label {
+        "person" => b,
+        "dog" | "cat" => b.max(0.54),
+        "car" | "truck" | "bus" => b.max(0.60),
+        "bicycle" | "motorcycle" => b.max(0.66),
+        "bird" => b.max(0.72),
+        _ => b.max(0.55),
+    }
+}
+
+fn zone_contains_point(z: &crate::db::CameraZone, px: f64, py: f64, margin: f64) -> bool {
+    let zx1 = (z.x - margin).max(0.0);
+    let zy1 = (z.y - margin).max(0.0);
+    let zx2 = (z.x + z.w + margin).min(1.0);
+    let zy2 = (z.y + z.h + margin).min(1.0);
+    px >= zx1 && px <= zx2 && py >= zy1 && py <= zy2
+}
+
+/// Filter YOLOX detections against per-camera class toggles, Frigate-style `exclude` object masks
+/// (bottom-center anchor), and active `include` alert zones.
 pub fn filter_detections_for_config(
     dets: &[YoloxDetection],
     cfg: &crate::db::CameraConfigRecord,
 ) -> Vec<YoloxDetection> {
-    let active_zones: Vec<&crate::db::CameraZone> = cfg.zones.iter().filter(|z| z.active).collect();
+    let exclude_zones: Vec<&crate::db::CameraZone> = cfg
+        .zones
+        .iter()
+        .filter(|z| z.active && z.mode == "exclude")
+        .collect();
+    let include_zones: Vec<&crate::db::CameraZone> = cfg
+        .zones
+        .iter()
+        .filter(|z| z.active && z.mode != "exclude")
+        .collect();
+
     dets.iter()
         .filter(|d| {
             let grp = d.group.as_deref().unwrap_or(match d.label.as_str() {
@@ -1020,21 +1056,24 @@ pub fn filter_detections_for_config(
             if !class_ok {
                 return false;
             }
-            if active_zones.is_empty() {
-                return true;
-            }
             if let Some([x1, y1, x2, y2]) = d.norm {
                 let cx = (x1 + x2) * 0.5;
                 let cy = (y1 + y2) * 0.5;
-                // Trigger if detection center OR foot point overlaps any active zone (+3% margin)
+                // Frigate bottom-center anchor `(cx, y2)` + 85% foot point
                 let fy = y1 + (y2 - y1) * 0.85;
-                active_zones.iter().any(|z| {
-                    let zx1 = (z.x - 0.03).max(0.0);
-                    let zy1 = (z.y - 0.03).max(0.0);
-                    let zx2 = (z.x + z.w + 0.03).min(1.0);
-                    let zy2 = (z.y + z.h + 0.03).min(1.0);
-                    (cx >= zx1 && cx <= zx2 && cy >= zy1 && cy <= zy2)
-                        || (cx >= zx1 && cx <= zx2 && fy >= zy1 && fy <= zy2)
+                if exclude_zones.iter().any(|z| {
+                    zone_contains_point(z, cx, y2, 0.01)
+                        || zone_contains_point(z, cx, cy, 0.0)
+                }) {
+                    return false;
+                }
+                if include_zones.is_empty() {
+                    return true;
+                }
+                include_zones.iter().any(|z| {
+                    zone_contains_point(z, cx, y2, 0.03)
+                        || zone_contains_point(z, cx, fy, 0.03)
+                        || zone_contains_point(z, cx, cy, 0.03)
                 })
             } else {
                 true
@@ -1044,11 +1083,207 @@ pub fn filter_detections_for_config(
         .collect()
 }
 
+pub fn bbox_iou(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let ix1 = a[0].max(b[0]);
+    let iy1 = a[1].max(b[1]);
+    let ix2 = a[2].min(b[2]);
+    let iy2 = a[3].min(b[3]);
+    let iw = (ix2 - ix1).max(0.0);
+    let ih = (iy2 - iy1).max(0.0);
+    let inter = iw * ih;
+    if inter <= 0.0 {
+        return 0.0;
+    }
+    let area_a = ((a[2] - a[0]).max(0.0)) * ((a[3] - a[1]).max(0.0));
+    let area_b = ((b[2] - b[0]).max(0.0)) * ((b[3] - b[1]).max(0.0));
+    let uni = area_a + area_b - inter;
+    if uni <= 1e-9 { 0.0 } else { inter / uni }
+}
+
+fn center_dist(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let dx = (a[0] + a[2] - b[0] - b[2]) * 0.5;
+    let dy = (a[1] + a[3] - b[1] - b[3]) * 0.5;
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn median_score(scores: &[f64]) -> f64 {
+    if scores.is_empty() {
+        return 0.0;
+    }
+    let mut v = scores.to_vec();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = v.len() / 2;
+    if v.len() % 2 == 1 { v[mid] } else { (v[mid - 1] + v[mid]) * 0.5 }
+}
+
+#[derive(Debug, Clone)]
+struct TrackedObj {
+    label: String,
+    norm: [f64; 4],
+    scores: Vec<f64>,
+    last_seen: std::time::Instant,
+    alerted_at: Option<std::time::Instant>,
+}
+
+/// Pure-Rust per-camera stationary-object suppressor & Frigate-style median-score confirmer.
+/// Eliminates repeated false alerts on parked cars, bicycles, trellises, vines, or furniture.
+#[derive(Debug, Default)]
+pub struct StationaryTracker {
+    cams: std::collections::HashMap<String, Vec<TrackedObj>>,
+}
+
+impl StationaryTracker {
+    pub fn prune(&mut self, cam_id: &str, now: std::time::Instant) {
+        if let Some(list) = self.cams.get_mut(cam_id) {
+            list.retain(|t| now.duration_since(t.last_seen) <= Duration::from_secs(45));
+        }
+    }
+
+    pub fn evaluate(
+        &mut self,
+        cam_id: &str,
+        now: std::time::Instant,
+        dets: &[YoloxDetection],
+        base_conf: f64,
+    ) -> Vec<YoloxDetection> {
+        let list = self.cams.entry(cam_id.to_string()).or_default();
+        list.retain(|t| now.duration_since(t.last_seen) <= Duration::from_secs(45));
+
+        let mut confirmed: Vec<YoloxDetection> = Vec::new();
+        for d in dets {
+            let cls_thr = class_threshold_for(&d.label, base_conf);
+            // Allow narrow min_score margin (-4 pts) into rolling buffer; require median >= cls_thr
+            if d.score < (cls_thr - 0.04).max(0.30) {
+                continue;
+            }
+            let norm = d.norm.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+            let mpct = d.motion_pct.unwrap_or(0.0);
+
+            // Match strongest same-label track by IoU or short displacement
+            let match_idx = list
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.label == d.label)
+                .filter_map(|(i, t)| {
+                    let iou = bbox_iou(t.norm, norm);
+                    let cd = center_dist(t.norm, norm);
+                    if iou >= 0.35 || cd <= 0.14 {
+                        Some((i, iou - cd * 0.25))
+                    } else {
+                        None
+                    }
+                })
+                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| i);
+
+            if let Some(i) = match_idx {
+                let t = &mut list[i];
+                let iou = bbox_iou(t.norm, norm);
+                let cd = center_dist(t.norm, norm);
+                let is_moving = mpct >= 5.0 || (mpct >= 2.2 && (iou < 0.72 || cd >= 0.045));
+                t.last_seen = now;
+                t.norm = norm;
+
+                // Already alerted & stayed put -> stay silent until object leaves > 45s
+                if t.alerted_at.is_some() && iou >= 0.58 && mpct < 14.0 {
+                    continue;
+                }
+                if !is_moving {
+                    if mpct < 1.5 && t.alerted_at.is_none() {
+                        t.scores.clear();
+                    }
+                    continue;
+                }
+                t.scores.push(d.score);
+                if t.scores.len() > 5 {
+                    t.scores.remove(0);
+                }
+                let fast_person = d.label == "person" && d.score >= cls_thr.max(0.72) && mpct >= 8.0;
+                let med_ok = t.scores.len() >= 2 && median_score(&t.scores) >= cls_thr;
+                if t.alerted_at.is_none() && (fast_person || med_ok) {
+                    t.alerted_at = Some(now);
+                    confirmed.push(d.clone());
+                }
+            } else {
+                let is_moving = mpct >= 4.5;
+                let fast_person = d.label == "person" && d.score >= cls_thr.max(0.74) && mpct >= 9.0;
+                list.push(TrackedObj {
+                    label: d.label.clone(),
+                    norm,
+                    scores: if is_moving { vec![d.score] } else { Vec::new() },
+                    last_seen: now,
+                    alerted_at: if fast_person { Some(now) } else { None },
+                });
+                if fast_person {
+                    confirmed.push(d.clone());
+                }
+            }
+        }
+        confirmed
+    }
+}
+
+/// Build compact JSON metadata saved in SQLite `notifications.meta_json` for instant
+/// replay/lightbox green bounding-box overlays and trigger timestamp seeking.
+pub fn build_notif_meta(
+    dets: &[YoloxDetection],
+    frame_motion_pct: Option<f64>,
+    trigger_offset_sec: Option<f64>,
+    clip_duration_sec: Option<f64>,
+) -> String {
+    let mut obj = serde_json::Map::new();
+    let slim: Vec<serde_json::Value> = dets
+        .iter()
+        .take(8)
+        .map(|d| {
+            let mut m = serde_json::json!({
+                "label": d.label,
+                "label_fr": d.label_fr,
+                "score": (d.score * 1000.0).round() / 1000.0,
+            });
+            if let Some(n) = d.norm {
+                m["norm"] = serde_json::json!(n);
+            }
+            if let Some(mp) = d.motion_pct {
+                m["motion_pct"] = serde_json::json!(mp);
+            }
+            m
+        })
+        .collect();
+    obj.insert("detections".to_string(), serde_json::Value::Array(slim));
+    if let Some(fm) = frame_motion_pct {
+        obj.insert("frame_motion_pct".to_string(), serde_json::json!(fm));
+    }
+    if let Some(off) = trigger_offset_sec {
+        obj.insert("trigger_offset_sec".to_string(), serde_json::json!(off));
+    }
+    if let Some(dur) = clip_duration_sec {
+        obj.insert("clip_duration_sec".to_string(), serde_json::json!(dur));
+    }
+    serde_json::Value::Object(obj).to_string()
+}
+
+fn escape_json_ascii(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let code = ch as u32;
+        if (0x20..=0x7E).contains(&code) {
+            out.push(ch);
+        } else if code <= 0xFFFF {
+            out.push_str(&format!("\\u{code:04x}"));
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct YoloxResult {
     pub detections: Vec<YoloxDetection>,
     pub annotated_jpg: Option<Vec<u8>>,
     pub ms: u64,
+    pub frame_motion_pct: Option<f64>,
+    pub skipped_static: bool,
+    pub warmup: bool,
 }
 
 fn yolox_base_url() -> String {
@@ -1075,14 +1310,39 @@ pub async fn classify_snapshot_yolox_ext(
     min_score: f64,
     annotate: bool,
 ) -> Option<YoloxResult> {
+    classify_snapshot_yolox_motion(http, jpg, min_score, None, false, annotate).await
+}
+
+/// Run two-stage motion-gated YOLOX-s detection (`~1.5 ms` skip on static scenes!).
+pub async fn classify_snapshot_yolox_motion(
+    http: &reqwest::Client,
+    jpg: &[u8],
+    min_score: f64,
+    cam_id: Option<&str>,
+    motion_gate: bool,
+    annotate: bool,
+) -> Option<YoloxResult> {
     if jpg.len() < 4096 || !jpg.starts_with(&[0xFF, 0xD8]) {
         return None;
     }
-    let url = if annotate {
+    let mut url = if annotate {
         format!("{}/detect?format=jpg&min={:.2}", yolox_base_url(), min_score.clamp(0.2, 0.95))
     } else {
         format!("{}/detect?annotate=0&min={:.2}", yolox_base_url(), min_score.clamp(0.2, 0.95))
     };
+    if let Some(cid) = cam_id {
+        let safe: String = cid
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.' || *c == '-')
+            .take(96)
+            .collect();
+        if !safe.is_empty() {
+            url.push_str(&format!("&cam={safe}"));
+        }
+    }
+    if motion_gate {
+        url.push_str("&motion=1");
+    }
     let resp = http
         .post(&url)
         .header(reqwest::header::CONTENT_TYPE, "image/jpeg")
@@ -1113,11 +1373,13 @@ pub async fn classify_snapshot_yolox_ext(
             .get("detections")
             .and_then(|d| serde_json::from_value(d.clone()).ok())
             .unwrap_or_default();
-        let ms = mv.get("ms").and_then(|x| x.as_u64()).unwrap_or(0);
         return Some(YoloxResult {
             detections,
             annotated_jpg: if jpg_bytes.starts_with(&[0xFF, 0xD8]) { Some(jpg_bytes) } else { None },
-            ms,
+            ms: mv.get("ms").and_then(|x| x.as_u64()).unwrap_or(0),
+            frame_motion_pct: mv.get("frame_motion_pct").and_then(|x| x.as_f64()),
+            skipped_static: mv.get("skipped_static").and_then(|x| x.as_bool()).unwrap_or(false),
+            warmup: mv.get("warmup").and_then(|x| x.as_bool()).unwrap_or(false),
         });
     }
     let mv: serde_json::Value = resp.json().await.ok()?;
@@ -1125,8 +1387,49 @@ pub async fn classify_snapshot_yolox_ext(
         .get("detections")
         .and_then(|d| serde_json::from_value(d.clone()).ok())
         .unwrap_or_default();
-    let ms = mv.get("ms").and_then(|x| x.as_u64()).unwrap_or(0);
-    Some(YoloxResult { detections, annotated_jpg: None, ms })
+    Some(YoloxResult {
+        detections,
+        annotated_jpg: None,
+        ms: mv.get("ms").and_then(|x| x.as_u64()).unwrap_or(0),
+        frame_motion_pct: mv.get("frame_motion_pct").and_then(|x| x.as_f64()),
+        skipped_static: mv.get("skipped_static").and_then(|x| x.as_bool()).unwrap_or(false),
+        warmup: mv.get("warmup").and_then(|x| x.as_bool()).unwrap_or(false),
+    })
+}
+
+/// Draw emerald-green `#22c55e` optical reticle boxes strictly on confirmed triggering detections (`~8 ms`).
+pub async fn annotate_snapshot_yolox(
+    http: &reqwest::Client,
+    jpg: &[u8],
+    dets: &[YoloxDetection],
+) -> Option<Vec<u8>> {
+    if dets.is_empty() || jpg.len() < 4096 || !jpg.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let payload: Vec<serde_json::Value> = dets
+        .iter()
+        .take(10)
+        .map(|d| serde_json::json!({
+            "bbox": d.bbox,
+            "label_fr": d.label_fr,
+            "score": d.score,
+        }))
+        .collect();
+    let hdr = escape_json_ascii(&serde_json::Value::Array(payload).to_string());
+    let resp = http
+        .post(format!("{}/annotate", yolox_base_url()))
+        .header(reqwest::header::CONTENT_TYPE, "image/jpeg")
+        .header("X-Boxes", hdr)
+        .body(jpg.to_vec())
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let out = resp.bytes().await.ok()?.to_vec();
+    if out.len() >= 4096 && out.starts_with(&[0xFF, 0xD8]) { Some(out) } else { None }
 }
 
 /// Format top YOLOX detection into concise French notification `(title, severity)`.
