@@ -960,6 +960,41 @@ pub async fn sync_blink_warm(
 }
 
 /// Grab the latest decoded live JPEG frame straight from `dari_blink_live`'s RAM ring (~50 ms, zero Blink API call).
+/// Reliably arm/disarm a Blink Sync Module via `dari_blink_live/arm` (pauses conflicting liveviews,
+/// retries 307 System is busy, and verifies REAL Blink state instead of silently ignoring 307!).
+pub async fn arm_blink_verified(
+    client: &reqwest::Client,
+    ha_url: &str,
+    ha_token: &str,
+    entity_id: &str,
+    arm: bool,
+) -> Result<bool, String> {
+    let base = clean_base(ha_url);
+    let tok = ha_token.trim();
+    if base.is_empty() || tok.is_empty() {
+        return Err("Home Assistant non configuré.".to_string());
+    }
+    let resp = client
+        .post(format!("{base}/api/dari_blink_live/arm"))
+        .bearer_auth(tok)
+        .json(&serde_json::json!({ "entity_id": entity_id, "arm": arm }))
+        .timeout(Duration::from_secs(34))
+        .send()
+        .await
+        .map_err(|e| format!("Blink arm injoignable: {e}"))?;
+    let status = resp.status();
+    let val: serde_json::Value = resp.json().await.unwrap_or_default();
+    if status.is_success() && val.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+        Ok(val.get("armed").and_then(|x| x.as_bool()).unwrap_or(arm))
+    } else {
+        let msg = val
+            .get("error")
+            .and_then(|x| x.as_str())
+            .unwrap_or("Blink occupé (307) — réessayez dans quelques secondes.");
+        Err(msg.to_string())
+    }
+}
+
 pub async fn fetch_blink_live_frame(
     client: &reqwest::Client,
     ha_url: &str,

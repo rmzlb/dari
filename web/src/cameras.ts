@@ -1998,17 +1998,30 @@ export class CamerasPage implements Page {
     if (alarmBtn) {
       const eid = alarmBtn.dataset.alarm!;
       const armed = alarmBtn.dataset.alarmArmed === "1";
+      const oldTxt = alarmBtn.textContent || "";
       alarmBtn.disabled = true;
+      alarmBtn.textContent = armed ? "Désarmement…" : "Armement…";
       const r = await send("POST", homeApi(S.homeId, "/ha/service"), {
         domain: "alarm_control_panel",
         service: armed ? "alarm_disarm" : "alarm_arm_away",
         entity_id: eid,
       });
       if (r.ok) {
-        window.setTimeout(() => void loadHa(S.homeId), 900);
+        this.showToast({
+          id: 0,
+          title: armed ? "Blink désarmé ✓" : "Blink armé · alertes actives ✓",
+          detail: "État confirmé par Home1",
+        });
         await loadHa(S.homeId);
+        window.setTimeout(() => void loadHa(S.homeId), 1200);
       } else {
         alarmBtn.disabled = false;
+        alarmBtn.textContent = oldTxt;
+        this.showToast({
+          id: 0,
+          title: "Échec commande Blink",
+          detail: r.error || "Système occupé (307) — réessayez",
+        });
       }
       return;
     }

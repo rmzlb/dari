@@ -731,6 +731,7 @@ class DariBlinkStatusView(HomeAssistantView):
                         "type": getattr(c, "camera_type", None),
                         "online": getattr(c, "online", None),
                         "wired": (getattr(c, "camera_type", "") or "").lower() in ("mini", "owl") or getattr(c, "battery", None) is None,
+                        "network_id": getattr(c, "network_id", None),
                     })
         active = {
             eid: {
@@ -984,12 +985,124 @@ class DariBlinkStreamView(HomeAssistantView):
             hub.unsubscribe(q)
 
 
+def _find_blink_sync(hass: HomeAssistant, entity_id: str):
+    st = hass.states.get(entity_id)
+    want_net = st.attributes.get("network_id") if st else None
+    want_name = (st.attributes.get("name") or "").strip().lower() if st else ""
+    slug = entity_id.removeprefix("alarm_control_panel.").removeprefix("blink_").strip().lower()
+    for entry in hass.config_entries.async_entries("blink"):
+        coord = getattr(entry, "runtime_data", None)
+        blink = getattr(coord, "api", None)
+        if not blink or not getattr(blink, "sync", None):
+            continue
+        for sname, sm in blink.sync.items():
+            if want_net is not None and getattr(sm, "network_id", None) == want_net:
+                return coord, blink, sm
+            if want_name and sname.strip().lower() == want_name:
+                return coord, blink, sm
+            norm = "".join(ch if ch.isalnum() else "_" for ch in sname.strip().lower()).strip("_")
+            if norm == slug:
+                return coord, blink, sm
+    return None, None, None
+
+
+class DariBlinkArmView(HomeAssistantView):
+    """Reliable Blink Sync Module arm/disarm: pauses conflicting liveviews on the same network_id,
+    retries 307 System is busy, and verifies the REAL confirmed Blink state (never lies!)."""
+    url = "/api/dari_blink_live/arm"
+    name = "api:dari_blink_live:arm"
+    requires_auth = True
+
+    async def post(self, request: web.Request) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "JSON invalide"}, status=400)
+        entity_id = str(body.get("entity_id") or "").strip()
+        want_arm = bool(body.get("arm"))
+        coord, blink, sm = _find_blink_sync(hass, entity_id)
+        if not sm or not coord:
+            return web.json_response({"ok": False, "error": "Module Blink introuvable"}, status=404)
+
+        net_id = getattr(sm, "network_id", None)
+        # Temporarily pause ALL running hubs on this exact network_id so Blink releases its cloud command lock
+        paused_warm: list[str] = []
+        stopped_any = False
+        for eid, hub in list(_HUBS.items()):
+            cam, _ = _find_blink_camera(hass, eid)
+            same_net = net_id is None or (cam is not None and getattr(cam, "network_id", None) == net_id)
+            if same_net and (hub.is_running() or eid in _WARM_TARGETS):
+                if eid in _WARM_TARGETS:
+                    paused_warm.append(eid)
+                    _WARM_TARGETS.discard(eid)
+                if hub.is_running():
+                    hub._stop_req.set()
+                    stopped_any = True
+        if stopped_any:
+            await asyncio.sleep(2.4)
+
+        last_err = ""
+        confirmed = False
+        try:
+            for attempt in range(4):
+                resp = await sm.async_arm(want_arm)
+                code = resp.get("code") if isinstance(resp, dict) else None
+                msg = str(resp.get("message", "")) if isinstance(resp, dict) else ""
+                cmd_id = resp.get("id") if isinstance(resp, dict) else None
+                if code == 307 or "busy" in msg.lower():
+                    last_err = f"Blink occupé (307): {msg or 'System is busy'}"
+                    await asyncio.sleep(2.5 + attempt * 1.8)
+                    continue
+                # Wait briefly for Blink cloud command completion if an id was returned
+                if cmd_id:
+                    for _ in range(6):
+                        await asyncio.sleep(1.0)
+                        with suppress(Exception):
+                            cst = await blink_api.request_command_status(blink, net_id, cmd_id)
+                            if isinstance(cst, dict) and cst.get("complete") is True:
+                                break
+                else:
+                    await asyncio.sleep(1.2)
+                with suppress(Exception):
+                    await sm.get_network_info()
+                if bool(getattr(sm, "arm", None)) == want_arm:
+                    confirmed = True
+                    break
+                last_err = msg or "État Blink non confirmé après commande"
+                await asyncio.sleep(2.0)
+
+            with suppress(Exception):
+                await coord.async_refresh()
+            actual = bool(getattr(sm, "arm", False))
+            if actual == want_arm:
+                confirmed = True
+        finally:
+            for eid in paused_warm:
+                _WARM_TARGETS.add(eid)
+                _get_hub(hass, eid).ensure_warm()
+
+        state_str = "armed_away" if bool(getattr(sm, "arm", False)) else "disarmed"
+        if not confirmed:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "armed": bool(getattr(sm, "arm", False)),
+                    "state": state_str,
+                    "error": last_err or "Blink Home1 occupé (307) — réessayez dans quelques secondes",
+                },
+                status=502,
+            )
+        return web.json_response({"ok": True, "armed": want_arm, "state": state_str})
+
+
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     hass.http.register_view(DariBlinkStatusView())
     hass.http.register_view(DariBlinkWarmView())
+    hass.http.register_view(DariBlinkArmView())
     hass.http.register_view(DariBlinkFrameView())
     hass.http.register_view(DariBlinkClipView())
     hass.http.register_view(DariBlinkSnapView())
     hass.http.register_view(DariBlinkStreamView())
-    _LOGGER.info("Dari Blink Live Hub v4.2 registered (IDR-aligned instant seed + 30s pre-roll + HD/480p/360p quality)")
+    _LOGGER.info("Dari Blink Live Hub v4.3 registered (IDR-aligned instant seed + 30s pre-roll + HD/480p/360p quality)")
     return True

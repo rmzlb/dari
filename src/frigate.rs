@@ -1204,7 +1204,8 @@ impl StationaryTracker {
                 if t.scores.len() > 5 {
                     t.scores.remove(0);
                 }
-                let fast_person = d.label == "person" && d.score >= cls_thr.max(0.72) && mpct >= 8.0;
+                let fast_person = (d.label == "person" && d.score >= cls_thr.max(0.62) && mpct >= 6.0)
+                    || ((d.label == "dog" || d.label == "cat") && d.score >= cls_thr.max(0.62) && mpct >= 7.5);
                 let med_ok = t.scores.len() >= 2 && median_score(&t.scores) >= cls_thr;
                 if t.alerted_at.is_none() && (fast_person || med_ok) {
                     t.alerted_at = Some(now);
@@ -1212,7 +1213,8 @@ impl StationaryTracker {
                 }
             } else {
                 let is_moving = mpct >= 4.5;
-                let fast_person = d.label == "person" && d.score >= cls_thr.max(0.74) && mpct >= 9.0;
+                let fast_person = (d.label == "person" && d.score >= cls_thr.max(0.62) && mpct >= 6.0)
+                    || ((d.label == "dog" || d.label == "cat") && d.score >= cls_thr.max(0.62) && mpct >= 7.5);
                 list.push(TrackedObj {
                     label: d.label.clone(),
                     norm,

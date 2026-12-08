@@ -634,6 +634,13 @@ async fn main() {
                             }
                         }
                         if confirmed.is_empty() {
+                            if !yres.detections.is_empty() {
+                                let cand = yres.detections.iter().take(3)
+                                    .map(|d| format!("{} {:.0}% mot={:.1}%", d.label_fr, d.score * 100.0, d.motion_pct.unwrap_or(0.0)))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                info!("YOLOX candidate filtered [{home_id}] {eid}: {cand} (frame_mot={:?}%, roi={})", yres.frame_motion_pct, yres.roi_used);
+                            }
                             continue;
                         }
 
@@ -1817,6 +1824,19 @@ async fn api_home_ha_service(
         if !ha::entity_belongs_to_home(&st.http, &url, &tok, is_builtin, &id, &req.entity_id, &integrations, &assignments).await {
             return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Cet appareil n'appartient pas à cette maison."}))));
         }
+    }
+    if req.domain == "alarm_control_panel"
+        && req.entity_id.to_lowercase().contains("blink")
+        && matches!(req.service.as_str(), "alarm_arm_away" | "alarm_disarm")
+    {
+        let want_arm = req.service == "alarm_arm_away";
+        return match ha::arm_blink_verified(&st.http, &url, &tok, &req.entity_id, want_arm).await {
+            Ok(armed) => {
+                info!("Blink verified {} on {} (armed={armed})", req.service, req.entity_id);
+                Ok(StatusCode::NO_CONTENT)
+            }
+            Err(msg) => Err((StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": msg})))),
+        };
     }
     match ha::call_service(&st.http, &url, &tok, &req).await {
         Ok(_) => Ok(StatusCode::NO_CONTENT),
