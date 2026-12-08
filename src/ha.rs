@@ -31,6 +31,12 @@ pub struct HaEntity {
     pub hvac_modes: Vec<String>,
     pub brightness_pct: Option<u8>,
     pub battery_pct: Option<u8>,
+    pub supports_webrtc: bool,
+    pub brand: Option<String>,
+    pub temperature_c: Option<f64>,
+    pub wifi_dbm: Option<i64>,
+    pub battery_low: Option<bool>,
+    pub motion_enabled: Option<bool>,
     pub last_changed: String,
 }
 
@@ -49,6 +55,7 @@ pub struct HaOverview {
     pub locks: Vec<HaEntity>,
     pub sensors: Vec<HaEntity>,
     pub cameras: Vec<HaEntity>,
+    pub alarms: Vec<HaEntity>,
     pub trackers: Vec<HaEntity>,
     pub error: Option<String>,
 }
@@ -225,6 +232,7 @@ pub async fn fetch_overview(
             locks: Vec::new(),
             sensors: Vec::new(),
             cameras: Vec::new(),
+            alarms: Vec::new(),
             trackers: Vec::new(),
             error: None,
         };
@@ -257,6 +265,7 @@ pub async fn fetch_overview(
                 locks: Vec::new(),
                 sensors: Vec::new(),
                 cameras: Vec::new(),
+                alarms: Vec::new(),
                 trackers: Vec::new(),
                 error: Some(format!("Home Assistant HTTP {}", r.status())),
             };
@@ -276,6 +285,7 @@ pub async fn fetch_overview(
                 locks: Vec::new(),
                 sensors: Vec::new(),
                 cameras: Vec::new(),
+                alarms: Vec::new(),
                 trackers: Vec::new(),
                 error: Some(format!("Moteur Home Assistant injoignable ({e})")),
             };
@@ -304,6 +314,7 @@ pub async fn fetch_overview(
             locks: Vec::new(),
             sensors: Vec::new(),
             cameras: Vec::new(),
+            alarms: Vec::new(),
             trackers: Vec::new(),
             error: None,
         };
@@ -362,6 +373,7 @@ pub async fn fetch_overview(
     let mut locks = Vec::new();
     let mut sensors = Vec::new();
     let mut cameras = Vec::new();
+    let mut alarms = Vec::new();
     let mut trackers = Vec::new();
     let mut power_sum = 0.0f64;
     let mut has_power = false;
@@ -381,6 +393,7 @@ pub async fn fetch_overview(
             .get("friendly_name")
             .and_then(|s| s.as_str())
             .unwrap_or(eid)
+            .trim()
             .to_string();
         let unit = attrs.get("unit_of_measurement").and_then(|s| s.as_str()).map(String::from);
         let device_class = attrs.get("device_class").and_then(|s| s.as_str()).map(String::from);
@@ -401,6 +414,38 @@ pub async fn fetch_overview(
             .unwrap_or("")
             .to_string();
 
+        let supported_features = attrs.get("supported_features").and_then(|x| x.as_u64()).unwrap_or(0);
+        let brand = attrs.get("brand").and_then(|s| s.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let is_blink = brand.as_deref().map(|b| b.eq_ignore_ascii_case("blink")).unwrap_or(false);
+        let battery_str = attrs.get("battery").and_then(|s| s.as_str()).map(|s| s.to_lowercase());
+        // Blink exposes battery_level on a 1..3 bar scale (NOT %) — never display "2%" when battery == "ok"!
+        let battery_pct = attrs
+            .get("battery_level")
+            .or_else(|| attrs.get("battery"))
+            .and_then(|x| x.as_f64())
+            .filter(|v| !is_blink || *v > 5.0)
+            .map(|v| v.clamp(0.0, 100.0).round() as u8)
+            .or_else(|| {
+                if domain == "camera" {
+                    let slug = eid.trim_start_matches("camera.");
+                    battery_by_slug.get(slug).copied()
+                } else {
+                    None
+                }
+            });
+        // Wired Blink Mini ("owl") reports battery: null -> battery_low stays None (no false alarm)
+        let battery_low = match battery_str.as_deref() {
+            Some("ok") => Some(false),
+            Some("low") | Some("critical") | Some("dead") => Some(true),
+            _ => None,
+        };
+        let temperature_c = attrs
+            .get("temperature_c")
+            .and_then(|x| x.as_f64())
+            .map(|v| (v * 10.0).round() / 10.0);
+        let wifi_dbm = attrs.get("wifi_strength").and_then(|x| x.as_i64());
+        let motion_enabled = attrs.get("motion_enabled").and_then(|x| x.as_bool());
+
         let item = HaEntity {
             entity_id: eid.to_string(),
             domain: domain.clone(),
@@ -412,19 +457,13 @@ pub async fn fetch_overview(
             target_temp,
             hvac_modes,
             brightness_pct,
-            battery_pct: attrs
-                .get("battery_level")
-                .or_else(|| attrs.get("battery"))
-                .and_then(|x| x.as_f64())
-                .map(|v| v.clamp(0.0, 100.0).round() as u8)
-                .or_else(|| {
-                    if domain == "camera" {
-                        let slug = eid.trim_start_matches("camera.");
-                        battery_by_slug.get(slug).copied()
-                    } else {
-                        None
-                    }
-                }),
+            battery_pct,
+            supports_webrtc: domain == "camera" && (supported_features & 2 != 0),
+            brand,
+            temperature_c,
+            wifi_dbm,
+            battery_low,
+            motion_enabled,
             last_changed,
         };
 
@@ -433,6 +472,7 @@ pub async fn fetch_overview(
             "light" | "switch" => switches_lights.push(item),
             "lock" => locks.push(item),
             "camera" => cameras.push(item),
+            "alarm_control_panel" => alarms.push(item),
             "device_tracker" | "person" => trackers.push(item),
             "sensor" => {
                 let dc = device_class.as_deref().unwrap_or("");
@@ -466,7 +506,8 @@ pub async fn fetch_overview(
     switches_lights.sort_by(|a, b| a.name.cmp(&b.name));
     locks.sort_by(|a, b| a.name.cmp(&b.name));
     sensors.sort_by(|a, b| a.name.cmp(&b.name));
-    cameras.sort_by(|a, b| a.name.cmp(&b.name));
+    cameras.sort_by(|a, b| b.supports_webrtc.cmp(&a.supports_webrtc).then_with(|| a.name.cmp(&b.name)));
+    alarms.sort_by(|a, b| a.name.cmp(&b.name));
     trackers.sort_by(|a, b| a.name.cmp(&b.name));
 
     HaOverview {
@@ -483,6 +524,7 @@ pub async fn fetch_overview(
         locks,
         sensors,
         cameras,
+        alarms,
         trackers,
         error: None,
     }
@@ -617,8 +659,13 @@ pub async fn call_service(
     if base.is_empty() || tok.is_empty() {
         return Err("Home Assistant non configuré pour cette maison.".into());
     }
-    if !matches!(req.domain.as_str(), "light" | "switch" | "climate" | "lock" | "cover" | "fan") {
+    if !matches!(req.domain.as_str(), "light" | "switch" | "climate" | "lock" | "cover" | "fan" | "alarm_control_panel") {
         return Err("Domaine Home Assistant non autorisé.".into());
+    }
+    if req.domain == "alarm_control_panel"
+        && !matches!(req.service.as_str(), "alarm_arm_away" | "alarm_arm_home" | "alarm_arm_night" | "alarm_disarm")
+    {
+        return Err("Service alarme non autorisé.".into());
     }
     let mut payload = match &req.data {
         Some(Value::Object(map)) => Value::Object(map.clone()),
@@ -1554,6 +1601,156 @@ pub async fn save_event_snapshot(
     false
 }
 
+/// Trigger a fresh snapshot on a Blink (or snapshot-only) camera via Home Assistant.
+pub async fn trigger_blink_camera(
+    client: &reqwest::Client,
+    ha_url: &str,
+    ha_token: &str,
+    entity_id: &str,
+) -> Result<(), String> {
+    let base = clean_base(ha_url);
+    let tok = ha_token.trim();
+    let resp = client
+        .post(format!("{base}/api/services/blink/trigger_camera"))
+        .bearer_auth(tok)
+        .json(&json!({ "entity_id": entity_id }))
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("Erreur Blink trigger_camera: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Blink trigger_camera HTTP {}", resp.status()));
+    }
+    Ok(())
+}
+
+/// Trigger a new short video clip recording on a Blink camera via Home Assistant.
+pub async fn record_blink_camera(
+    client: &reqwest::Client,
+    ha_url: &str,
+    ha_token: &str,
+    entity_id: &str,
+) -> Result<(), String> {
+    let base = clean_base(ha_url);
+    let tok = ha_token.trim();
+    let resp = client
+        .post(format!("{base}/api/services/blink/record"))
+        .bearer_auth(tok)
+        .json(&json!({ "entity_id": entity_id }))
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("Erreur Blink record: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Blink record HTTP {}", resp.status()));
+    }
+    Ok(())
+}
+
+/// Fetch raw JPEG snapshot bytes from Home Assistant `camera_proxy`.
+pub async fn fetch_camera_snapshot_bytes(
+    client: &reqwest::Client,
+    ha_url: &str,
+    ha_token: &str,
+    entity_id: &str,
+) -> Option<Vec<u8>> {
+    let base = clean_base(ha_url);
+    let tok = ha_token.trim();
+    let resp = client
+        .get(format!("{base}/api/camera_proxy/{entity_id}"))
+        .bearer_auth(tok)
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.len() >= 4096 && bytes.starts_with(&[0xFF, 0xD8]) {
+        Some(bytes.to_vec())
+    } else {
+        None
+    }
+}
+
+/// Export the latest Blink cloud event MP4 clip via `blink.save_video` into HA's rotating
+/// `/config/www/dari_clips/latest_{slug}.mp4` buffer, verify MP4 `ftyp` header, and copy to `dest_mp4`.
+pub async fn save_blink_video(
+    client: &reqwest::Client,
+    ha_url: &str,
+    ha_token: &str,
+    entity_id: &str,
+    dest_mp4: &std::path::Path,
+) -> bool {
+    let base = clean_base(ha_url);
+    let tok = ha_token.trim();
+    let slug: String = entity_id
+        .trim_start_matches("camera.")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if slug.is_empty() {
+        return false;
+    }
+    let fname = format!("latest_{slug}.mp4");
+    let ha_path = format!("/config/www/dari_clips/{fname}");
+    let url = format!("{base}/local/dari_clips/{fname}");
+
+    let prev_vec = match client
+        .get(&url)
+        .bearer_auth(tok)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r.bytes().await.map(|b| b.to_vec()).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(7)).await;
+        }
+        let ok = client
+            .post(format!("{base}/api/services/blink/save_video"))
+            .bearer_auth(tok)
+            .json(&json!({ "entity_id": entity_id, "filename": ha_path }))
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false);
+        if !ok {
+            continue;
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        if let Ok(resp) = client
+            .get(&url)
+            .bearer_auth(tok)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes().await {
+                    let is_mp4 = bytes.len() >= 8192
+                        && bytes.get(4..8).map(|m| m == b"ftyp").unwrap_or(false);
+                    if is_mp4 && (attempt == 1 || prev_vec.is_empty() || bytes.as_ref() != prev_vec.as_slice()) {
+                        if let Some(parent) = dest_mp4.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if std::fs::write(dest_mp4, &bytes).is_ok() {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Long-running background subscriber on Home Assistant's event bus (`nest_event` + `state_changed`).
 /// Captures AI camera detections (with Nest event_id for real snapshot archival) AND battery
 /// threshold crossings (<=20% low, <=10% critical) for any device/camera exposing a battery sensor.
@@ -1730,31 +1927,88 @@ pub async fn run_event_listener(
                 continue;
             }
 
-            // 2b. External PIR / motion / presence / door binary_sensor.* (off -> on) for on-demand Frigate wake!
+            // 2b. Camera motion & battery binary_sensor.* (Blink, Reolink, Tapo, etc.) + external PIR sensors!
             if eid.starts_with("binary_sensor.") && state_str == "on" {
                 let old_s = v.pointer("/event/data/old_state/state").and_then(|s| s.as_str()).unwrap_or("");
-                if old_s == "off"
-                    && matches!(
+                if old_s == "off" {
+                    let raw_slug = eid.trim_start_matches("binary_sensor.");
+                    // Camera motion binary_sensor.{slug}_{mouvement|motion}
+                    if dc == "motion" || raw_slug.ends_with("_mouvement") || raw_slug.ends_with("_motion") {
+                        let slug = raw_slug
+                            .trim_end_matches("_mouvement")
+                            .trim_end_matches("_motion");
+                        let cam_eid = format!("camera.{slug}");
+                        if let Some((_, cam_name)) = dev_to_cam.values().find(|(c, _)| c == &cam_eid) {
+                            let clean_name = cam_name.trim().to_string();
+                            on_event(HaEventHit {
+                                category: "camera".into(),
+                                entity_id: cam_eid,
+                                alt_entity_id: eid.to_string(),
+                                name: clean_name.clone(),
+                                title: "Mouvement détecté".into(),
+                                detail: format!("{clean_name} · détection caméra"),
+                                severity: "info".into(),
+                                nest_device_id: None,
+                                nest_event_id: None,
+                            });
+                            on_event(HaEventHit {
+                                category: "pir_trigger".into(),
+                                entity_id: eid.to_string(),
+                                alt_entity_id: eid.to_string(),
+                                name: clean_name.clone(),
+                                title: "Capteur PIR activé".into(),
+                                detail: clean_name,
+                                severity: "info".into(),
+                                nest_device_id: None,
+                                nest_event_id: None,
+                            });
+                            continue;
+                        }
+                    }
+                    // Camera low-battery binary_sensor.{slug}_{batterie|battery} (only on real off -> on transition)
+                    if dc == "battery" || raw_slug.ends_with("_batterie") || raw_slug.ends_with("_battery") {
+                        let slug = raw_slug
+                            .trim_end_matches("_batterie")
+                            .trim_end_matches("_battery");
+                        let cam_eid = format!("camera.{slug}");
+                        if let Some((_, cam_name)) = dev_to_cam.values().find(|(c, _)| c == &cam_eid) {
+                            let clean_name = cam_name.trim().to_string();
+                            on_event(HaEventHit {
+                                category: "camera".into(),
+                                entity_id: cam_eid,
+                                alt_entity_id: eid.to_string(),
+                                name: clean_name.clone(),
+                                title: "Batterie faible".into(),
+                                detail: format!("{clean_name} signale une batterie faible"),
+                                severity: "warn".into(),
+                                nest_device_id: None,
+                                nest_event_id: None,
+                            });
+                            continue;
+                        }
+                    }
+                    if matches!(
                         dc,
                         "motion" | "occupancy" | "presence" | "moving" | "door" | "opening" | "vibration" | "sound" | ""
-                    )
-                {
-                    let friendly = new_state
-                        .pointer("/attributes/friendly_name")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or(eid)
-                        .to_string();
-                    on_event(HaEventHit {
-                        category: "pir_trigger".into(),
-                        entity_id: eid.to_string(),
-                        alt_entity_id: eid.to_string(),
-                        name: friendly.clone(),
-                        title: "Capteur PIR activé".into(),
-                        detail: friendly,
-                        severity: "info".into(),
-                        nest_device_id: None,
-                        nest_event_id: None,
-                    });
+                    ) {
+                        let friendly = new_state
+                            .pointer("/attributes/friendly_name")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or(eid)
+                            .trim()
+                            .to_string();
+                        on_event(HaEventHit {
+                            category: "pir_trigger".into(),
+                            entity_id: eid.to_string(),
+                            alt_entity_id: eid.to_string(),
+                            name: friendly.clone(),
+                            title: "Capteur PIR activé".into(),
+                            detail: friendly,
+                            severity: "info".into(),
+                            nest_device_id: None,
+                            nest_event_id: None,
+                        });
+                    }
                 }
                 continue;
             }

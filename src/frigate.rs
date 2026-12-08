@@ -717,28 +717,68 @@ pub async fn capture_wake_media<FImg, FVid>(
         _ => Vec::new(),
     };
 
-    // Step 1: wait for a BRAND-NEW live JPEG frame (up to 24s)
+    // Step 1: wait for Frigate to actively receive NEW frames (`camera_fps > 0.2`) AND raw `latest.jpg` bytes
+    // to differ from `prev_jpg` (raw-to-raw comparison prevents `?timestamp=1` from matching stale night frames!).
     let mut got_live = false;
-    let mut img_saved = !need_image;
     let mut on_img_opt = Some(on_image);
-    for _ in 0..16 {
+    let mut stream_active = false;
+    for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(1500)).await;
+        if !stream_active {
+            if let Ok(sr) = http
+                .get(format!("{base}/api/stats"))
+                .timeout(Duration::from_secs(3))
+                .send()
+                .await
+            {
+                if let Ok(sv) = sr.json::<serde_json::Value>().await {
+                    let fps = sv
+                        .get("cameras")
+                        .and_then(|c| c.get(&camera))
+                        .and_then(|c| c.get("camera_fps"))
+                        .and_then(|x| x.as_f64())
+                        .unwrap_or(0.0);
+                    if fps > 0.2 {
+                        stream_active = true;
+                        tokio::time::sleep(Duration::from_millis(2000)).await;
+                    } else {
+                        continue;
+                    }
+                }
+            }
+        }
         if let Ok(resp) = http
-            .get(format!("{base}/api/{camera}/latest.jpg?bbox=1&timestamp=1"))
+            .get(format!("{base}/api/{camera}/latest.jpg"))
             .timeout(Duration::from_secs(5))
             .send()
             .await
         {
             if resp.status().is_success() {
-                if let Ok(bytes) = resp.bytes().await {
-                    if bytes.len() > 4000 && bytes.starts_with(&[0xFF, 0xD8]) && bytes.as_ref() != prev_jpg.as_slice() {
+                if let Ok(raw_bytes) = resp.bytes().await {
+                    if raw_bytes.len() > 4000
+                        && raw_bytes.starts_with(&[0xFF, 0xD8])
+                        && (prev_jpg.is_empty() || raw_bytes.as_ref() != prev_jpg.as_slice())
+                    {
                         got_live = true;
-                        if !img_saved {
+                        if need_image {
+                            let final_bytes = match http
+                                .get(format!("{base}/api/{camera}/latest.jpg?bbox=1&timestamp=1"))
+                                .timeout(Duration::from_secs(5))
+                                .send()
+                                .await
+                            {
+                                Ok(r2) if r2.status().is_success() => r2
+                                    .bytes()
+                                    .await
+                                    .ok()
+                                    .filter(|b| b.len() > 4000 && b.starts_with(&[0xFF, 0xD8]))
+                                    .unwrap_or(raw_bytes),
+                                _ => raw_bytes,
+                            };
                             if let Some(parent) = jpg_dest.parent() {
                                 let _ = std::fs::create_dir_all(parent);
                             }
-                            if std::fs::write(&jpg_dest, &bytes).is_ok() {
-                                img_saved = true;
+                            if std::fs::write(&jpg_dest, &final_bytes).is_ok() {
                                 if let Some(cb) = on_img_opt.take() {
                                     cb();
                                 }
@@ -941,5 +981,99 @@ where
             let _ = set_camera_enabled(&http, &cam, false, None).await;
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct YoloxDetection {
+    pub label: String,
+    pub label_fr: String,
+    pub score: f64,
+    pub bbox: [i32; 4],
+}
+
+#[derive(Debug, Clone)]
+pub struct YoloxResult {
+    pub detections: Vec<YoloxDetection>,
+    pub annotated_jpg: Option<Vec<u8>>,
+    pub ms: u64,
+}
+
+fn yolox_base_url() -> String {
+    std::env::var("MAISON_YOLOX_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:5055".to_string())
+}
+
+/// Run local YOLOX-s 640x640 ONNX object detection on a raw JPEG snapshot (Blink & snapshot cameras).
+/// Returns `None` silently if the optional `maison-yolox` sidecar is not reachable.
+pub async fn classify_snapshot_yolox(
+    http: &reqwest::Client,
+    jpg: &[u8],
+    min_score: f64,
+) -> Option<YoloxResult> {
+    if jpg.len() < 4096 || !jpg.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let url = format!("{}/detect?format=jpg&min={:.2}", yolox_base_url(), min_score.clamp(0.2, 0.95));
+    let resp = http
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "image/jpeg")
+        .body(jpg.to_vec())
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let ctype = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    if ctype.starts_with("image/jpeg") {
+        let meta_str = resp
+            .headers()
+            .get("x-yolox-meta")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("{}")
+            .to_string();
+        let jpg_bytes = resp.bytes().await.ok()?.to_vec();
+        let mv: serde_json::Value = serde_json::from_str(&meta_str).unwrap_or_default();
+        let detections: Vec<YoloxDetection> = mv
+            .get("detections")
+            .and_then(|d| serde_json::from_value(d.clone()).ok())
+            .unwrap_or_default();
+        let ms = mv.get("ms").and_then(|x| x.as_u64()).unwrap_or(0);
+        return Some(YoloxResult {
+            detections,
+            annotated_jpg: if jpg_bytes.starts_with(&[0xFF, 0xD8]) { Some(jpg_bytes) } else { None },
+            ms,
+        });
+    }
+    let mv: serde_json::Value = resp.json().await.ok()?;
+    let detections: Vec<YoloxDetection> = mv
+        .get("detections")
+        .and_then(|d| serde_json::from_value(d.clone()).ok())
+        .unwrap_or_default();
+    let ms = mv.get("ms").and_then(|x| x.as_u64()).unwrap_or(0);
+    Some(YoloxResult { detections, annotated_jpg: None, ms })
+}
+
+/// Format top YOLOX detection into concise French notification `(title, severity)`.
+pub fn format_yolox_hit_fr(det: &YoloxDetection) -> (String, &'static str) {
+    match det.label.as_str() {
+        "person" => ("Personne détectée".to_string(), "alert"),
+        "dog" => ("Animal détecté · Chien".to_string(), "alert"),
+        "cat" => ("Animal détecté · Chat".to_string(), "alert"),
+        "bird" => ("Animal détecté · Oiseau".to_string(), "info"),
+        "car" | "truck" | "bus" | "motorcycle" => (format!("Véhicule détecté · {}", det.label_fr), "warn"),
+        "bicycle" => ("Vélo détecté".to_string(), "info"),
+        _ => (format!("{} détecté", det.label_fr), "info"),
     }
 }

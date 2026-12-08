@@ -94,6 +94,13 @@ export class CameraStudio {
   private zStart = { x: 0, y: 0 };
   private zDraft: { x: number; y: number; w: number; h: number } | null = null;
 
+  private snapshotMode: boolean;
+  private brand: string;
+  private onBack?: () => void;
+  private onEventCreated?: () => void;
+  private snapBusy = false;
+  private snapNote = "";
+
   constructor(
     private host: HTMLElement,
     public readonly entityId: string,
@@ -101,7 +108,12 @@ export class CameraStudio {
     private getVideoEl: () => HTMLVideoElement | null,
     private getPc: () => RTCPeerConnection | null,
     private onRequestRtc: (paused: boolean) => void,
+    opts?: { supportsWebrtc?: boolean; brand?: string | null; onBack?: () => void; onEventCreated?: () => void },
   ) {
+    this.snapshotMode = opts?.supportsWebrtc === false;
+    this.brand = opts?.brand || "";
+    this.onBack = opts?.onBack;
+    this.onEventCreated = opts?.onEventCreated;
     host.addEventListener("click", this.onClick);
     host.addEventListener("dblclick", this.onDblClick);
     host.addEventListener("input", this.onInput);
@@ -237,7 +249,23 @@ export class CameraStudio {
 
   private renderFrigateCard(compact: boolean): string {
     const f = this.frigate;
-    if (!f || !f.online || !f.cam) return "";
+    if (!f || !f.online || !f.cam) {
+      if (!this.snapshotMode) return "";
+      const pm = this.cfg?.power_mode ?? "battery_pir";
+      const wiredOn = pm === "always_on";
+      return `<div class="cs-mini-card" style="margin-bottom:10px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+          <div>
+            <b>IA locale YOLOX-s · ${wiredOn ? "Scan secteur actif (3 min) + mouvement" : "Sur détection mouvement"}</b>
+            <small>${esc(this.snapNote || "Protocole Blink fermé (sans RTSP 24h/24) : chaque alerte mouvement récupère la photo HD + clip MP4 et classe Personne / Chien / Chat / Véhicule en local (~270 ms). Passez en « Secteur » dans Triggers si la caméra est branchée USB.")}</small>
+          </div>
+          ${canManage() ? `<div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" class="btn sm pri" data-stact="blink-snap">↻ Photo + IA</button>
+            <button type="button" class="btn sm" data-stact="blink-rec">● Clip vidéo</button>
+          </div>` : ""}
+        </div>
+      </div>`;
+    }
     const c = f.cam;
     const edit = canManage();
     const pm = this.cfg?.power_mode ?? c.power_mode ?? "battery_pir";
@@ -287,11 +315,16 @@ export class CameraStudio {
       <div class="zone cs-wrap">
         <div class="cs-top">
           <div>
-            <h2 class="cs-h2">${esc(this.name)}</h2>
-            <small class="cs-sub" data-st="live-status">Connexion WebRTC…</small>
+            <div class="cs-hd-l">
+              <button type="button" class="cs-back" data-stact="back">${ic("chevL", 14)}<span>Vue d’ensemble</span></button>
+              <div>
+                <h2 class="cs-h2">${esc(this.name)}</h2>
+                <small class="cs-sub" data-st="live-status">${this.snapshotMode ? `${esc(this.brand || "Snapshot")} · photo HD + IA locale` : "Connexion WebRTC…"}</small>
+              </div>
+            </div>
           </div>
           <div class="seg sm" data-st="tabs">
-            <button type="button" data-stab="live" aria-pressed="true">Direct & Zoom</button>
+            <button type="button" data-stab="live" aria-pressed="true">${this.snapshotMode ? "Aperçu & Zoom" : "Direct & Zoom"}</button>
             <button type="button" data-stab="zones" aria-pressed="false">Zones d’alerte</button>
             <button type="button" data-stab="triggers" aria-pressed="false">Triggers & Alertes</button>
             <button type="button" data-stab="events" aria-pressed="false">Événements (3 mois)</button>
@@ -324,9 +357,12 @@ export class CameraStudio {
               <span class="cs-hsep"></span>
               <button type="button" class="cs-hbtn" data-stact="toggle-zones" title="Afficher/masquer les zones">Zones</button>
               <button type="button" class="cs-hbtn" data-stact="clarity" data-st="clarity-btn" title="Qualité adaptative auto (jour / nuit IR / zoom / plein écran) · 0 % batterie">Image: Auto</button>
-              <button type="button" class="cs-hbtn" data-stact="snap-hd" title="Capturer une image HD">Photo HD</button>
-              <button type="button" class="cs-hbtn" data-stact="mute" data-st="mute-btn" title="Son">Muet</button>
-              <button type="button" class="cs-hbtn" data-stact="pause" data-st="pause-btn">Pause</button>
+              ${this.snapshotMode
+                ? `<button type="button" class="cs-hbtn" data-stact="blink-snap" data-st="bsnap-btn" title="Prendre une nouvelle photo et analyser avec l’IA locale YOLOX-s">↻ Photo + IA</button>
+                   <button type="button" class="cs-hbtn" data-stact="blink-rec" data-st="brec-btn" title="Déclencher l’enregistrement d’un clip vidéo Blink">● Clip</button>`
+                : `<button type="button" class="cs-hbtn" data-stact="snap-hd" title="Capturer une image HD">Photo HD</button>
+                   <button type="button" class="cs-hbtn" data-stact="mute" data-st="mute-btn" title="Son">Muet</button>
+                   <button type="button" class="cs-hbtn" data-stact="pause" data-st="pause-btn">Pause</button>`}
               <button type="button" class="cs-hbtn" data-stact="fs" title="Plein écran">⛶</button>
             </div>
           </div>
@@ -334,8 +370,63 @@ export class CameraStudio {
 
         <div class="cs-panel" data-st="panel"></div>
       </div>`;
+    if (this.snapshotMode) this.mountSnapshotImg();
     this.applyTransform();
     this.renderPanel();
+  }
+
+  private mountSnapshotImg(ts = Date.now()): void {
+    const slot = this.getStageSlot();
+    if (!slot) return;
+    const url = `${homeApi(S.homeId, `/ha/camera/${encodeURIComponent(this.entityId)}`)}?t=${ts}`;
+    slot.innerHTML = `<img src="${esc(url)}" alt="${esc(this.name)}" data-st="snap-img" /><div class="cam-ph" data-st="snap-ph" hidden>${ic("cam", 28)}<span>Aucune miniature reçue — appuyez sur <b>↻ Photo + IA</b></span></div>`;
+    const img = slot.querySelector<HTMLImageElement>('[data-st="snap-img"]');
+    const ph = slot.querySelector<HTMLElement>('[data-st="snap-ph"]');
+    if (img && ph) {
+      img.onerror = () => { img.hidden = true; ph.hidden = false; };
+      img.onload = () => { img.hidden = false; ph.hidden = true; this.applyClarity(); };
+    }
+  }
+
+  private async triggerBlinkSnap(): Promise<void> {
+    if (this.snapBusy) return;
+    this.snapBusy = true;
+    const btn = this.host.querySelector<HTMLButtonElement>('[data-st="bsnap-btn"]');
+    if (btn) { btn.disabled = true; btn.textContent = "Analyse IA…"; }
+    this.setLiveStatus("Capture caméra + analyse YOLOX-s…");
+    const r = await send<{ ok: boolean; detections: { label_fr: string; score: number }[]; ms: number; notif_id?: number | null }>(
+      "POST",
+      homeApi(S.homeId, `/ha/camera/${encodeURIComponent(this.entityId)}/refresh?save=1`),
+      {},
+    );
+    this.snapBusy = false;
+    if (btn) { btn.disabled = false; btn.textContent = "↻ Photo + IA"; }
+    this.mountSnapshotImg(Date.now());
+    if (r.ok && r.data) {
+      const dets = r.data.detections ?? [];
+      if (dets.length) {
+        const txt = dets.slice(0, 3).map((d) => `${d.label_fr} ${Math.round(d.score * 100)} %`).join(", ");
+        this.snapNote = `IA locale (${r.data.ms} ms) : ${txt}${r.data.notif_id ? " · archivé dans l’historique ✓" : ""}`;
+        this.setLiveStatus(this.snapNote);
+        void loadNotifs();
+        void this.loadCamEvents();
+        this.onEventCreated?.();
+      } else {
+        this.snapNote = `Photo actualisée · IA locale (${r.data.ms} ms) : rien détecté`;
+        this.setLiveStatus(this.snapNote);
+      }
+    } else {
+      this.setLiveStatus(r.error ?? "Impossible de rafraîchir la photo");
+    }
+    if (this.tab === "live") this.renderPanel();
+  }
+
+  private async triggerBlinkRecord(): Promise<void> {
+    const btn = this.host.querySelector<HTMLButtonElement>('[data-st="brec-btn"]');
+    if (btn) { btn.disabled = true; btn.textContent = "Enreg…"; }
+    const r = await send("POST", homeApi(S.homeId, `/ha/camera/${encodeURIComponent(this.entityId)}/record`), {});
+    if (btn) { btn.disabled = false; btn.textContent = "● Clip"; }
+    this.setLiveStatus(r.ok ? "Enregistrement d’un clip vidéo Blink lancé ✓" : (r.error ?? "Échec enregistrement Blink"));
   }
 
   private applyTransform(): void {
@@ -497,7 +588,7 @@ export class CameraStudio {
     }
     panel.innerHTML = `<div class="ca-ev-grid">${this.events.map((it) => {
       const hhmm = new Date(it.ts * 1000).toLocaleString("fr-FR", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
-      const imgUrl = it.has_image ? homeApi(S.homeId, `/notifications/${it.id}/image`) : "";
+      const imgUrl = it.has_image ? `${homeApi(S.homeId, `/notifications/${it.id}/image`)}?v=${it.ts}` : "";
       const vtag = it.has_video ? `<span class="sentry-vtag">▶ Vidéo</span>` : "";
       return `<button type="button" class="sentry-card" data-ev-id="${it.id}">
         ${imgUrl ? `<img src="${esc(imgUrl)}" alt="" loading="lazy" />` : `<div class="sentry-ph">${ic("cam", 22)}</div>`}
@@ -574,12 +665,14 @@ export class CameraStudio {
 
   private applyClarity(): void {
     const v = this.getVideoEl();
+    const imgEl = this.host.querySelector<HTMLImageElement>('[data-st="snap-img"]');
     if (v && this.clarity === "auto") this.sampleSceneLighting(v);
     const applied = this.resolveClarity();
-    if (v) {
-      v.classList.toggle("cl-day", applied === "day");
-      v.classList.toggle("cl-night", applied === "night");
-      v.classList.toggle("cl-max", applied === "max");
+    for (const el of [v, imgEl]) {
+      if (!el) continue;
+      el.classList.toggle("cl-day", applied === "day");
+      el.classList.toggle("cl-night", applied === "night");
+      el.classList.toggle("cl-max", applied === "max");
     }
     const b = this.host.querySelector<HTMLElement>('[data-st="clarity-btn"]');
     if (b) {
@@ -658,7 +751,10 @@ export class CameraStudio {
     }
     const act = t.closest<HTMLElement>("[data-stact]")?.dataset.stact;
     if (!act) return;
-    if (act === "zin") { this.zoom = Math.min(4, +(this.zoom + 0.5).toFixed(2)); this.applyTransform(); }
+    if (act === "back") { this.onBack?.(); return; }
+    else if (act === "blink-snap") { void this.triggerBlinkSnap(); return; }
+    else if (act === "blink-rec") { void this.triggerBlinkRecord(); return; }
+    else if (act === "zin") { this.zoom = Math.min(4, +(this.zoom + 0.5).toFixed(2)); this.applyTransform(); }
     else if (act === "zout") { this.zoom = Math.max(1, +(this.zoom - 0.5).toFixed(2)); this.applyTransform(); }
     else if (act === "zreset") { this.zoom = 1; this.panX = 0; this.panY = 0; this.applyTransform(); }
     else if (act === "toggle-zones") { this.showZones = !this.showZones; this.renderZoneOverlays(); }
@@ -716,6 +812,7 @@ export class CameraStudio {
 
   private onWheel = (e: WheelEvent) => {
     if (this.tab !== "live") return;
+    if (!e.ctrlKey && !e.metaKey && this.zoom <= 1) return;
     const vp = (e.target as HTMLElement).closest<HTMLElement>('[data-st="viewport"]');
     if (!vp) return;
     e.preventDefault();

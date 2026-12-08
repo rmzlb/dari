@@ -2016,6 +2016,21 @@ impl Db {
         Ok(())
     }
 
+    pub fn update_notification_summary(
+        &self,
+        id: i64,
+        title: &str,
+        severity: &str,
+        detail: &str,
+    ) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE notifications SET title = ?1, severity = ?2, detail = ?3 WHERE id = ?4",
+            params![title, severity, detail, id],
+        )?;
+        Ok(())
+    }
+
     pub fn get_notification_video(&self, home_id: &str, id: i64) -> Option<String> {
         let c = self.conn.lock().unwrap();
         c.query_row(

@@ -7,7 +7,7 @@ import { esc, hm, ic, nf, say, val } from "./ui";
 /* Dari emblem: two interlaced squares (eight-point star) around the hearth. */
 const DARI_MARK = `<svg width="30" height="30" viewBox="0 0 64 64" fill="none" aria-hidden="true"><path d="M19.5 64V42.43A20.5 20.5 0 0 1 32 14A20.5 20.5 0 0 1 44.5 42.43V64Z" fill="currentColor"/><path d="M32 26.9L33.52 28.43L35.68 28.43L35.68 30.58L37.2 32.1L35.68 33.63L35.68 35.78L33.52 35.78L32 37.3L30.48 35.78L28.32 35.78L28.32 33.63L26.8 32.1L28.32 30.58L28.32 28.43L30.48 28.43Z" fill="var(--sol)"/></svg>`;
 
-export const SECTION_LABEL: Record<Section, string> = { energy: "Énergie", network: "Réseau", cameras: "Caméras", domotique: "Domotique", notifs: "Notifs", settings: "Réglages" };
+export const SECTION_LABEL: Record<Section, string> = { energy: "Énergie", network: "Réseau", cameras: "Caméras", domotique: "Domotique", notifs: "Notifications", settings: "Réglages" };
 const SECTION_ICON: Record<Section, string> = { energy: "zap", network: "wifi", cameras: "cam", domotique: "bulb", notifs: "bell", settings: "sliders" };
 const NET_KINDS = ["new_mac", "freebox_cpu", "freebox_upload", "freebox_offline"];
 const SETTINGS_TABS: [string, string, boolean][] = [["maison", "Maison", false], ["acces", "Accès", false], ["tarifs", "Tarifs et alertes", true], ["historique", "Historique", true], ["sources", "Sources", true], ["appareils", "Appareils", true]];
@@ -25,21 +25,46 @@ export class Shell {
     root.innerHTML = `
       <header class="bar">
         <div class="brand">
+          <button type="button" class="burger-btn" data-act="drawer" aria-label="Ouvrir le menu" aria-controls="dari-drawer" aria-expanded="false">${ic("menu", 19)}</button>
           <button type="button" class="home-btn" data-act="homes" aria-haspopup="menu" aria-expanded="false"><span class="mk" title="Dari">${DARI_MARK}</span><b data-b="home-name">Maison</b>${ic("chevD", 14)}</button>
           <div class="menu" data-b="home-menu" role="menu" hidden></div>
           <span class="st" data-b="live"><i></i><span class="tx">Connexion</span></span>
         </div>
-        <nav class="alts" aria-label="Sections">${SECTIONS.slice(0, 4).map((s, i) => `<a href="#${s}" data-nav="${s}">${SECTION_LABEL[s]}<span>${i + 1}</span></a>`).join("")}</nav>
+        <div class="bar-cur" data-b="cur-sec">Énergie</div>
         <div class="tools">
           <span class="wx" data-b="wx"></span>
-          <button type="button" class="kbtn" data-act="ck" aria-label="Rechercher">${ic("search", 14)}<span class="kk">⌘K</span></button>
-          <a class="kbtn nf-bell" href="#notifs" data-nav="notifs" aria-label="Notifications">${ic("bell", 14)}<span class="nf-badge" data-b="nf-badge" hidden></span></a>
-          <a class="kbtn" href="#settings" data-nav="settings" aria-label="Réglages">${ic("sliders", 14)}</a>
+          <a class="kbtn nf-bell" href="#notifs" data-nav="notifs" aria-label="Notifications">${ic("bell", 15)}<span class="nf-badge" data-b="nf-badge" hidden></span></a>
+          <button type="button" class="kbtn" data-act="ck" aria-label="Rechercher">${ic("search", 15)}<span class="kk">⌘K</span></button>
         </div>
       </header>
+      <div class="drw-bg" data-b="drw-bg" hidden></div>
+      <aside id="dari-drawer" class="drw" data-b="drw" role="dialog" aria-modal="true" aria-label="Navigation" aria-hidden="true">
+        <div class="drw-hd">
+          <a href="#energy" class="drw-brand" data-drw-close>
+            <span class="mk">${DARI_MARK}</span>
+            <span><b>Dari</b><small>داري · Ma Maison</small></span>
+          </a>
+          <button type="button" class="ibtn drw-x" data-act="drawer-close" aria-label="Fermer le menu">${ic("x", 17)}</button>
+        </div>
+        <nav class="drw-nav" aria-label="Sections">
+          ${SECTIONS.map((s, i) => `<a href="#${s}" data-nav="${s}" data-drw-close>
+            <span class="drw-ic">${ic(SECTION_ICON[s], 18)}</span>
+            <span class="drw-lb">${SECTION_LABEL[s]}</span>
+            ${s === "notifs" ? `<span class="drw-badge" data-b="drw-nf-badge" hidden></span>` : `<kbd class="drw-k">${i + 1}</kbd>`}
+          </a>`).join("")}
+        </nav>
+        <div class="drw-sep"></div>
+        <div class="drw-sec">
+          <div class="drw-cap">Maisons</div>
+          <div class="drw-homes" data-b="drw-homes"></div>
+        </div>
+        <div class="drw-ft">
+          <span class="st" data-b="drw-live"><i></i><span class="tx">Connexion</span></span>
+          <span class="drw-wx" data-b="drw-wx"></span>
+        </div>
+      </aside>
       <div class="alerts" data-b="alerts"></div>
       <main id="page" tabindex="-1"></main>
-      <nav class="dock" aria-label="Sections">${SECTIONS.map((s) => `<a href="#${s}" data-nav="${s}">${ic(SECTION_ICON[s], 18)}<span>${SECTION_LABEL[s]}</span></a>`).join("")}</nav>
       <dialog class="wz inv-dlg" data-b="inv-dlg" aria-label="Invitation Dari">
         <div class="inv-wrap">
           <div class="inv-mark">${DARI_MARK}</div>
@@ -98,14 +123,20 @@ export class Shell {
       if (a.dataset.nav === s) a.setAttribute("aria-current", "page");
       else a.removeAttribute("aria-current");
     });
+    const cur = this.root.querySelector<HTMLElement>('[data-b="cur-sec"]');
+    if (cur) cur.textContent = SECTION_LABEL[s] ?? "";
+    this.setDrawer(false);
   }
 
   private renderNotifBadge(): void {
-    const el = this.root.querySelector<HTMLElement>('[data-b="nf-badge"]');
-    if (!el) return;
     const n = activeNotifs()?.unread_count ?? 0;
-    el.hidden = n <= 0;
-    el.textContent = n > 99 ? "99+" : String(n);
+    const label = n > 99 ? "99+" : String(n);
+    for (const sel of ['[data-b="nf-badge"]', '[data-b="drw-nf-badge"]']) {
+      const el = this.root.querySelector<HTMLElement>(sel);
+      if (!el) continue;
+      el.hidden = n <= 0;
+      el.textContent = label;
+    }
   }
 
   private renderHome(): void {
@@ -115,6 +146,15 @@ export class Shell {
     menu.innerHTML = `${S.homes.map((x: HomePublic) => `<button type="button" role="menuitemradio" aria-checked="${x.id === S.homeId}" data-home="${esc(x.id)}">
         <span class="nm"><b>${esc(x.name)}</b><small>${esc(x.city)} · ${esc(x.my_role)}${x.is_primary ? " · Enphase + Freebox" : x.ha_configured ? " · Home Assistant" : ""}</small></span>${x.id === S.homeId ? ic("check", 15) : ""}</button>`).join("")}
       <button type="button" role="menuitem" data-act="wz-open"><span class="nm"><b>${ic("plus", 14)} Nouvelle maison</b></span></button>`;
+    const dh = this.root.querySelector<HTMLElement>('[data-b="drw-homes"]');
+    if (dh) {
+      dh.innerHTML = S.homes.map((x: HomePublic) =>
+        `<button type="button" class="drw-home${x.id === S.homeId ? " on" : ""}" data-home="${esc(x.id)}">
+          <span><b>${esc(x.name)}</b><small>${esc(x.city || x.my_role)}</small></span>
+          ${x.id === S.homeId ? ic("check", 15) : ""}
+        </button>`
+      ).join("") + `<button type="button" class="drw-home add" data-act="wz-open"><span><b>${ic("plus", 14)} Nouvelle maison</b></span></button>`;
+    }
   }
 
   private renderLive(): void {
@@ -130,11 +170,20 @@ export class Shell {
     }
     el.className = `st ${cls}`;
     el.querySelector(".tx")!.textContent = txt;
+    const dl = this.root.querySelector<HTMLElement>('[data-b="drw-live"]');
+    if (dl) {
+      dl.className = `st ${cls}`;
+      const tx = dl.querySelector(".tx");
+      if (tx) tx.textContent = txt;
+    }
   }
 
   private renderWx(): void {
     const w = activeWeather();
-    this.q("wx").innerHTML = w && w.temp_c != null ? `${ic("sun", 14)}<b>${nf(w.temp_c, 0)}°</b><span>${esc(w.condition)}</span>` : "";
+    const html = w && w.temp_c != null ? `${ic("sun", 14)}<b>${nf(w.temp_c, 0)}°</b><span>${esc(w.condition)}</span>` : "";
+    this.q("wx").innerHTML = html;
+    const dw = this.root.querySelector<HTMLElement>('[data-b="drw-wx"]');
+    if (dw) dw.innerHTML = w && w.temp_c != null ? `${nf(w.temp_c, 0)}° · ${esc(w.condition)}` : "";
   }
 
   private renderAlerts(): void {
@@ -252,6 +301,22 @@ export class Shell {
   }
 
   /* ── Events ─────────────────────────────────────────────────────── */
+  private setDrawer(open: boolean): void {
+    const drw = this.root.querySelector<HTMLElement>('[data-b="drw"]');
+    const bg = this.root.querySelector<HTMLElement>('[data-b="drw-bg"]');
+    const btn = this.root.querySelector<HTMLElement>('[data-act="drawer"]');
+    if (!drw || !bg) return;
+    drw.classList.toggle("open", open);
+    drw.setAttribute("aria-hidden", String(!open));
+    bg.hidden = !open;
+    btn?.setAttribute("aria-expanded", String(open));
+    document.documentElement.classList.toggle("drw-open", open);
+    if (open) {
+      this.closeMenu();
+      drw.querySelector<HTMLElement>('[aria-current="page"], a')?.focus({ preventScroll: true });
+    }
+  }
+
   private closeMenu(): void {
     this.q("home-menu").hidden = true;
     this.root.querySelector('[data-act="homes"]')?.setAttribute("aria-expanded", "false");
@@ -265,8 +330,10 @@ export class Shell {
 
   private onClick = async (e: Event) => {
     const t = e.target as HTMLElement;
+    if (t.matches('[data-b="drw-bg"]')) { this.setDrawer(false); return; }
+    if (t.closest("[data-drw-close]")) { this.setDrawer(false); }
     const home = t.closest<HTMLElement>("[data-home]");
-    if (home) { this.closeMenu(); switchHome(home.dataset.home!); location.hash = "#energy"; return; }
+    if (home) { this.closeMenu(); this.setDrawer(false); switchHome(home.dataset.home!); return; }
     const ck = t.closest<HTMLElement>("[data-ck]");
     if (ck) return this.runCk(Number(ck.dataset.ck));
     const ack = t.closest<HTMLButtonElement>("[data-ack]");
@@ -291,8 +358,13 @@ export class Shell {
         if (open) menu.querySelector<HTMLElement>('[aria-checked="true"]')?.focus();
         return;
       }
-      case "ck": return this.openCk();
-      case "wz-open": return this.openWizard();
+      case "drawer": {
+        const isOpen = this.root.querySelector('[data-b="drw"]')?.classList.contains("open") ?? false;
+        return this.setDrawer(!isOpen);
+      }
+      case "drawer-close": return this.setDrawer(false);
+      case "ck": { this.setDrawer(false); return this.openCk(); }
+      case "wz-open": { this.setDrawer(false); return this.openWizard(); }
       case "inv-close": {
         this.q<HTMLDialogElement>("inv-dlg").close();
         history.replaceState(null, "", location.pathname + (location.hash || "#energy"));
@@ -322,7 +394,7 @@ export class Shell {
       if (e.key === "Enter") { e.preventDefault(); return this.runCk(this.sel); }
       return;
     }
-    if (e.key === "Escape") return this.closeMenu();
+    if (e.key === "Escape") { this.setDrawer(false); return this.closeMenu(); }
     const typing = (e.target as HTMLElement).closest("input,select,textarea,[contenteditable],dialog");
     if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
     if (e.key === "/") { e.preventDefault(); return this.openCk(); }

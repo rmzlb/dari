@@ -66,14 +66,21 @@ export interface HaEntity {
   entity_id: string; domain: string; name: string; state: string;
   unit: string | null; device_class: string | null;
   current_temp: number | null; target_temp: number | null;
-  hvac_modes: string[]; brightness_pct: number | null; battery_pct?: number | null; last_changed: string;
+  hvac_modes: string[]; brightness_pct: number | null; battery_pct?: number | null;
+  supports_webrtc?: boolean;
+  brand?: string | null;
+  temperature_c?: number | null;
+  wifi_dbm?: number | null;
+  battery_low?: boolean | null;
+  motion_enabled?: boolean | null;
+  last_changed: string;
 }
 export interface HomeIntegration { entry_id: string; home_id: string; domain: string; title: string; created_at: number; }
 export interface HaOverview {
   configured: boolean; reachable: boolean; is_builtin_hub: boolean; ha_url: string; version: string | null;
   total_entities: number; power_w: number | null; integrations: HomeIntegration[];
   climates: HaEntity[]; switches_lights: HaEntity[]; locks: HaEntity[];
-  sensors: HaEntity[]; cameras: HaEntity[]; trackers: HaEntity[];
+  sensors: HaEntity[]; cameras: HaEntity[]; alarms?: HaEntity[]; trackers: HaEntity[];
   error: string | null;
 }
 export interface HomePublic {
