@@ -206,6 +206,11 @@ export class CamerasPage implements Page {
   private pendingRouteTab: StudioTab = "live";
   private lbShowBoxes = true;
   private lbMode: "video" | "image" = "video";
+  private peekUntil = 0;
+  private peekDone = false;
+  private peekTimer: number | null = null;
+  private frozenPosters = new Map<string, string>();
+  private armBannerDismissed = sessionStorage.getItem("dari_hide_arm_banner") === "1";
   private streamQuality: StreamQuality = (() => {
     const v = localStorage.getItem("dari_cam_quality");
     return v === "sd" || v === "eco" ? v : "hd";
@@ -254,7 +259,7 @@ export class CamerasPage implements Page {
         </section>
         <div data-b="arm-banner" hidden></div>
         <div class="ca-add-bar" data-b="add-wrap" hidden></div>
-        <div class="cam-tabs" data-b="cam-tabs" hidden></div>
+        <div class="ca-nav-row"><div class="cam-tabs" data-b="cam-tabs" hidden></div><div class="ca-peek" data-b="peek-bar" hidden></div></div>
         <div data-b="studio-host" hidden></div>
         <div class="cams" data-b="grid"></div>
         <div class="ca-toast-wrap" data-b="toasts" aria-live="polite"></div>
@@ -331,6 +336,11 @@ export class CamerasPage implements Page {
     window.addEventListener("wheel", this.onActivity, { passive: true });
     window.addEventListener("touchstart", this.onActivity, { passive: true });
     this.timers.push(window.setInterval(() => this.checkIdleBattery(), 5_000));
+    this.peekTimer = window.setInterval(() => this.tickPeek(), 1_000);
+    if (this.wallMode === "auto" && !this.pendingRouteSlug) {
+      this.peekUntil = Date.now() + 35_000;
+      this.peekDone = false;
+    }
     this.timers.push(window.setInterval(() => { if (!document.hidden) void this.refreshCardQuality(); }, 2_500));
     this.pt = new PlaceTwin(root.querySelector<HTMLElement>('[data-b="twin"]')!, "camera");
     this.flow = new HaFlow(S.homeId, () => loadHa());
@@ -455,6 +465,7 @@ export class CamerasPage implements Page {
     this.stopBlinkCard();
     this.stopBlinkCard(); this.studio?.stopBlinkLive(true); this.stopAllRtc();
     if (this.studio) { this.studio.destroy(); this.studio = null; }
+    if (this.peekTimer != null) { clearInterval(this.peekTimer); this.peekTimer = null; }
     this.timers.forEach(clearInterval);
     this.timers = [];
     this.closeStudio(true);
@@ -545,6 +556,93 @@ export class CamerasPage implements Page {
     return cam?.wired === true;
   }
 
+  private isPeekActive(): boolean {
+    return this.wallMode === "auto" && !this.selectedCam && this.peekUntil > Date.now();
+  }
+
+  private hasBatteryLiveCams(): boolean {
+    return this.haCams().some((c) => this.supportsRtc(c.entity_id) && !this.isWiredEntity(c.entity_id));
+  }
+
+  private isReachableForAutoPeek(c: { entity_id: string; supports_webrtc?: boolean; supports_blink_live?: boolean; wifi_dbm?: number | null; temperature_c?: number | null; online?: boolean | null }): boolean {
+    if (c.online === false) return false;
+    // Skip dormant Blink doorbell with zero telemetry during auto-peek so it never stalls Sync Module 900 MHz radio (still clickable manually!)
+    if (c.supports_blink_live && !this.isWiredEntity(c.entity_id) && /sonnette|doorbell/i.test(c.entity_id) && c.wifi_dbm == null && c.temperature_c == null) {
+      return false;
+    }
+    return true;
+  }
+
+  private startPeek(durationSec = 35): void {
+    if (this.wallMode === "pause") {
+      this.wallMode = "auto";
+      localStorage.setItem("dari_cams_wall_mode", "auto");
+      localStorage.setItem("dari_cams_all_paused", "0");
+    }
+    this.autoSlept = false;
+    this.lastActiveAt = Date.now();
+    this.peekDone = false;
+    this.peekUntil = Date.now() + durationSec * 1000;
+    for (const c of this.haCams()) {
+      if (!this.supportsRtc(c.entity_id)) continue;
+      if (this.isWiredEntity(c.entity_id) || this.isReachableForAutoPeek(c)) {
+        this.pausedRtc[c.entity_id] = false;
+      }
+    }
+    this.startActiveRtc();
+    this.renderPeekBar();
+    this.render();
+  }
+
+  private endPeek(): void {
+    this.peekUntil = 0;
+    this.peekDone = true;
+    for (const c of this.haCams()) {
+      if (!this.supportsRtc(c.entity_id)) continue;
+      if (this.isWiredEntity(c.entity_id)) continue; // Keep wired 24h cameras playing smoothly non-stop!
+      this.freezePosterFromVideo(c.entity_id);
+      this.stopRtc(c.entity_id);
+      this.pausedRtc[c.entity_id] = true;
+      this.applyCardStandbyUi(c.entity_id, "Au repos", "Batterie · cliquez ▶ Re-regarder ou Direct");
+    }
+    this.renderPeekBar();
+  }
+
+  private tickPeek(): void {
+    if (document.hidden || this.selectedCam || this.wallMode !== "auto") return;
+    if (this.peekUntil > 0) {
+      if (Date.now() >= this.peekUntil) {
+        this.endPeek();
+      } else {
+        this.renderPeekBar();
+      }
+    }
+  }
+
+  private renderPeekBar(): void {
+    const bar = this.root.querySelector<HTMLElement>('[data-b="peek-bar"]');
+    if (!bar) return;
+    if (this.selectedCam || !this.hasBatteryLiveCams()) {
+      bar.hidden = true;
+      return;
+    }
+    if (this.wallMode === "live") {
+      bar.hidden = false;
+      bar.innerHTML = `<button type="button" class="ca-peek-btn calm" data-act="peek-rest" title="Passer les caméras batterie au repos (garde les filaires en direct)">Mettre batteries au repos</button>`;
+      return;
+    }
+    if (this.isPeekActive()) {
+      const rem = Math.max(1, Math.ceil((this.peekUntil - Date.now()) / 1000));
+      bar.hidden = false;
+      bar.innerHTML = `<span class="ca-peek-live"><i></i>Direct auto · repos dans <b>${rem} s</b></span>
+        <button type="button" class="ca-peek-sub" data-act="peek-more" title="Ajouter 30 secondes de direct">+30 s</button>
+        <button type="button" class="ca-peek-sub" data-act="peek-rest" title="Mettre les batteries au repos maintenant">Repos</button>`;
+      return;
+    }
+    bar.hidden = false;
+    bar.innerHTML = `<button type="button" class="ca-peek-btn" data-act="peek-go" title="Relancer toutes les caméras en ligne pendant 30 secondes (les filaires restent continues)">${this.peekDone ? "▶ Re-regarder tout (30 s)" : "▶ Voir tout en direct (30 s)"}</button>`;
+  }
+
   /** Capture the last decoded live video frame into the card thumbnail so resting views stay fresh & crisp. */
   private freezePosterFromVideo(entityId: string): void {
     const card = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(entityId)}"]`);
@@ -561,7 +659,9 @@ export class CamerasPage implements Page {
       const ctx = c.getContext("2d");
       if (ctx) {
         ctx.drawImage(v, 0, 0, c.width, c.height);
-        img.src = c.toDataURL("image/jpeg", 0.84);
+        const dataUrl = c.toDataURL("image/jpeg", 0.84);
+        this.frozenPosters.set(entityId, dataUrl);
+        img.src = dataUrl;
       }
     } catch { /* ignore cross-origin */ }
   }
@@ -820,9 +920,10 @@ export class CamerasPage implements Page {
         if (this.rtcSessions.has(c.entity_id)) this.stopRtc(c.entity_id);
         continue;
       }
-      const isWired = c.wired === true || this.camConfigs.get(c.entity_id)?.power_mode === "always_on";
+      const isWired = this.isWiredEntity(c.entity_id);
       if (this.wallMode === "auto" && !this.selectedCam) {
-        if (!isWired && this.pausedRtc[c.entity_id] !== false) continue;
+        const allowPeek = this.isPeekActive() && this.isReachableForAutoPeek(c);
+        if (!isWired && !allowPeek && this.pausedRtc[c.entity_id] !== false) continue;
       }
       if (!this.pausedRtc[c.entity_id] && !this.rtcSessions.has(c.entity_id)) {
         const isBlink = c.supports_webrtc === false && c.supports_blink_live;
@@ -955,9 +1056,9 @@ export class CamerasPage implements Page {
     const disarmedAl = alarms.find((a) => !a.state.startsWith("armed"));
     const banner = this.root.querySelector<HTMLElement>('[data-b="arm-banner"]');
     if (banner) {
-      if (disarmedAl) {
+      if (disarmedAl && !this.armBannerDismissed) {
         banner.hidden = false;
-        banner.innerHTML = `<div class="ca-banner-arm"><span><b>${esc(disarmedAl.name)} est désarmé</b> — armez-le pour recevoir automatiquement les alertes mouvement, photos annotées par IA locale (personne / chien / chat) et clips MP4.</span>${ctrl ? `<button type="button" class="btn sm pri" data-alarm="${esc(disarmedAl.entity_id)}" data-alarm-armed="0">Armer maintenant</button>` : ""}</div>`;
+        banner.innerHTML = `<div class="ca-banner-arm"><span><b>${esc(disarmedAl.name)} désarmé</b> — n’empêche pas le direct ; armez uniquement pour recevoir les alertes mouvement automatiques Blink.</span><span style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0">${ctrl ? `<button type="button" class="btn sm pri" data-alarm="${esc(disarmedAl.entity_id)}" data-alarm-armed="0">Armer</button>` : ""}<button type="button" class="ibtn" data-act="dismiss-arm" aria-label="Masquer">${ic("x", 13)}</button></span></div>`;
       } else {
         banner.hidden = true;
         banner.innerHTML = "";
@@ -973,7 +1074,7 @@ export class CamerasPage implements Page {
     }
     const hName = activeHome()?.name ?? "Maison";
     const mHint = this.wallMode === "auto"
-      ? "Auto · filaires en direct continu · batteries en veille éco"
+      ? "Auto · 30 s de direct à l’arrivée · filaires en continu"
       : this.wallMode === "live"
       ? "Tout direct · toutes les caméras en ligne"
       : "Pause · pré-roll 30 s & IA filaires actifs en fond";
@@ -1080,7 +1181,8 @@ export class CamerasPage implements Page {
         if (this.allPaused && this.pausedRtc[c.entity_id] === undefined) {
           this.pausedRtc[c.entity_id] = true;
         }
-        const autoStandby = this.wallMode === "auto" && !isWired && this.pausedRtc[c.entity_id] !== false;
+        const autoStandby = this.wallMode === "auto" && !isWired && !(this.isPeekActive() && this.isReachableForAutoPeek(c)) && this.pausedRtc[c.entity_id] !== false;
+        const snapSrc = this.frozenPosters.get(c.entity_id) ?? `${url}?t=${t}`;
         const isPaused = this.allPaused || this.pausedRtc[c.entity_id] === true || autoStandby;
         const pwrBtn = ctrl
           ? `<button type="button" class="pwr-tog${isWired ? " is-wired" : ""}" data-toggle-power="${esc(c.entity_id)}" data-pwr-state="${isWired ? "always_on" : "battery_pir"}" title="${isWired ? "Secteur 24h · direct instantané & pré-roll 30 s (cliquer pour passer en Batterie Éco)" : "Batterie Éco · veille PIR (cliquer si branchée secteur H24)"}">${isWired ? "⚡ 24h" : "Éco"}</button>`
@@ -1121,7 +1223,7 @@ export class CamerasPage implements Page {
           return `<figure class="cam" data-ha-cam="${esc(c.entity_id)}">
             <div class="cam-v" data-open-cam="${esc(c.entity_id)}" title="Ouvrir ${esc(c.name)} en grand (zoom, clarté nuit, IA & historique)">
               <video autoplay muted playsinline poster="${esc(url)}?t=${t}"${isPaused ? " hidden" : ""}></video>
-              <img alt="${esc(c.name)}" loading="lazy" data-snap="${esc(url)}" src="${esc(url)}?t=${t}"${isPaused ? "" : " hidden"} onerror="this.hidden=true;this.nextElementSibling.hidden=false" />
+              <img alt="${esc(c.name)}" loading="lazy" data-snap="${esc(url)}" src="${esc(snapSrc)}"${isPaused ? "" : " hidden"} onerror="this.hidden=true;this.nextElementSibling.hidden=false" />
               <div class="cam-ph" hidden>${ic("cam", 24)}<span>Aperçu en attente</span></div>
               <div class="cam-ov-top">
                 <span class="cam-chip snap" data-cam-chip><i></i><span data-rtc-qual>${isPaused ? standbyChip : isWired ? "Chaud…" : "Connexion…"}</span></span>
@@ -1152,7 +1254,7 @@ export class CamerasPage implements Page {
         return `<figure class="cam" data-ha-cam="${esc(c.entity_id)}">
           <div class="cam-v" data-open-cam="${esc(c.entity_id)}" title="Ouvrir ${esc(c.name)} en grand (zoom, clarté nuit, zones & historique)">
             <video autoplay muted playsinline${isPaused ? " hidden" : ""}></video>
-            <img alt="${esc(c.name)}" data-snap="${esc(url)}" src="${esc(url)}?t=${t}"${isPaused ? "" : " hidden"} />
+            <img alt="${esc(c.name)}" data-snap="${esc(url)}" src="${esc(snapSrc)}"${isPaused ? "" : " hidden"} />
             <div class="cam-ov-top">
               <span class="cam-chip ${isPaused ? "snap" : "live"}" data-cam-chip><i></i><span data-rtc-qual>${isPaused ? standbyChip : "Direct"}</span></span>
               <button type="button" class="cam-fs-btn" data-open-fs="${esc(c.entity_id)}" aria-label="Plein écran 16:9">⛶</button>
@@ -1325,6 +1427,7 @@ export class CamerasPage implements Page {
     }
     bar.hidden = false;
     this.root.querySelectorAll<HTMLElement>(".ca-mrow").forEach((r) => r.classList.toggle("on", r.querySelector<HTMLElement>("[data-open-cam]")?.dataset.openCam === this.selectedCam));
+    this.renderPeekBar();
     bar.innerHTML = `<button type="button" class="dm-pill${!this.selectedCam ? " on" : ""}" data-cam-tab="">Vue d’ensemble</button>`
       + ha.map((c) => `<button type="button" class="dm-pill${this.selectedCam === c.entity_id ? " on" : ""}" data-cam-tab="${esc(c.entity_id)}">${ic("cam", 13)} ${esc(c.name)}</button>`).join("");
   }
@@ -1654,7 +1757,7 @@ export class CamerasPage implements Page {
         if (!this.supportsRtc(c.entity_id)) continue;
         if (this.isWiredEntity(c.entity_id) && this.pausedRtc[c.entity_id] !== true && !this.rtcSessions.has(c.entity_id)) {
           this.startOneRtc(c.entity_id, 0);
-        } else if (!this.isWiredEntity(c.entity_id) && this.pausedRtc[c.entity_id] === undefined && !this.rtcSessions.has(c.entity_id)) {
+        } else if (!this.isWiredEntity(c.entity_id) && !this.isPeekActive() && this.pausedRtc[c.entity_id] === undefined && !this.rtcSessions.has(c.entity_id)) {
           this.applyCardStandbyUi(c.entity_id, "Veille Auto", "Batterie · 1 clic ou alerte");
         }
       }
@@ -1753,7 +1856,18 @@ export class CamerasPage implements Page {
     localStorage.setItem("dari_cams_wall_mode", mode);
     localStorage.setItem("dari_cams_all_paused", mode === "pause" ? "1" : "0");
     if (mode === "pause") {
+      this.peekUntil = 0;
+      this.peekDone = true;
       this.setAllPaused(true);
+      this.renderPeekBar();
+      return;
+    }
+    if (mode === "live") {
+      this.peekUntil = 0;
+      this.peekDone = false;
+    }
+    if (mode === "auto") {
+      this.startPeek(35);
       return;
     }
     this.autoSlept = false;
@@ -1778,6 +1892,24 @@ export class CamerasPage implements Page {
 
   private onClick = async (e: Event) => {
     const t = e.target as HTMLElement;
+    if (t.closest('[data-act="peek-go"]')) { this.startPeek(35); return; }
+    if (t.closest('[data-act="peek-more"]')) { this.peekUntil = Math.max(Date.now(), this.peekUntil) + 30_000; this.renderPeekBar(); return; }
+    if (t.closest('[data-act="peek-rest"]')) {
+      if (this.wallMode === "live") {
+        this.wallMode = "auto";
+        localStorage.setItem("dari_cams_wall_mode", "auto");
+      }
+      this.endPeek();
+      this.render();
+      return;
+    }
+    if (t.closest('[data-act="dismiss-arm"]')) {
+      this.armBannerDismissed = true;
+      sessionStorage.setItem("dari_hide_arm_banner", "1");
+      const bn = this.root.querySelector<HTMLElement>('[data-b="arm-banner"]');
+      if (bn) bn.hidden = true;
+      return;
+    }
     const wallBtn = t.closest<HTMLButtonElement>("[data-wall]");
     if (wallBtn) {
       this.setWallMode(wallBtn.dataset.wall as "live" | "auto" | "pause");

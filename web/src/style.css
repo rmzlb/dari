@@ -2057,3 +2057,75 @@ video.sentry-prev {
 }
 .pwr-tog:hover:not(.static):not(:disabled) { border-color: var(--ink3); color: var(--ink); }
 .cs-pseg { width: 100%; display: grid; grid-template-columns: 1fr 1fr; margin: 4px 0 6px; }
+
+
+/* Arrival 30s live peek bar + single 1-click resume button */
+.ca-nav-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 4px 0 14px;
+}
+.ca-nav-row .cam-tabs { margin: 0; }
+.ca-peek {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.ca-peek[hidden] { display: none !important; }
+.ca-peek-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(34, 197, 94, .45);
+  background: rgba(34, 197, 94, .11);
+  color: #dcfce7;
+  font: 500 12px/1 var(--f);
+}
+.ca-peek-live i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 8px #22c55e;
+  animation: ai-ret-pulse 1.6s ease-in-out infinite;
+}
+.ca-peek-live b { font-family: var(--fm); font-weight: 700; min-width: 28px; text-align: right; }
+.ca-peek-sub {
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--zone);
+  color: var(--ink2);
+  font: 600 11.5px/1 var(--f);
+  cursor: pointer;
+}
+.ca-peek-sub:hover { border-color: var(--ink3); color: var(--ink); }
+.ca-peek-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 16px;
+  border-radius: 999px;
+  border: 1px solid rgba(34, 197, 94, .65);
+  background: rgba(34, 197, 94, .18);
+  color: #ecfdf5;
+  font: 600 12.5px/1 var(--f);
+  cursor: pointer;
+  transition: transform .12s, background .14s, border-color .14s;
+}
+.ca-peek-btn:hover { transform: translateY(-1px); background: rgba(34, 197, 94, .28); border-color: #22c55e; }
+.ca-peek-btn.calm {
+  border-color: var(--line);
+  background: var(--zone);
+  color: var(--ink2);
+}
+.ca-peek-btn.calm:hover { border-color: var(--ink3); color: var(--ink); background: var(--bg); }
