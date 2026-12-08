@@ -1,0 +1,14 @@
+{
+  "domain": "dari_blink_live",
+  "name": "Dari Blink Live Stream Relay",
+  "version": "1.0.0",
+  "documentation": "https://github.com/rmzlb/dari",
+  "after_dependencies": [
+    "blink",
+    "http"
+  ],
+  "codeowners": [
+    "@rmzlb"
+  ],
+  "iot_class": "cloud_push"
+}

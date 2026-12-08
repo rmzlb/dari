@@ -1513,3 +1513,34 @@ dialog.nf-lb {
 .nf-lb-img {
   max-height: min(64dvh, 620px);
 }
+
+/* Blink on-demand live play overlay pill & offline states */
+.cam-play-fab {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 40px;
+  padding: 0 18px 0 14px;
+  border-radius: 999px;
+  background: rgba(10, 10, 12, .74);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, .24);
+  color: #fff;
+  font: 650 13px/1 var(--f);
+  letter-spacing: -.01em;
+  cursor: pointer;
+  transition: transform .16s var(--ease), background .16s var(--ease), border-color .16s;
+}
+.cam-play-fab:hover {
+  transform: translate(-50%, -50%) scale(1.05);
+  background: rgba(10, 10, 12, .9);
+  border-color: rgba(255, 255, 255, .45);
+}
+.cam.is-off { opacity: .68; }
+.cam-chip.off i, .ca-mdot.off { background: var(--alert); opacity: .75; }

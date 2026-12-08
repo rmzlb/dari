@@ -95,6 +95,10 @@ export class CameraStudio {
   private zDraft: { x: number; y: number; w: number; h: number } | null = null;
 
   private snapshotMode: boolean;
+  private blinkLive: boolean;
+  private camOnline: boolean;
+  private blinkStreaming = false;
+  private blinkFallbackTimer: number | null = null;
   private brand: string;
   private onBack?: () => void;
   private onEventCreated?: () => void;
@@ -108,9 +112,11 @@ export class CameraStudio {
     private getVideoEl: () => HTMLVideoElement | null,
     private getPc: () => RTCPeerConnection | null,
     private onRequestRtc: (paused: boolean) => void,
-    opts?: { supportsWebrtc?: boolean; brand?: string | null; onBack?: () => void; onEventCreated?: () => void },
+    opts?: { supportsWebrtc?: boolean; supportsBlinkLive?: boolean; online?: boolean | null; brand?: string | null; onBack?: () => void; onEventCreated?: () => void },
   ) {
     this.snapshotMode = opts?.supportsWebrtc === false;
+    this.blinkLive = Boolean(opts?.supportsBlinkLive);
+    this.camOnline = opts?.online !== false;
     this.brand = opts?.brand || "";
     this.onBack = opts?.onBack;
     this.onEventCreated = opts?.onEventCreated;
@@ -143,6 +149,7 @@ export class CameraStudio {
     window.removeEventListener("pointerup", this.onPointerUp);
     document.removeEventListener("fullscreenchange", this.onFsChange);
     if (this.frigateTimer != null) { clearInterval(this.frigateTimer); this.frigateTimer = null; }
+    this.stopBlinkLive();
     if (this.statsTimer != null) { clearInterval(this.statsTimer); this.statsTimer = null; }
   }
 
@@ -257,7 +264,7 @@ export class CameraStudio {
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
           <div>
             <b>IA locale YOLOX-s · ${wiredOn ? "Scan secteur actif (3 min) + mouvement" : "Sur détection mouvement"}</b>
-            <small>${esc(this.snapNote || "Protocole Blink fermé (sans RTSP 24h/24) : chaque alerte mouvement récupère la photo HD + clip MP4 et classe Personne / Chien / Chat / Véhicule en local (~270 ms). Passez en « Secteur » dans Triggers si la caméra est branchée USB.")}</small>
+            <small>${esc(this.snapNote || (this.blinkLive ? "Flux vidéo en direct Blink IMMIS actif à la demande (720p H.264 + audio AAC, arrêt auto en quittant). Pour l’historique IA : armez Blink (alertes + clips MP4) ou passez en « Secteur » si branchée USB." : "Chaque alerte mouvement récupère la photo HD + clip MP4 et classe Personne / Chien / Chat / Véhicule en local (~270 ms)."))}</small>
           </div>
           ${canManage() ? `<div style="display:flex;gap:6px;flex-wrap:wrap">
             <button type="button" class="btn sm pri" data-stact="blink-snap">↻ Photo + IA</button>
@@ -319,12 +326,12 @@ export class CameraStudio {
               <button type="button" class="cs-back" data-stact="back">${ic("chevL", 14)}<span>Vue d’ensemble</span></button>
               <div>
                 <h2 class="cs-h2">${esc(this.name)}</h2>
-                <small class="cs-sub" data-st="live-status">${this.snapshotMode ? `${esc(this.brand || "Snapshot")} · photo HD + IA locale` : "Connexion WebRTC…"}</small>
+                <small class="cs-sub" data-st="live-status">${!this.camOnline ? `${esc(this.brand || "Caméra")} · hors ligne` : this.blinkLive ? `${esc(this.brand || "Blink")} · connexion vidéo directe…` : this.snapshotMode ? `${esc(this.brand || "Snapshot")} · photo HD + IA locale` : "Connexion WebRTC…"}</small>
               </div>
             </div>
           </div>
           <div class="seg sm" data-st="tabs">
-            <button type="button" data-stab="live" aria-pressed="true">${this.snapshotMode ? "Aperçu & Zoom" : "Direct & Zoom"}</button>
+            <button type="button" data-stab="live" aria-pressed="true">${this.snapshotMode && !this.blinkLive ? "Aperçu & Zoom" : "Direct & Zoom"}</button>
             <button type="button" data-stab="zones" aria-pressed="false">Zones d’alerte</button>
             <button type="button" data-stab="triggers" aria-pressed="false">Triggers & Alertes</button>
             <button type="button" data-stab="events" aria-pressed="false">Événements (3 mois)</button>
@@ -358,8 +365,14 @@ export class CameraStudio {
               <button type="button" class="cs-hbtn" data-stact="toggle-zones" title="Afficher/masquer les zones">Zones</button>
               <button type="button" class="cs-hbtn" data-stact="clarity" data-st="clarity-btn" title="Qualité adaptative auto (jour / nuit IR / zoom / plein écran) · 0 % batterie">Image: Auto</button>
               ${this.snapshotMode
-                ? `<button type="button" class="cs-hbtn" data-stact="blink-snap" data-st="bsnap-btn" title="Prendre une nouvelle photo et analyser avec l’IA locale YOLOX-s">↻ Photo + IA</button>
-                   <button type="button" class="cs-hbtn" data-stact="blink-rec" data-st="brec-btn" title="Déclencher l’enregistrement d’un clip vidéo Blink">● Clip</button>`
+                ? `${this.blinkLive && this.camOnline
+                    ? `<button type="button" class="cs-hbtn" data-stact="snap-hd" title="Capturer une image HD du direct">Photo HD</button>
+                       <button type="button" class="cs-hbtn" data-stact="mute" data-st="mute-btn" title="Son">Muet</button>
+                       <button type="button" class="cs-hbtn" data-stact="blink-toggle" data-st="pause-btn">Pause</button>
+                       <span class="cs-hsep"></span>`
+                    : ""}
+                   <button type="button" class="cs-hbtn" data-stact="blink-snap" data-st="bsnap-btn" title="Prendre une photo et analyser avec l’IA locale YOLOX-s">↻ Photo + IA</button>
+                   <button type="button" class="cs-hbtn" data-stact="blink-rec" data-st="brec-btn" title="Enregistrer un clip vidéo Blink dans l’historique">● Clip</button>`
                 : `<button type="button" class="cs-hbtn" data-stact="snap-hd" title="Capturer une image HD">Photo HD</button>
                    <button type="button" class="cs-hbtn" data-stact="mute" data-st="mute-btn" title="Son">Muet</button>
                    <button type="button" class="cs-hbtn" data-stact="pause" data-st="pause-btn">Pause</button>`}
@@ -370,16 +383,135 @@ export class CameraStudio {
 
         <div class="cs-panel" data-st="panel"></div>
       </div>`;
-    if (this.snapshotMode) this.mountSnapshotImg();
+    if (this.snapshotMode) {
+      if (this.blinkLive && this.camOnline) this.startBlinkLive();
+      else this.mountSnapshotImg();
+    }
     this.applyTransform();
     this.renderPanel();
+  }
+
+  private isIosSafari(): boolean {
+    const ua = navigator.userAgent || "";
+    return /iP(hone|ad|od)/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  }
+
+  public stopBlinkLive(showPoster = false): void {
+    if (this.blinkFallbackTimer != null) {
+      window.clearTimeout(this.blinkFallbackTimer);
+      this.blinkFallbackTimer = null;
+    }
+    this.blinkStreaming = false;
+    const slot = this.getStageSlot();
+    if (slot) {
+      const v = slot.querySelector<HTMLVideoElement>("video");
+      if (v) { v.pause(); v.removeAttribute("src"); v.load(); }
+      const mj = slot.querySelector<HTMLImageElement>('[data-st="mjpeg-img"]');
+      if (mj) { mj.src = ""; }
+    }
+    const pb = this.host.querySelector<HTMLElement>('[data-st="pause-btn"]');
+    if (pb && this.blinkLive) pb.textContent = "Direct";
+    const qr = this.host.querySelector<HTMLElement>('[data-st="qual-readout"]');
+    if (qr && this.blinkLive) qr.hidden = true;
+    if (showPoster) {
+      this.mountSnapshotImg();
+      this.setLiveStatus(`${this.brand || "Blink"} · en pause (cliquez Direct pour la vidéo)`);
+    }
+  }
+
+  private startBlinkMjpeg(posterUrl: string): void {
+    const slot = this.getStageSlot();
+    if (!slot) return;
+    const mjUrl = `${homeApi(S.homeId, `/ha/camera/${encodeURIComponent(this.entityId)}/live.mjpeg`)}?t=${Date.now()}`;
+    slot.innerHTML = `<img src="${esc(mjUrl)}" alt="${esc(this.name)}" data-st="mjpeg-img" style="background:#000 url('${esc(posterUrl)}') center/contain no-repeat" /><div class="cam-wake" data-st="bwake"><span class="fl-spin"></span><span>Connexion flux direct Blink (~5–9 s)…</span></div>`;
+    const img = slot.querySelector<HTMLImageElement>('[data-st="mjpeg-img"]');
+    const wk = slot.querySelector<HTMLElement>('[data-st="bwake"]');
+    const qr = this.host.querySelector<HTMLElement>('[data-st="qual-readout"]');
+    if (img) {
+      img.onload = () => {
+        if (wk) wk.hidden = true;
+        this.setLiveStatus("En direct · Blink vidéo (MJPEG 10 fps)");
+        if (qr) { qr.hidden = false; qr.textContent = `${img.naturalHeight || 720}p · 10 fps`; }
+        this.applyClarity();
+      };
+      img.onerror = () => {
+        if (this.blinkStreaming) {
+          this.stopBlinkLive(true);
+          this.setLiveStatus("Flux Blink interrompu ou caméra occupée — cliquez Direct");
+        }
+      };
+    }
+  }
+
+  public startBlinkLive(): void {
+    if (!this.blinkLive || !this.camOnline) { this.mountSnapshotImg(); return; }
+    this.stopBlinkLive(false);
+    this.blinkStreaming = true;
+    const pb = this.host.querySelector<HTMLElement>('[data-st="pause-btn"]');
+    if (pb) pb.textContent = "Pause";
+    const slot = this.getStageSlot();
+    if (!slot) return;
+    const ts = Date.now();
+    const posterUrl = `${homeApi(S.homeId, `/ha/camera/${encodeURIComponent(this.entityId)}`)}?t=${ts}`;
+    this.setLiveStatus("Connexion direct Blink IMMIS (~5–9 s)…");
+
+    // iOS Safari cannot stream infinite chunked fMP4 in <video src> without Range -> use native MJPEG directly!
+    if (this.isIosSafari()) {
+      this.startBlinkMjpeg(posterUrl);
+      return;
+    }
+
+    const mp4Url = `${homeApi(S.homeId, `/ha/camera/${encodeURIComponent(this.entityId)}/live.mp4`)}?t=${ts}`;
+    slot.innerHTML = `<video autoplay muted playsinline poster="${esc(posterUrl)}" src="${esc(mp4Url)}"></video><div class="cam-wake" data-st="bwake"><span class="fl-spin"></span><span>Connexion direct Blink (~5–9 s)…</span></div>`;
+    const v = slot.querySelector<HTMLVideoElement>("video");
+    const wk = slot.querySelector<HTMLElement>('[data-st="bwake"]');
+    const qr = this.host.querySelector<HTMLElement>('[data-st="qual-readout"]');
+    if (!v) return;
+
+    const onPlaying = () => {
+      if (this.blinkFallbackTimer != null) { window.clearTimeout(this.blinkFallbackTimer); this.blinkFallbackTimer = null; }
+      if (wk) wk.hidden = true;
+      const q = v.videoHeight ? `${v.videoHeight}p · H.264` : "H.264";
+      if (qr) { qr.hidden = false; qr.textContent = q; }
+      this.setLiveStatus("En direct · Blink IMMIS (vidéo + audio)");
+      this.applyClarity();
+    };
+    v.addEventListener("loadeddata", onPlaying, { once: true });
+    v.addEventListener("playing", onPlaying, { once: true });
+    v.addEventListener("ended", () => {
+      if (this.blinkStreaming) {
+        this.setLiveStatus("Session Blink terminée (limite cloud) — cliquez Direct pour relancer");
+        this.stopBlinkLive(true);
+      }
+    });
+    v.addEventListener("error", () => {
+      if (!this.blinkStreaming) return;
+      if (!v.videoWidth) {
+        // Browser couldn't decode chunked fMP4 (e.g. strict Safari) -> fall back transparently to live MJPEG
+        v.pause(); v.removeAttribute("src"); v.load();
+        this.startBlinkMjpeg(posterUrl);
+      } else {
+        this.stopBlinkLive(true);
+        this.setLiveStatus("Flux Blink interrompu — cliquez Direct pour relancer");
+      }
+    });
+    void v.play().catch(() => { /* autoplay guard */ });
+    this.blinkFallbackTimer = window.setTimeout(() => {
+      if (this.blinkStreaming && !v.videoWidth) {
+        v.pause(); v.removeAttribute("src"); v.load();
+        this.startBlinkMjpeg(posterUrl);
+      }
+    }, 18_000);
   }
 
   private mountSnapshotImg(ts = Date.now()): void {
     const slot = this.getStageSlot();
     if (!slot) return;
     const url = `${homeApi(S.homeId, `/ha/camera/${encodeURIComponent(this.entityId)}`)}?t=${ts}`;
-    slot.innerHTML = `<img src="${esc(url)}" alt="${esc(this.name)}" data-st="snap-img" /><div class="cam-ph" data-st="snap-ph" hidden>${ic("cam", 28)}<span>Aucune miniature reçue — appuyez sur <b>↻ Photo + IA</b></span></div>`;
+    const emptyMsg = !this.camOnline
+      ? "Caméra hors ligne dans l’app Blink"
+      : "Aucune miniature reçue — appuyez sur <b>↻ Photo + IA</b>";
+    slot.innerHTML = `<img src="${esc(url)}" alt="${esc(this.name)}" data-st="snap-img" /><div class="cam-ph" data-st="snap-ph" hidden>${ic("cam", 28)}<span>${emptyMsg}</span></div>`;
     const img = slot.querySelector<HTMLImageElement>('[data-st="snap-img"]');
     const ph = slot.querySelector<HTMLElement>('[data-st="snap-ph"]');
     if (img && ph) {
@@ -672,7 +804,7 @@ export class CameraStudio {
 
   private applyClarity(): void {
     const v = this.getVideoEl();
-    const imgEl = this.host.querySelector<HTMLImageElement>('[data-st="snap-img"]');
+    const imgEl = this.host.querySelector<HTMLImageElement>('[data-st="snap-img"], [data-st="mjpeg-img"]');
     if (v && this.clarity === "auto") this.sampleSceneLighting(v);
     const applied = this.resolveClarity();
     for (const el of [v, imgEl]) {
@@ -759,7 +891,12 @@ export class CameraStudio {
     const act = t.closest<HTMLElement>("[data-stact]")?.dataset.stact;
     if (!act) return;
     if (act === "back") { this.onBack?.(); return; }
-    else if (act === "blink-snap") { void this.triggerBlinkSnap(); return; }
+    else if (act === "blink-toggle") {
+      if (this.blinkStreaming) this.stopBlinkLive(true);
+      else this.startBlinkLive();
+      return;
+    }
+    else if (act === "blink-snap") { this.stopBlinkLive(false); void this.triggerBlinkSnap(); return; }
     else if (act === "blink-rec") { void this.triggerBlinkRecord(); return; }
     else if (act === "zin") { this.zoom = Math.min(4, +(this.zoom + 0.5).toFixed(2)); this.applyTransform(); }
     else if (act === "zout") { this.zoom = Math.max(1, +(this.zoom - 0.5).toFixed(2)); this.applyTransform(); }

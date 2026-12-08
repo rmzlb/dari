@@ -32,6 +32,8 @@ pub struct HaEntity {
     pub brightness_pct: Option<u8>,
     pub battery_pct: Option<u8>,
     pub supports_webrtc: bool,
+    pub supports_blink_live: bool,
+    pub online: Option<bool>,
     pub brand: Option<String>,
     pub temperature_c: Option<f64>,
     pub wifi_dbm: Option<i64>,
@@ -367,6 +369,41 @@ pub async fn fetch_overview(
         }
     }
 
+    // Query optional `dari_blink_live` HA custom component for Blink live IMMIS capability & online status
+    let has_any_blink = raw_states.iter().any(|st| {
+        st.get("entity_id").and_then(|s| s.as_str()).map(|e| e.starts_with("camera.")).unwrap_or(false)
+            && st.pointer("/attributes/brand").and_then(|s| s.as_str()).map(|b| b.eq_ignore_ascii_case("blink")).unwrap_or(false)
+    });
+    let mut blink_live_available = false;
+    let mut blink_online_map: HashMap<String, bool> = HashMap::new();
+    if has_any_blink {
+        if let Ok(r) = client
+            .get(format!("{base}/api/dari_blink_live/status"))
+            .bearer_auth(tok)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+        {
+            if r.status().is_success() {
+                if let Ok(v) = r.json::<Value>().await {
+                    if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
+                        blink_live_available = true;
+                        if let Some(arr) = v.get("cameras").and_then(|a| a.as_array()) {
+                            for c in arr {
+                                if let (Some(nm), Some(on)) = (
+                                    c.get("name").and_then(|s| s.as_str()),
+                                    c.get("online").and_then(|b| b.as_bool()),
+                                ) {
+                                    blink_online_map.insert(nm.trim().to_lowercase(), on);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut matched_count = 0usize;
     let mut climates = Vec::new();
     let mut switches_lights = Vec::new();
@@ -449,7 +486,7 @@ pub async fn fetch_overview(
         let item = HaEntity {
             entity_id: eid.to_string(),
             domain: domain.clone(),
-            name,
+            name: name.clone(),
             state: state.clone(),
             unit: unit.clone(),
             device_class: device_class.clone(),
@@ -459,6 +496,14 @@ pub async fn fetch_overview(
             brightness_pct,
             battery_pct,
             supports_webrtc: domain == "camera" && (supported_features & 2 != 0),
+            supports_blink_live: domain == "camera" && is_blink && blink_live_available,
+            online: if domain == "camera" && is_blink {
+                blink_online_map.get(&name.to_lowercase()).copied()
+            } else if domain == "camera" {
+                Some(state != "unavailable" && state != "unknown")
+            } else {
+                None
+            },
             brand,
             temperature_c,
             wifi_dbm,
@@ -688,6 +733,66 @@ pub async fn call_service(
     }
     info!("HA service {}.{} executed on {}", req.domain, req.service, req.entity_id);
     Ok(())
+}
+
+/// Stream on-demand live Blink video (`mp4` zero-reencode H.264+AAC or `mjpeg` iOS fallback)
+/// from the local `dari_blink_live` HA relay. Drops upstream cleanly on client disconnect.
+pub async fn proxy_blink_live(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    entity_id: &str,
+    fmt: &str,
+) -> Result<Response, StatusCode> {
+    if !matches!(fmt, "mp4" | "mjpeg" | "ts") || !entity_id.starts_with("camera.") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let clean_eid: String = entity_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+        .collect();
+    if clean_eid != entity_id {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let base = clean_base(url);
+    let tok = token.trim();
+    if base.is_empty() || tok.is_empty() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let upstream = format!("{base}/api/dari_blink_live/{clean_eid}.{fmt}?max_sec=180");
+    // Only bound time-to-first-header (22s for Blink wake + IMMIS TLS), NOT total stream duration!
+    let resp = tokio::time::timeout(
+        Duration::from_secs(22),
+        client.get(&upstream).bearer_auth(tok).send(),
+    )
+    .await
+    .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+    .map_err(|_| StatusCode::BAD_GATEWAY)?;
+
+    if !resp.status().is_success() {
+        let code = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        return Err(code);
+    }
+    let default_ct = match fmt {
+        "mp4" => "video/mp4",
+        "mjpeg" => "multipart/x-mixed-replace; boundary=dari",
+        _ => "video/mp2t",
+    };
+    let ct = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(default_ct)
+        .to_string();
+
+    let body = axum::body::Body::from_stream(resp.bytes_stream());
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")
+        .header("X-Accel-Buffering", "no")
+        .body(body)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 pub async fn proxy_camera_snapshot(

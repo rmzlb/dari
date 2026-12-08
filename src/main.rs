@@ -681,6 +681,8 @@ async fn main() {
         .route("/api/homes/{id}/ha/camera/{entity_id}", get(api_home_ha_camera))
         .route("/api/homes/{id}/ha/camera/{entity_id}/refresh", post(api_home_ha_camera_refresh))
         .route("/api/homes/{id}/ha/camera/{entity_id}/record", post(api_home_ha_camera_record))
+        .route("/api/homes/{id}/ha/camera/{entity_id}/live.mp4", get(api_home_ha_camera_live_mp4))
+        .route("/api/homes/{id}/ha/camera/{entity_id}/live.mjpeg", get(api_home_ha_camera_live_mjpeg))
         .route("/api/homes/{id}/ha/camera/{entity_id}/webrtc", get(api_home_ha_camera_webrtc))
         .route("/api/homes/{id}/ha/entities/assign", axum::routing::put(api_home_ha_assign_entity))
         .route("/api/homes/{id}/notifications", get(api_home_notifications))
@@ -1605,6 +1607,48 @@ async fn api_home_ha_camera(
         return Err(StatusCode::FORBIDDEN);
     }
     ha::proxy_camera_snapshot(&st.http, &url, &tok, &entity_id).await
+}
+
+async fn api_home_ha_camera_live(
+    st: &Arc<AppState>,
+    headers: &HeaderMap,
+    id: &str,
+    entity_id: &str,
+    fmt: &str,
+) -> Result<Response, StatusCode> {
+    let cur = current_user_email(headers);
+    if st.db.get_member_role(id, cur.as_deref()).is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let h = st.db.get_home(id).ok_or(StatusCode::NOT_FOUND)?;
+    let (url, tok, is_builtin) = resolve_home_ha(st, &h).await;
+    let integrations = st.db.list_home_integrations(id);
+    let assignments = st.db.list_entity_assignments();
+    if !ha::entity_belongs_to_home(&st.http, &url, &tok, is_builtin, id, entity_id, &integrations, &assignments).await {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    // Use an un-timed streaming reqwest client (only connect_timeout) so live streams aren't clipped at 30s!
+    let stream_http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .unwrap_or_else(|_| st.http.clone());
+    ha::proxy_blink_live(&stream_http, &url, &tok, entity_id, fmt).await
+}
+
+async fn api_home_ha_camera_live_mp4(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, entity_id)): Path<(String, String)>,
+) -> Result<Response, StatusCode> {
+    api_home_ha_camera_live(&st, &headers, &id, &entity_id, "mp4").await
+}
+
+async fn api_home_ha_camera_live_mjpeg(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, entity_id)): Path<(String, String)>,
+) -> Result<Response, StatusCode> {
+    api_home_ha_camera_live(&st, &headers, &id, &entity_id, "mjpeg").await
 }
 
 #[derive(Deserialize, Default)]

@@ -68,6 +68,8 @@ export interface HaEntity {
   current_temp: number | null; target_temp: number | null;
   hvac_modes: string[]; brightness_pct: number | null; battery_pct?: number | null;
   supports_webrtc?: boolean;
+  supports_blink_live?: boolean;
+  online?: boolean | null;
   brand?: string | null;
   temperature_c?: number | null;
   wifi_dbm?: number | null;
