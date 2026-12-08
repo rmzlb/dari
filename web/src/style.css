@@ -1351,6 +1351,8 @@ html.drw-open, html.drw-open body {
   .alerts,
   #page {
     margin-left: var(--sb-w);
+    width: calc(100% - var(--sb-w));
+    box-sizing: border-box;
   }
   .bar {
     grid-template-columns: auto 1fr auto;

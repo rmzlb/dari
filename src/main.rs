@@ -683,7 +683,9 @@ async fn main() {
         .route("/api/homes/{id}/ha/camera/{entity_id}/record", post(api_home_ha_camera_record))
         .route("/api/homes/{id}/ha/camera/{entity_id}/live.mp4", get(api_home_ha_camera_live_mp4))
         .route("/api/homes/{id}/ha/camera/{entity_id}/live.mjpeg", get(api_home_ha_camera_live_mjpeg))
+        .route("/api/homes/{id}/ha/camera/{entity_id}/mse", get(api_home_ha_camera_mse))
         .route("/api/homes/{id}/ha/camera/{entity_id}/webrtc", get(api_home_ha_camera_webrtc))
+        .route("/_internal/blink/{id}/{entity_id}", get(api_internal_blink_ts))
         .route("/api/homes/{id}/ha/entities/assign", axum::routing::put(api_home_ha_assign_entity))
         .route("/api/homes/{id}/notifications", get(api_home_notifications))
         .route("/api/homes/{id}/notifications/read", post(api_home_notifications_read))
@@ -1649,6 +1651,94 @@ async fn api_home_ha_camera_live_mjpeg(
     Path((id, entity_id)): Path<(String, String)>,
 ) -> Result<Response, StatusCode> {
     api_home_ha_camera_live(&st, &headers, &id, &entity_id, "mjpeg").await
+}
+
+fn internal_blink_key() -> &'static str {
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let mut buf = [0u8; 24];
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            use std::io::Read;
+            let _ = f.read_exact(&mut buf);
+        }
+        buf.iter().map(|b| format!("{b:02x}")).collect()
+    })
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() { return false; }
+    a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+#[derive(Deserialize)]
+struct InternalBlinkQuery {
+    k: String,
+}
+
+/// Strictly loopback-only MPEG-TS feed for local `go2rtc` (keeps HA token out of go2rtc & spaces out of stream src).
+async fn api_internal_blink_ts(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, entity_id)): Path<(String, String)>,
+    Query(q): Query<InternalBlinkQuery>,
+) -> Result<Response, StatusCode> {
+    if headers.contains_key("cf-ray") || headers.contains_key("cf-connecting-ip") || headers.contains_key("x-forwarded-for") {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let host = headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if !host.starts_with("127.0.0.1:") && !host.starts_with("localhost:") {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if !ct_eq(&q.k, internal_blink_key()) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let h = st.db.get_home(&id).ok_or(StatusCode::NOT_FOUND)?;
+    let (url, tok, is_builtin) = resolve_home_ha(&st, &h).await;
+    let integrations = st.db.list_home_integrations(&id);
+    let assignments = st.db.list_entity_assignments();
+    if !ha::entity_belongs_to_home(&st.http, &url, &tok, is_builtin, &id, &entity_id, &integrations, &assignments).await {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let stream_http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .unwrap_or_else(|_| st.http.clone());
+    ha::proxy_blink_live(&stream_http, &url, &tok, &entity_id, "ts").await
+}
+
+/// Authenticated WebSocket MSE/WebRTC bridge for Blink cameras backed by local `go2rtc`.
+async fn api_home_ha_camera_mse(
+    ws: axum::extract::ws::WebSocketUpgrade,
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, entity_id)): Path<(String, String)>,
+) -> Response {
+    let cur = current_user_email(&headers);
+    if st.db.get_member_role(&id, cur.as_deref()).is_none() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(h) = st.db.get_home(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let (url, tok, is_builtin) = resolve_home_ha(&st, &h).await;
+    let integrations = st.db.list_home_integrations(&id);
+    let assignments = st.db.list_entity_assignments();
+    if !ha::entity_belongs_to_home(&st.http, &url, &tok, is_builtin, &id, &entity_id, &integrations, &assignments).await {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let clean_home: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    let clean_slug: String = entity_id.trim_start_matches("camera.").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    if clean_home.is_empty() || clean_slug.is_empty() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let stream_name = format!("dari_{clean_home}_{clean_slug}");
+    let listen_port = std::env::var("MAISON_PORT").ok().and_then(|s| s.parse::<u16>().ok()).unwrap_or(8789);
+    let source_url = format!(
+        "http://127.0.0.1:{listen_port}/_internal/blink/{clean_home}/camera.{clean_slug}?k={}",
+        internal_blink_key()
+    );
+    let http = st.http.clone();
+    ws.on_upgrade(move |socket| ha::bridge_go2rtc_ws(socket, http, stream_name, source_url))
 }
 
 #[derive(Deserialize, Default)]

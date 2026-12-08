@@ -806,6 +806,28 @@ pub async fn proxy_camera_snapshot(
     if base.is_empty() || tok.is_empty() || !entity_id.starts_with("camera.") {
         return Err(StatusCode::BAD_REQUEST);
     }
+    if let Ok(fr) = client
+        .get(format!("{base}/api/dari_blink_live/{entity_id}.jpg"))
+        .bearer_auth(tok)
+        .timeout(Duration::from_millis(800))
+        .send()
+        .await
+    {
+        if fr.status().is_success() {
+            if let Ok(jb) = fr.bytes().await {
+                if jb.len() >= 4096 && jb.starts_with(&[0xFF, 0xD8]) {
+                    if let Ok(res) = Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "image/jpeg")
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Body::from(jb))
+                    {
+                        return Ok(res);
+                    }
+                }
+            }
+        }
+    }
     let resp = client
         .get(format!("{base}/api/camera_proxy/{entity_id}"))
         .bearer_auth(tok)
@@ -1435,6 +1457,91 @@ pub async fn apply_builtin_import(
 /// `camera/webrtc/*` signaling API. Closing the browser WS immediately drops
 /// the HA WS, triggering `camera.close_webrtc_session` so streams ONLY run
 /// while actively viewed on `#cameras`.
+/// Bridge a browser MSE/WebRTC WebSocket transparently to local `go2rtc` (`ws://127.0.0.1:1984/api/ws?src=...`)
+/// for Blink & MPEG-TS cameras (zero Safari Range bugs, sub-second live edge, iOS ManagedMediaSource ready).
+pub async fn bridge_go2rtc_ws(
+    client_ws: axum::extract::ws::WebSocket,
+    http: reqwest::Client,
+    stream_name: String,
+    source_url: String,
+) {
+    use axum::extract::ws::Message as AxMsg;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as TgMsg;
+
+    let (mut cli_tx, mut cli_rx) = client_ws.split();
+    let go2rtc = std::env::var("MAISON_GO2RTC_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:1984".to_string());
+
+    let reg = http
+        .put(format!("{go2rtc}/api/streams"))
+        .query(&[("name", stream_name.as_str()), ("src", source_url.as_str())])
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await;
+    if let Err(e) = reg {
+        let _ = cli_tx.send(AxMsg::Text(json!({"type":"error","value":format!("go2rtc injoignable: {e}")}).to_string().into())).await;
+        return;
+    }
+
+    let ws_base = go2rtc
+        .replacen("https://", "wss://", 1)
+        .replacen("http://", "ws://", 1);
+    let ws_url = format!("{ws_base}/api/ws?src={stream_name}");
+    let (up_stream, _) = match tokio_tungstenite::connect_async(&ws_url).await {
+        Ok(x) => x,
+        Err(e) => {
+            let _ = cli_tx.send(AxMsg::Text(json!({"type":"error","value":format!("go2rtc WS: {e}")}).to_string().into())).await;
+            return;
+        }
+    };
+    let (mut up_tx, mut up_rx) = up_stream.split();
+
+    let c2u = tokio::spawn(async move {
+        while let Some(Ok(msg)) = cli_rx.next().await {
+            match msg {
+                AxMsg::Text(t) => {
+                    if up_tx.send(TgMsg::Text(t.to_string().into())).await.is_err() { break; }
+                }
+                AxMsg::Binary(b) => {
+                    if up_tx.send(TgMsg::Binary(b.to_vec().into())).await.is_err() { break; }
+                }
+                AxMsg::Ping(p) => {
+                    let _ = up_tx.send(TgMsg::Ping(p.to_vec().into())).await;
+                }
+                AxMsg::Close(_) => break,
+                _ => {}
+            }
+        }
+    });
+
+    let u2c = tokio::spawn(async move {
+        while let Some(Ok(msg)) = up_rx.next().await {
+            match msg {
+                TgMsg::Text(t) => {
+                    if cli_tx.send(AxMsg::Text(t.to_string().into())).await.is_err() { break; }
+                }
+                TgMsg::Binary(b) => {
+                    if cli_tx.send(AxMsg::Binary(b.to_vec().into())).await.is_err() { break; }
+                }
+                TgMsg::Ping(p) => {
+                    let _ = cli_tx.send(AxMsg::Ping(p.to_vec().into())).await;
+                }
+                TgMsg::Close(_) => break,
+                _ => {}
+            }
+        }
+    });
+
+    tokio::select! {
+        _ = c2u => {},
+        _ = u2c => {},
+    }
+}
+
 pub async fn bridge_camera_webrtc(
     client_ws: axum::extract::ws::WebSocket,
     ha_base: String,

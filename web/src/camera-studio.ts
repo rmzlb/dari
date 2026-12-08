@@ -114,9 +114,9 @@ export class CameraStudio {
     private onRequestRtc: (paused: boolean) => void,
     opts?: { supportsWebrtc?: boolean; supportsBlinkLive?: boolean; online?: boolean | null; brand?: string | null; onBack?: () => void; onEventCreated?: () => void },
   ) {
-    this.snapshotMode = opts?.supportsWebrtc === false;
     this.blinkLive = Boolean(opts?.supportsBlinkLive);
     this.camOnline = opts?.online !== false;
+    this.snapshotMode = opts?.supportsWebrtc === false && !(this.blinkLive && this.camOnline);
     this.brand = opts?.brand || "";
     this.onBack = opts?.onBack;
     this.onEventCreated = opts?.onEventCreated;
@@ -257,7 +257,7 @@ export class CameraStudio {
   private renderFrigateCard(compact: boolean): string {
     const f = this.frigate;
     if (!f || !f.online || !f.cam) {
-      if (!this.snapshotMode) return "";
+      if (!this.snapshotMode && !this.blinkLive) return "";
       const pm = this.cfg?.power_mode ?? "battery_pir";
       const wiredOn = pm === "always_on";
       return `<div class="cs-mini-card" style="margin-bottom:10px">
@@ -365,17 +365,14 @@ export class CameraStudio {
               <button type="button" class="cs-hbtn" data-stact="toggle-zones" title="Afficher/masquer les zones">Zones</button>
               <button type="button" class="cs-hbtn" data-stact="clarity" data-st="clarity-btn" title="Qualité adaptative auto (jour / nuit IR / zoom / plein écran) · 0 % batterie">Image: Auto</button>
               ${this.snapshotMode
-                ? `${this.blinkLive && this.camOnline
-                    ? `<button type="button" class="cs-hbtn" data-stact="snap-hd" title="Capturer une image HD du direct">Photo HD</button>
-                       <button type="button" class="cs-hbtn" data-stact="mute" data-st="mute-btn" title="Son">Muet</button>
-                       <button type="button" class="cs-hbtn" data-stact="blink-toggle" data-st="pause-btn">Pause</button>
-                       <span class="cs-hsep"></span>`
-                    : ""}
-                   <button type="button" class="cs-hbtn" data-stact="blink-snap" data-st="bsnap-btn" title="Prendre une photo et analyser avec l’IA locale YOLOX-s">↻ Photo + IA</button>
+                ? `<button type="button" class="cs-hbtn" data-stact="blink-snap" data-st="bsnap-btn" title="Prendre une photo et analyser avec l’IA locale YOLOX-s">↻ Photo + IA</button>
                    <button type="button" class="cs-hbtn" data-stact="blink-rec" data-st="brec-btn" title="Enregistrer un clip vidéo Blink dans l’historique">● Clip</button>`
-                : `<button type="button" class="cs-hbtn" data-stact="snap-hd" title="Capturer une image HD">Photo HD</button>
+                : `<button type="button" class="cs-hbtn" data-stact="snap-hd" title="Capturer une image HD du direct">Photo HD</button>
                    <button type="button" class="cs-hbtn" data-stact="mute" data-st="mute-btn" title="Son">Muet</button>
-                   <button type="button" class="cs-hbtn" data-stact="pause" data-st="pause-btn">Pause</button>`}
+                   <button type="button" class="cs-hbtn" data-stact="pause" data-st="pause-btn">Pause</button>
+                   ${this.blinkLive ? `<span class="cs-hsep"></span>
+                   <button type="button" class="cs-hbtn" data-stact="blink-snap" data-st="bsnap-btn" title="Capturer une photo et analyser avec l’IA locale YOLOX-s">↻ Photo + IA</button>
+                   <button type="button" class="cs-hbtn" data-stact="blink-rec" data-st="brec-btn" title="Enregistrer un clip vidéo Blink dans l’historique">● Clip</button>` : ""}`}
               <button type="button" class="cs-hbtn" data-stact="fs" title="Plein écran">⛶</button>
             </div>
           </div>
@@ -383,10 +380,7 @@ export class CameraStudio {
 
         <div class="cs-panel" data-st="panel"></div>
       </div>`;
-    if (this.snapshotMode) {
-      if (this.blinkLive && this.camOnline) this.startBlinkLive();
-      else this.mountSnapshotImg();
-    }
+    if (this.snapshotMode) this.mountSnapshotImg();
     this.applyTransform();
     this.renderPanel();
   }
@@ -533,7 +527,7 @@ export class CameraStudio {
     );
     this.snapBusy = false;
     if (btn) { btn.disabled = false; btn.textContent = "↻ Photo + IA"; }
-    this.mountSnapshotImg(Date.now());
+    if (this.snapshotMode) this.mountSnapshotImg(Date.now());
     if (r.ok && r.data) {
       const dets = r.data.detections ?? [];
       if (dets.length) {
@@ -896,7 +890,7 @@ export class CameraStudio {
       else this.startBlinkLive();
       return;
     }
-    else if (act === "blink-snap") { this.stopBlinkLive(false); void this.triggerBlinkSnap(); return; }
+    else if (act === "blink-snap") { void this.triggerBlinkSnap(); return; }
     else if (act === "blink-rec") { void this.triggerBlinkRecord(); return; }
     else if (act === "zin") { this.zoom = Math.min(4, +(this.zoom + 0.5).toFixed(2)); this.applyTransform(); }
     else if (act === "zout") { this.zoom = Math.max(1, +(this.zoom - 0.5).toFixed(2)); this.applyTransform(); }
