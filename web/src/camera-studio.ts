@@ -100,6 +100,22 @@ interface FrigateStatusResp {
   cameras: FrigateCamStatus[];
 }
 
+interface CamAiTelemetry {
+  warm: boolean;
+  streaming: boolean;
+  preroll_sec: number;
+  uptime_sec: number;
+  last_scan_ts: number;
+  last_scan_ms: number;
+  last_motion_pct: number;
+  skipped_static: number;
+  yolox_runs: number;
+  roi_runs: number;
+  confirmed_alerts: number;
+  active_tracks: number;
+  state: string;
+}
+
 export type StudioTab = "live" | "zones" | "triggers" | "events";
 type ClarityMode = "auto" | "night" | "max" | "off";
 type AppliedClarity = "off" | "day" | "night" | "max";
@@ -111,6 +127,7 @@ export class CameraStudio {
   private cfg: CameraConfig | null = null;
   private events: NotificationItem[] = [];
   private frigate: { online: boolean; inference_ms?: number | null; cam: FrigateCamStatus | null } | null = null;
+  private aiStat: CamAiTelemetry | null = null;
   private frigateTimer: number | null = null;
   private statsTimer: number | null = null;
   private prevBytes = 0;
@@ -450,11 +467,39 @@ export class CameraStudio {
   }
 
   private async loadFrigate(): Promise<void> {
-    const r = await getJSON<FrigateStatusResp>(homeApi(S.homeId, "/frigate/status"));
-    if (!r) return;
-    const cam = r.cameras.find((c) => c.entity_id === this.entityId) ?? null;
-    this.frigate = { online: r.online, inference_ms: r.inference_ms, cam };
+    const [r, aiMap] = await Promise.all([
+      getJSON<FrigateStatusResp>(homeApi(S.homeId, "/frigate/status")),
+      getJSON<Record<string, CamAiTelemetry>>(homeApi(S.homeId, "/camera-ai-stats")),
+    ]);
+    if (aiMap) this.aiStat = aiMap[this.entityId] ?? null;
+    if (r) {
+      const cam = r.cameras.find((c) => c.entity_id === this.entityId) ?? null;
+      this.frigate = { online: r.online, inference_ms: r.inference_ms, cam };
+    }
+    this.updateAiBadge();
     if (this.tab === "live" || this.tab === "triggers") this.renderPanel();
+  }
+
+  private updateAiBadge(): void {
+    const el = this.host.querySelector<HTMLElement>('[data-st="ai-readout"]');
+    if (!el) return;
+    const a = this.aiStat;
+    if (!a || !a.streaming) { el.hidden = true; return; }
+    const pre = a.preroll_sec > 0 ? `pré-roll ${Math.round(a.preroll_sec)} s` : "tampon…";
+    if (a.state === "motion") {
+      el.textContent = `● Mvt ${a.last_motion_pct.toFixed(1)} % · ${pre}`;
+      el.classList.add("is-mot");
+    } else if (a.state === "watching") {
+      el.textContent = `IA ${a.last_scan_ms} ms · ${pre}`;
+      el.classList.remove("is-mot");
+    } else if (a.state === "paused") {
+      el.textContent = `IA pause · ${pre}`;
+      el.classList.remove("is-mot");
+    } else {
+      el.textContent = pre;
+      el.classList.remove("is-mot");
+    }
+    el.hidden = false;
   }
 
   private async setFrigateMode(enabled: boolean, autoSleepMin?: number): Promise<void> {
@@ -507,12 +552,32 @@ export class CameraStudio {
       return `<div class="cs-mini-card" style="margin-bottom:10px">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
           <div>
-            <b>IA locale YOLOX-s · ${wiredOn ? "Scan secteur actif (3 min) + mouvement" : "Sur détection mouvement"}</b>
-            <small>${esc(this.snapNote || (this.blinkLive ? "Flux vidéo en direct Blink IMMIS actif à la demande (720p H.264 + audio AAC, arrêt auto en quittant). Pour l’historique IA : armez Blink (alertes + clips MP4) ou passez en « Secteur » si branchée USB." : "Chaque alerte mouvement récupère la photo HD + clip MP4 et classe Personne / Chien / Chat / Véhicule en local (~270 ms)."))}</small>
+            <b>${(() => {
+              const a = this.aiStat;
+              if (a && a.streaming) {
+                const st = a.state === "motion" ? `Mouvement ${a.last_motion_pct.toFixed(1)} %` : a.state === "paused" ? "Pré-roll chaud · IA en pause" : `Veille mouvement (${a.last_scan_ms || 5} ms)`;
+                return `IA Rust + YOLOX v3.1 · ${st}`;
+              }
+              return `IA Rust + YOLOX v3.1 · ${wiredOn ? "Pré-roll 30 s secteur 24h" : "Sur mouvement / direct"}`;
+            })()}</b>
+            <small>${esc((() => {
+              if (this.snapNote) return this.snapNote;
+              const a = this.aiStat;
+              if (a && a.streaming) {
+                const tot = a.skipped_static + a.yolox_runs;
+                const eco = tot > 0 ? Math.round((a.skipped_static * 100) / tot) : 100;
+                const roi = a.roi_runs > 0 ? ` · ${a.roi_runs} zoom ROI` : "";
+                return `Pré-roll RAM ${a.preroll_sec.toFixed(0)} s · ${tot} vérifs (${eco} % éco CPU · ${a.yolox_runs} IA${roi}) · ${a.active_tracks} objet${a.active_tracks > 1 ? "s" : ""} suivi${a.active_tracks > 1 ? "s" : ""} · MP4 +faststart.`;
+              }
+              return this.blinkLive
+                ? "Pipeline 2 étages : filtre mouvement 5 ms → YOLOX-s + zoom ROI → tracker fixe IoU Rust. Flux 720p H.264 + AAC à la demande, clips MP4 +faststart."
+                : "Chaque alerte mouvement récupère la photo HD + clip MP4 et classe Personne / Chien / Chat / Véhicule en local.";
+            })())}</small>
           </div>
           ${canManage() ? `<div style="display:flex;gap:6px;flex-wrap:wrap">
+            ${this.blinkLive ? `<button type="button" class="btn sm on-green" data-stact="dash-clip">● −15 s</button>` : ""}
             <button type="button" class="btn sm pri" data-stact="blink-snap">↻ Photo + IA</button>
-            <button type="button" class="btn sm" data-stact="blink-rec">● Clip vidéo</button>
+            ${!this.blinkLive ? `<button type="button" class="btn sm" data-stact="blink-rec">● Clip vidéo</button>` : ""}
           </div>` : ""}
         </div>
       </div>`;
@@ -604,6 +669,7 @@ export class CameraStudio {
               <span style="display:flex;align-items:center;gap:6px">
                 <span class="cs-pill-live" data-st="zoom-readout">1.0×</span>
                 <span class="cs-pill-live" data-st="qual-readout" hidden></span>
+                <span class="cs-pill-live cs-pill-ai" data-st="ai-readout" hidden></span>
               </span>
               <span class="cs-hud-hint" data-st="hud-hint">Molette pour zoomer · glisser pour déplacer</span>
             </div>

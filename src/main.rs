@@ -83,6 +83,23 @@ pub struct SourcesStatus {
     pub enphase_csv_last_import: Option<enphase_csv::EnphaseCsvSummary>,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+struct CamAiTelemetry {
+    warm: bool,
+    streaming: bool,
+    preroll_sec: f64,
+    uptime_sec: f64,
+    last_scan_ts: i64,
+    last_scan_ms: u64,
+    last_motion_pct: f64,
+    skipped_static: u64,
+    yolox_runs: u64,
+    roi_runs: u64,
+    confirmed_alerts: u64,
+    active_tracks: usize,
+    state: String, // "watching" | "motion" | "warmup" | "paused" | "idle"
+}
+
 struct AppState {
     db: Db,
     config_path: PathBuf,
@@ -96,6 +113,7 @@ struct AppState {
     cre_tariffs: RwLock<tariffs::CreTariffCatalog>,
     ha_catalog_cache: RwLock<Option<Vec<ha::CatalogItem>>>,
     ha_import_staging: RwLock<std::collections::HashMap<String, (i64, Vec<serde_json::Value>)>>,
+    ai_stats: RwLock<std::collections::HashMap<String, CamAiTelemetry>>,
 }
 
 #[derive(Deserialize)]
@@ -217,6 +235,7 @@ async fn main() {
         cre_tariffs: RwLock::new(cached_cre),
         ha_catalog_cache: RwLock::new(None),
         ha_import_staging: RwLock::new(std::collections::HashMap::new()),
+        ai_stats: RwLock::new(std::collections::HashMap::new()),
     });
 
     // Spawn real-time Home Assistant AI camera event listener (Nest Pub/Sub, Blink, Reolink...)
@@ -499,7 +518,7 @@ async fn main() {
                     }
 
                     // Active RAM-ring cameras (warm wired OR actively watched in browser) with current pre-roll duration
-                    let mut active_cams: Vec<(String, f64)> = Vec::new();
+                    let mut active_cams: Vec<(String, f64, f64, bool)> = Vec::new();
                     if let Ok(r) = sc_state.http
                         .get(format!("{}/api/dari_blink_live/status", sec.ha_internal_url.trim_end_matches('/')))
                         .bearer_auth(sec.ha_internal_token.trim())
@@ -511,22 +530,49 @@ async fn main() {
                             if let Some(obj) = v.get("active").and_then(|a| a.as_object()) {
                                 for (k, info_v) in obj {
                                     let pr_sec = info_v.get("preroll_sec").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                                    active_cams.push((k.clone(), pr_sec));
+                                    let up_sec = info_v.get("uptime_sec").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                    let is_w = info_v.get("warm").and_then(|x| x.as_bool()).unwrap_or(false);
+                                    active_cams.push((k.clone(), pr_sec, up_sec, is_w));
                                 }
                             }
                         }
                     }
 
+                    {
+                        let mut map = sc_state.ai_stats.write().await;
+                        for v in map.values_mut() {
+                            v.streaming = false;
+                            v.preroll_sec = 0.0;
+                            v.state = "idle".to_string();
+                        }
+                        for (k, pr_s, up_s, is_w) in &active_cams {
+                            let e = map.entry(k.clone()).or_default();
+                            e.streaming = true;
+                            e.warm = *is_w;
+                            e.preroll_sec = *pr_s;
+                            e.uptime_sec = *up_s;
+                        }
+                    }
+
                     let now_mono = std::time::Instant::now();
-                    for (eid, preroll_sec) in active_cams {
+                    for (eid, preroll_sec, _uptime_sec, _is_warm) in active_cams {
                         let home_id = assigns.get(&eid).cloned().unwrap_or_else(|| def_home.clone());
                         if home_id == "__hidden__" { continue; }
                         let cfg = all_cfgs.iter().find(|c| c.home_id == home_id && c.entity_id == eid).cloned()
                             .unwrap_or_else(|| db::CameraConfigRecord::default_for(&home_id, &eid));
-                        if !cfg.enabled { continue; }
-                        if !in_camera_schedule(&cfg) { continue; }
+                        if !cfg.enabled || !in_camera_schedule(&cfg) {
+                            if let Some(e) = sc_state.ai_stats.write().await.get_mut(&eid) {
+                                e.state = "paused".to_string();
+                            }
+                            continue;
+                        }
                         // Wait until >= 2.5s of pre-roll buffer exists before inspecting (avoids truncated 5s clips on open!)
-                        if preroll_sec < 2.5 { continue; }
+                        if preroll_sec < 2.5 {
+                            if let Some(e) = sc_state.ai_stats.write().await.get_mut(&eid) {
+                                e.state = "warmup".to_string();
+                            }
+                            continue;
+                        }
 
                         let now_s = Utc::now().timestamp();
                         let cool = cfg.cooldown_sec.max(20);
@@ -559,6 +605,14 @@ async fn main() {
                         };
                         if yres.skipped_static || yres.warmup {
                             tracker.prune(&eid, now_mono);
+                            if let Some(e) = sc_state.ai_stats.write().await.get_mut(&eid) {
+                                e.last_scan_ts = now_s;
+                                e.last_scan_ms = yres.ms;
+                                e.last_motion_pct = yres.frame_motion_pct.unwrap_or(0.0);
+                                if !yres.warmup { e.skipped_static = e.skipped_static.saturating_add(1); }
+                                e.active_tracks = tracker.active_count(&eid);
+                                e.state = if yres.warmup { "warmup".to_string() } else { "watching".to_string() };
+                            }
                             continue;
                         }
 
@@ -566,6 +620,19 @@ async fn main() {
                         let filtered = frigate::filter_detections_for_config(&yres.detections, &cfg);
                         // Stage 3: pure-Rust stationary IoU tracker + per-bbox motion_pct + median score
                         let confirmed = tracker.evaluate(&eid, now_mono, &filtered, min_conf);
+                        {
+                            let mut map = sc_state.ai_stats.write().await;
+                            if let Some(e) = map.get_mut(&eid) {
+                                e.last_scan_ts = now_s;
+                                e.last_scan_ms = yres.ms;
+                                e.last_motion_pct = yres.frame_motion_pct.unwrap_or(0.0);
+                                e.yolox_runs = e.yolox_runs.saturating_add(1);
+                                if yres.roi_used { e.roi_runs = e.roi_runs.saturating_add(1); }
+                                if !confirmed.is_empty() { e.confirmed_alerts = e.confirmed_alerts.saturating_add(1); }
+                                e.active_tracks = tracker.active_count(&eid);
+                                e.state = "motion".to_string();
+                            }
+                        }
                         if confirmed.is_empty() {
                             continue;
                         }
@@ -855,6 +922,7 @@ async fn main() {
         .route("/api/homes/{id}/notifications/{nid}/video", get(api_home_notification_video))
         .route("/api/homes/{id}/events", get(api_home_events_sse))
         .route("/api/homes/{id}/camera-configs", get(api_home_camera_configs_list))
+        .route("/api/homes/{id}/camera-ai-stats", get(api_home_camera_ai_stats))
         .route("/api/homes/{id}/camera-config/{entity_id}", get(api_home_camera_config_get).put(api_home_camera_config_put))
         .route("/api/homes/{id}/camera-config/{entity_id}/test", post(api_home_camera_config_test))
         .route("/api/homes/{id}/frigate/status", get(api_home_frigate_status))
@@ -3438,7 +3506,7 @@ async fn sync_all_warm_blink(st: &AppState, ha_url: &str, ha_token: &str) {
     let def_home = st.db.list_all_home_integrations().first().map(|i| i.home_id.clone()).unwrap_or_else(|| "bulle".to_string());
     let mut warm: Vec<String> = Vec::new();
     for c in &cfgs {
-        if c.enabled && c.power_mode == "always_on" && c.entity_id.starts_with("camera.") {
+        if c.power_mode == "always_on" && c.entity_id.starts_with("camera.") {
             // Skip cameras already owned by Frigate (e.g. Nest / RTSP)
             if frigate::resolve_frigate_name_for_entity(&st.http, &c.entity_id, c, &cfgs, &assigns, &def_home).await.is_none() {
                 warm.push(c.entity_id.clone());
@@ -3468,6 +3536,34 @@ async fn api_home_events_sse(
 }
 
 /// Batch list of all saved CameraConfigRecord entries for a home (drives Vue d'ensemble IA ON/OFF pills in 1 call).
+async fn api_home_camera_ai_stats(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<std::collections::HashMap<String, CamAiTelemetry>>, StatusCode> {
+    let cur = current_user_email(&headers);
+    if st.db.get_member_role(&id, cur.as_deref()).is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let assigns = st.db.list_entity_assignments();
+    let def_home = st
+        .db
+        .list_all_home_integrations()
+        .first()
+        .map(|i| i.home_id.clone())
+        .unwrap_or_else(|| "bulle".to_string());
+    let snap = st.ai_stats.read().await;
+    let out = snap
+        .iter()
+        .filter(|(eid, _)| {
+            let owner = assigns.get(*eid).map(|s| s.as_str()).unwrap_or(def_home.as_str());
+            owner == id
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    Ok(Json(out))
+}
+
 async fn api_home_camera_configs_list(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,

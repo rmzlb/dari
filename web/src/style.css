@@ -1955,3 +1955,6 @@ video.sentry-prev {
   color: var(--fg);
   font: 500 12px/1 var(--fs);
 }
+
+.cs-pill-ai { border-color: rgba(255, 255, 255, .16); color: rgba(240, 253, 244, .88); }
+.cs-pill-ai.is-mot { border-color: rgba(34, 197, 94, .75); color: #86efac; background: rgba(16, 42, 24, .82); }

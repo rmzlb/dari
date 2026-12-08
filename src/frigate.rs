@@ -997,6 +997,8 @@ pub struct YoloxDetection {
     pub norm: Option<[f64; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roi: Option<bool>,
 }
 
 /// Frigate-style per-class confidence threshold relative to the user's base slider.
@@ -1137,6 +1139,10 @@ impl StationaryTracker {
         if let Some(list) = self.cams.get_mut(cam_id) {
             list.retain(|t| now.duration_since(t.last_seen) <= Duration::from_secs(45));
         }
+    }
+
+    pub fn active_count(&self, cam_id: &str) -> usize {
+        self.cams.get(cam_id).map(|v| v.len()).unwrap_or(0)
     }
 
     pub fn evaluate(
@@ -1284,6 +1290,7 @@ pub struct YoloxResult {
     pub frame_motion_pct: Option<f64>,
     pub skipped_static: bool,
     pub warmup: bool,
+    pub roi_used: bool,
 }
 
 fn yolox_base_url() -> String {
@@ -1380,6 +1387,7 @@ pub async fn classify_snapshot_yolox_motion(
             frame_motion_pct: mv.get("frame_motion_pct").and_then(|x| x.as_f64()),
             skipped_static: mv.get("skipped_static").and_then(|x| x.as_bool()).unwrap_or(false),
             warmup: mv.get("warmup").and_then(|x| x.as_bool()).unwrap_or(false),
+            roi_used: mv.get("roi_used").and_then(|x| x.as_bool()).unwrap_or(false),
         });
     }
     let mv: serde_json::Value = resp.json().await.ok()?;
@@ -1394,6 +1402,7 @@ pub async fn classify_snapshot_yolox_motion(
         frame_motion_pct: mv.get("frame_motion_pct").and_then(|x| x.as_f64()),
         skipped_static: mv.get("skipped_static").and_then(|x| x.as_bool()).unwrap_or(false),
         warmup: mv.get("warmup").and_then(|x| x.as_bool()).unwrap_or(false),
+        roi_used: mv.get("roi_used").and_then(|x| x.as_bool()).unwrap_or(false),
     })
 }
 

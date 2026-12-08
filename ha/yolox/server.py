@@ -78,7 +78,7 @@ sess_opts.intra_op_num_threads = 2
 sess_opts.inter_op_num_threads = 1
 SESSION = ort.InferenceSession(MODEL_PATH, sess_options=sess_opts, providers=["CPUExecutionProvider"])
 INPUT_NAME = SESSION.get_inputs()[0].name
-print(f"[maison-yolox] v3 loaded {MODEL_PATH} on CPUExecutionProvider (port {PORT}, motion gate + #22c55e reticles)", flush=True)
+print(f"[maison-yolox] v3.1 loaded {MODEL_PATH} on CPUExecutionProvider (port {PORT}, motion gate + ROI zoom crop + #22c55e reticles)", flush=True)
 
 
 def letterbox(img, size=640):
@@ -230,61 +230,107 @@ def run_detect(jpg_bytes, min_score=0.40, annotate=True, cam_id="", motion_gate=
             "h": orig_h,
         }
 
-    padded, ratio = letterbox(img, INPUT_SIZE)
-    blob = padded.transpose(2, 0, 1)[None].astype(np.float32)
-    preds = SESSION.run(None, {INPUT_NAME: blob})[0].copy()
-
-    preds[..., :2] = (preds[..., :2] + GRIDS) * STRIDES
-    preds[..., 2:4] = np.exp(preds[..., 2:4]) * STRIDES
-    p = preds[0]
-    boxes = p[:, :4]
-    scores_all = p[:, 4:5] * p[:, 5:]
-    cls_ids = scores_all.argmax(axis=1)
-    scores = scores_all[np.arange(len(cls_ids)), cls_ids]
-
-    keep = scores >= min_score
-    boxes = boxes[keep]
-    scores = scores[keep]
-    cls_ids = cls_ids[keep]
-
-    detections = []
-    if len(boxes) > 0:
-        x1 = (boxes[:, 0] - boxes[:, 2] / 2) / ratio
-        y1 = (boxes[:, 1] - boxes[:, 3] / 2) / ratio
+    def infer_crop(crop_img, ox, oy, is_roi=False):
+        padded, ratio = letterbox(crop_img, INPUT_SIZE)
+        blob = padded.transpose(2, 0, 1)[None].astype(np.float32)
+        preds = SESSION.run(None, {INPUT_NAME: blob})[0].copy()
+        preds[..., :2] = (preds[..., :2] + GRIDS) * STRIDES
+        preds[..., 2:4] = np.exp(preds[..., 2:4]) * STRIDES
+        p = preds[0]
+        boxes = p[:, :4]
+        scores_all = p[:, 4:5] * p[:, 5:]
+        cls_ids = scores_all.argmax(axis=1)
+        scores = scores_all[np.arange(len(cls_ids)), cls_ids]
+        keep = scores >= min_score
+        boxes, scores, cls_ids = boxes[keep], scores[keep], cls_ids[keep]
+        out_list = []
+        if len(boxes) == 0:
+            return out_list
+        x1 = (boxes[:, 0] - boxes[:, 2] / 2) / ratio + ox
+        y1 = (boxes[:, 1] - boxes[:, 3] / 2) / ratio + oy
         bw = boxes[:, 2] / ratio
         bh = boxes[:, 3] / ratio
         xywh = np.stack([x1, y1, bw, bh], axis=1).tolist()
         idxs = cv2.dnn.NMSBoxes(xywh, scores.tolist(), score_threshold=min_score, nms_threshold=0.45)
-        if len(idxs) > 0:
-            for idx in np.array(idxs).flatten():
-                cid = int(cls_ids[idx])
-                if cid not in COCO_TARGETS:
-                    continue
-                label, label_fr, group = COCO_TARGETS[cid]
-                sc = float(scores[idx])
-                bx1 = max(0, min(orig_w - 1, int(round(x1[idx]))))
-                by1 = max(0, min(orig_h - 1, int(round(y1[idx]))))
-                bx2 = max(0, min(orig_w - 1, int(round(x1[idx] + bw[idx]))))
-                by2 = max(0, min(orig_h - 1, int(round(y1[idx] + bh[idx]))))
-                if (bx2 - bx1) < 14 or (by2 - by1) < 14:
-                    continue
-                mpct = bbox_motion_pct(mask, bx1, by1, bx2, by2, orig_w, orig_h)
-                item = {
-                    "label": label,
-                    "label_fr": label_fr,
-                    "group": group,
-                    "score": round(sc, 4),
-                    "bbox": [bx1, by1, bx2, by2],
-                    "norm": [
-                        round(bx1 / orig_w, 4),
-                        round(by1 / orig_h, 4),
-                        round(bx2 / orig_w, 4),
-                        round(by2 / orig_h, 4),
-                    ],
-                }
-                if mpct is not None:
-                    item["motion_pct"] = mpct
-                detections.append(item)
+        if len(idxs) == 0:
+            return out_list
+        for idx in np.array(idxs).flatten():
+            cid = int(cls_ids[idx])
+            if cid not in COCO_TARGETS:
+                continue
+            label, label_fr, group = COCO_TARGETS[cid]
+            sc = float(scores[idx])
+            bx1 = max(0, min(orig_w - 1, int(round(x1[idx]))))
+            by1 = max(0, min(orig_h - 1, int(round(y1[idx]))))
+            bx2 = max(0, min(orig_w - 1, int(round(x1[idx] + bw[idx]))))
+            by2 = max(0, min(orig_h - 1, int(round(y1[idx] + bh[idx]))))
+            if (bx2 - bx1) < 12 or (by2 - by1) < 12:
+                continue
+            mpct = bbox_motion_pct(mask, bx1, by1, bx2, by2, orig_w, orig_h)
+            item = {
+                "label": label,
+                "label_fr": label_fr,
+                "group": group,
+                "score": round(sc, 4),
+                "bbox": [bx1, by1, bx2, by2],
+                "norm": [
+                    round(bx1 / orig_w, 4),
+                    round(by1 / orig_h, 4),
+                    round(bx2 / orig_w, 4),
+                    round(by2 / orig_h, 4),
+                ],
+            }
+            if mpct is not None:
+                item["motion_pct"] = mpct
+            if is_roi:
+                item["roi"] = True
+            out_list.append(item)
+        return out_list
+
+    def iou_box(a, b):
+        ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+        ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+        inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+        if inter <= 0:
+            return 0.0
+        ua = max(1, (a[2] - a[0]) * (a[3] - a[1])) + max(1, (b[2] - b[0]) * (b[3] - b[1])) - inter
+        return inter / ua
+
+    detections = infer_crop(img, 0, 0, is_roi=False)
+    roi_used = False
+
+    # Frigate-style Motion ROI Zoom Crop: when a small/distant cluster moves (0.22%..14% of frame)
+    # and full-frame missed a crisp moving hit, crop a padded ~2x square around the moving contour!
+    if mask is not None and frame_motion_pct is not None and 0.22 <= frame_motion_pct <= 14.0 and orig_w >= 640 and orig_h >= 360:
+        has_strong_moving = any((d.get("motion_pct") or 0.0) >= 8.0 and d["score"] >= 0.72 for d in detections)
+        if not has_strong_moving:
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            boxes_m = [cv2.boundingRect(c) for c in contours if cv2.contourArea(c) >= 4.0]
+            if boxes_m:
+                # Focus on largest moving region + close neighbors
+                boxes_m.sort(key=lambda r: r[2] * r[3], reverse=True)
+                mx, my, mw, mh = boxes_m[0]
+                if mw < MOTION_W * 0.48 and mh < MOTION_H * 0.58:
+                    cx = int((mx + mw * 0.5) * orig_w / MOTION_W)
+                    cy = int((my + mh * 0.5) * orig_h / MOTION_H)
+                    raw_span = max(mw * orig_w / MOTION_W, mh * orig_h / MOTION_H)
+                    side = int(max(360, min(min(orig_w, orig_h) * 0.85, raw_span * 2.4)))
+                    rx1 = max(0, min(orig_w - side, cx - side // 2))
+                    ry1 = max(0, min(orig_h - side, cy - side // 2))
+                    rx2 = min(orig_w, rx1 + side)
+                    ry2 = min(orig_h, ry1 + side)
+                    if (rx2 - rx1) >= 240 and (ry2 - ry1) >= 240 and (rx2 - rx1) < orig_w * 0.82:
+                        roi_used = True
+                        for rd in infer_crop(img[ry1:ry2, rx1:rx2], rx1, ry1, is_roi=True):
+                            merged = False
+                            for i, ex in enumerate(detections):
+                                if ex["label"] == rd["label"] and iou_box(ex["bbox"], rd["bbox"]) >= 0.45:
+                                    if rd["score"] > ex["score"]:
+                                        detections[i] = rd
+                                    merged = True
+                                    break
+                            if not merged:
+                                detections.append(rd)
 
     detections.sort(key=lambda d: (0 if d["group"] == "person" else (1 if d["group"] == "animal" else 2), -d["score"]))
 
@@ -307,6 +353,7 @@ def run_detect(jpg_bytes, min_score=0.40, annotate=True, cam_id="", motion_gate=
         "warmup": warmup,
         "frame_motion_pct": frame_motion_pct,
         "ms": ms,
+        "roi_used": roi_used,
         "w": orig_w,
         "h": orig_h,
     }
@@ -344,7 +391,8 @@ class Handler(BaseHTTPRequestHandler):
                 tracked = len(_MOTION_STATE)
             body = json.dumps({
                 "ok": True,
-                "version": 3,
+                "version": "3.1",
+                "roi_zoom": True,
                 "model": "yolox_s_640",
                 "box_color": "#22c55e",
                 "motion_gate": True,
