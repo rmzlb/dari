@@ -426,7 +426,14 @@ export class CameraStudio {
     if (btn) { btn.disabled = true; btn.textContent = "Enreg…"; }
     const r = await send("POST", homeApi(S.homeId, `/ha/camera/${encodeURIComponent(this.entityId)}/record`), {});
     if (btn) { btn.disabled = false; btn.textContent = "● Clip"; }
-    this.setLiveStatus(r.ok ? "Enregistrement d’un clip vidéo Blink lancé ✓" : (r.error ?? "Échec enregistrement Blink"));
+    this.setLiveStatus(r.ok ? "Clip Blink lancé — archivage auto dans l’historique (~16 s) ✓" : (r.error ?? "Échec enregistrement Blink"));
+    if (r.ok) {
+      window.setTimeout(() => {
+        void loadNotifs();
+        void this.loadCamEvents();
+        this.onEventCreated?.();
+      }, 18_000);
+    }
   }
 
   private applyTransform(): void {

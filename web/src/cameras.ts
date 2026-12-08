@@ -202,7 +202,7 @@ export class CamerasPage implements Page {
   private lbIdx = -1;
   private lbFiltered: NotificationItem[] = [];
   private selectedCam: string | null = null;
-  private showTwin = false;
+  private showTwin = true;
   private showAdd = false;
   private mediaBust = Date.now();
   private studio: CameraStudio | null = null;
@@ -214,15 +214,21 @@ export class CamerasPage implements Page {
     const admin = isPrimary() && canManagePrimary();
     root.innerHTML = `
       <section class="ca">
-        <header class="ca-head">
-          <div class="ca-head-l">
-            <h1>Caméras</h1>
-            <span class="ca-head-sub" data-b="hcap">Chargement…</span>
+        <section class="zone ca-hero" data-b="hero-wrap">
+          <div class="ca-hero-info">
+            <div class="ca-hero-top">
+              <span class="ca-eyebrow" data-b="eyebrow">Surveillance</span>
+              <h1>Caméras</h1>
+              <span class="ca-head-sub" data-b="hcap">Chargement…</span>
+            </div>
+            <div class="ca-head-r" data-b="head-acts"></div>
+            <div class="ca-map-list" data-b="map-list"></div>
           </div>
-          <div class="ca-head-r" data-b="head-acts"></div>
-        </header>
+          <div class="ca-hero-plan" data-b="twin-wrap">
+            <div class="en-twin ca-twin" data-b="twin"></div>
+          </div>
+        </section>
         <div data-b="arm-banner" hidden></div>
-        <div class="ca-twin-wrap" data-b="twin-wrap" hidden><div class="en-twin" data-b="twin"></div></div>
         <div class="ca-add-bar" data-b="add-wrap" hidden></div>
         <div class="cam-tabs" data-b="cam-tabs" hidden></div>
         <div data-b="studio-host" hidden></div>
@@ -587,8 +593,36 @@ export class CamerasPage implements Page {
         addWrap.innerHTML = `<span class="cap">${ic("plus", 13)} Connecter un compte caméra</span><span class="acts">${CAM_DRIVERS.map(([h, n, lan]) => `<button type="button" class="btn sm" data-flow="${h}|${n}">${n}<span class="tag">${lan ? "local" : "cloud"}</span></button>`).join("")}</span>`;
       }
     }
+    const hName = activeHome()?.name ?? "Maison";
+    this.set("eyebrow", `Surveillance · ${esc(hName)}`);
     const twinWrap = this.root.querySelector<HTMLElement>('[data-b="twin-wrap"]');
+    const heroWrap = this.root.querySelector<HTMLElement>('[data-b="hero-wrap"]');
     if (twinWrap) twinWrap.hidden = !this.showTwin;
+    if (heroWrap) heroWrap.classList.toggle("no-plan", !this.showTwin);
+
+    // Compact interactive camera disposition list right next to the 3D plan
+    const mapRows = [
+      ...local.map((c) => {
+        const pl = placementOf("camera", c.id);
+        return `<div class="ca-mrow">
+          <span class="ca-mdot ${c.enabled ? "live" : ""}"></span>
+          <span class="ca-mname">${esc(c.name)}</span>
+          <small class="ca-mtag">${pl?.x != null ? "Sur le plan" : "À placer"}</small>
+          ${pinButton("camera", c.id, c.name)}
+        </div>`;
+      }),
+      ...ha.map((c) => {
+        const pl = placementOf("camera", c.entity_id);
+        const isRtc = c.supports_webrtc !== false;
+        return `<div class="ca-mrow${this.selectedCam === c.entity_id ? " on" : ""}">
+          <span class="ca-mdot ${isRtc ? "live" : "snap"}"></span>
+          <button type="button" class="ca-mname" data-open-cam="${esc(c.entity_id)}">${esc(c.name)}</button>
+          <small class="ca-mtag">${isRtc ? "Direct" : esc(c.brand || "Photo")}${pl?.x != null ? " · placé" : ""}</small>
+          ${pinButton("camera", c.entity_id, c.name)}
+        </div>`;
+      }),
+    ];
+    this.set("map-list", mapRows.length ? mapRows.join("") : "");
 
     this.pt?.setItems([...local.map((c) => ({ key: c.id, label: c.name, tone: c.enabled ? "on" as const : "off" as const })), ...ha.map((c) => ({ key: c.entity_id, label: c.name, tone: "on" as const }))]);
     this.syncPins();
@@ -652,7 +686,7 @@ export class CamerasPage implements Page {
                 ${ctrl ? `<button type="button" class="btn sm" data-snap-refresh="${esc(c.entity_id)}" title="Capturer une nouvelle photo et lancer l’IA locale YOLOX-s">${ic("refresh", 12)} Photo + IA</button>` : ""}
                 <button type="button" class="btn sm" data-open-cam="${esc(c.entity_id)}">Ouvrir</button>
                 ${assignSel}
-                ${this.showTwin ? pinButton("camera", c.entity_id, c.name) : ""}
+                ${pinButton("camera", c.entity_id, c.name)}
               </div>
             </figcaption>
             <div class="cam-ai-res" data-ai-res hidden></div>
@@ -678,7 +712,7 @@ export class CamerasPage implements Page {
               <button type="button" class="btn sm" data-rtc-toggle="${esc(c.entity_id)}">${paused ? "Direct" : "Pause"}</button>
               <button type="button" class="btn sm" data-open-cam="${esc(c.entity_id)}">Ouvrir</button>
               ${assignSel}
-              ${this.showTwin ? pinButton("camera", c.entity_id, c.name) : ""}
+              ${pinButton("camera", c.entity_id, c.name)}
             </div>
           </figcaption>
         </figure>`;
@@ -697,7 +731,7 @@ export class CamerasPage implements Page {
 
   /** Pin state follows placements without re-rendering the streams. */
   private syncPins(): void {
-    this.root.querySelectorAll<HTMLElement>(".cams [data-place]").forEach((b) => b.classList.toggle("on", placementOf("camera", b.dataset.place!)?.x != null));
+    this.root.querySelectorAll<HTMLElement>("[data-place]").forEach((b) => b.classList.toggle("on", placementOf("camera", b.dataset.place!)?.x != null));
   }
 
   private refreshSnapshots(): void {
@@ -724,6 +758,7 @@ export class CamerasPage implements Page {
       this.closeStudio(true);
     }
     bar.hidden = false;
+    this.root.querySelectorAll<HTMLElement>(".ca-mrow").forEach((r) => r.classList.toggle("on", r.querySelector<HTMLElement>("[data-open-cam]")?.dataset.openCam === this.selectedCam));
     bar.innerHTML = `<button type="button" class="dm-pill${!this.selectedCam ? " on" : ""}" data-cam-tab="">Vue d’ensemble</button>`
       + ha.map((c) => `<button type="button" class="dm-pill${this.selectedCam === c.entity_id ? " on" : ""}" data-cam-tab="${esc(c.entity_id)}">${ic("cam", 13)} ${esc(c.name)}</button>`).join("");
   }
@@ -1148,7 +1183,7 @@ export class CamerasPage implements Page {
       return;
     }
     const act = t.closest<HTMLButtonElement>("[data-act]")?.dataset.act;
-    if (act === "toggle-twin") { this.showTwin = !this.showTwin; this.drawn = ""; this.render(); if (this.showTwin) this.pt?.refresh(); return; }
+    if (act === "toggle-twin") { this.showTwin = !this.showTwin; this.render(); if (this.showTwin) window.setTimeout(() => this.pt?.refresh(), 40); return; }
     if (act === "toggle-add") { this.showAdd = !this.showAdd; this.render(); return; }
     if (act === "jump-ev") {
       if (this.studio) this.closeStudio();

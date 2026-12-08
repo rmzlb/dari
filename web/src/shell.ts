@@ -38,7 +38,7 @@ export class Shell {
         </div>
       </header>
       <div class="drw-bg" data-b="drw-bg" hidden></div>
-      <aside id="dari-drawer" class="drw" data-b="drw" role="dialog" aria-modal="true" aria-label="Navigation" aria-hidden="true">
+      <aside id="dari-drawer" class="drw" data-b="drw" aria-label="Navigation">
         <div class="drw-hd">
           <a href="#energy" class="drw-brand" data-drw-close>
             <span class="mk">${DARI_MARK}</span>
@@ -104,6 +104,8 @@ export class Shell {
     root.addEventListener("click", this.onClick);
     document.addEventListener("click", this.onOutside);
     document.addEventListener("keydown", this.onKey);
+    window.matchMedia("(min-width: 1024px)").addEventListener("change", () => this.setDrawer(false));
+    this.setDrawer(false);
     this.q<HTMLInputElement>("ck-q").addEventListener("input", () => { this.sel = 0; this.renderCk(); });
   }
 
@@ -302,16 +304,18 @@ export class Shell {
 
   /* ── Events ─────────────────────────────────────────────────────── */
   private setDrawer(open: boolean): void {
+    const isDesktop = window.matchMedia("(min-width: 1024px)").matches;
     const drw = this.root.querySelector<HTMLElement>('[data-b="drw"]');
     const bg = this.root.querySelector<HTMLElement>('[data-b="drw-bg"]');
     const btn = this.root.querySelector<HTMLElement>('[data-act="drawer"]');
     if (!drw || !bg) return;
-    drw.classList.toggle("open", open);
-    drw.setAttribute("aria-hidden", String(!open));
-    bg.hidden = !open;
-    btn?.setAttribute("aria-expanded", String(open));
-    document.documentElement.classList.toggle("drw-open", open);
-    if (open) {
+    const effective = !isDesktop && open;
+    drw.classList.toggle("open", effective);
+    drw.setAttribute("aria-hidden", String(!isDesktop && !effective));
+    bg.hidden = !effective;
+    btn?.setAttribute("aria-expanded", String(effective));
+    document.documentElement.classList.toggle("drw-open", effective);
+    if (effective) {
       this.closeMenu();
       drw.querySelector<HTMLElement>('[aria-current="page"], a')?.focus({ preventScroll: true });
     }

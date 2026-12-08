@@ -1601,6 +1601,82 @@ pub async fn save_event_snapshot(
     false
 }
 
+/// Download Google Nest native `CameraClipPreview` MP4 (if supported by the camera model, e.g. Nest Doorbell)
+/// from Home Assistant's `/api/nest/event_media/{device_id}/{event_id}` endpoint.
+/// Retries twice (0s, 3s, 6s) for Google cloud upload completion; aborts immediately on HTTP 400 (unsupported).
+pub async fn save_nest_event_clip(
+    client: &reqwest::Client,
+    ha_url: &str,
+    ha_token: &str,
+    nest_device_id: &str,
+    nest_event_id: &str,
+    dest_mp4: &std::path::Path,
+) -> bool {
+    if nest_device_id.is_empty() || nest_event_id.is_empty() {
+        return false;
+    }
+    let base = clean_base(ha_url);
+    let tok = ha_token.trim();
+    let url = format!("{base}/api/nest/event_media/{nest_device_id}/{nest_event_id}");
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        if let Ok(resp) = client
+            .get(&url)
+            .bearer_auth(tok)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await
+        {
+            if resp.status().as_u16() == 400 {
+                return false;
+            }
+            if resp.status().is_success() {
+                let ctype = resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if ctype.starts_with("video/") || ctype.contains("mp4") {
+                    if let Ok(bytes) = resp.bytes().await {
+                        let is_mp4 = bytes.len() >= 4096
+                            && bytes.get(4..8).map(|m| m == b"ftyp").unwrap_or(false);
+                        if is_mp4 {
+                            if let Some(parent) = dest_mp4.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            if std::fs::write(dest_mp4, &bytes).is_ok() {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Ask Home Assistant to poll a specific entity (`homeassistant.update_entity`) so cached Blink clips refresh.
+pub async fn update_entity(
+    client: &reqwest::Client,
+    ha_url: &str,
+    ha_token: &str,
+    entity_id: &str,
+) {
+    let base = clean_base(ha_url);
+    let tok = ha_token.trim();
+    let _ = client
+        .post(format!("{base}/api/services/homeassistant/update_entity"))
+        .bearer_auth(tok)
+        .json(&json!({ "entity_id": entity_id }))
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await;
+}
+
 /// Trigger a fresh snapshot on a Blink (or snapshot-only) camera via Home Assistant.
 pub async fn trigger_blink_camera(
     client: &reqwest::Client,
@@ -1710,7 +1786,9 @@ pub async fn save_blink_video(
 
     for attempt in 0..2 {
         if attempt > 0 {
-            tokio::time::sleep(Duration::from_secs(7)).await;
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            update_entity(client, ha_url, ha_token, entity_id).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
         }
         let ok = client
             .post(format!("{base}/api/services/blink/save_video"))

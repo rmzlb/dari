@@ -374,7 +374,16 @@ async fn main() {
                                     let _ = st_img.db.set_notification_image(nid, &jpg_dest.to_string_lossy());
                                     info!("Archived native HA event image #{nid} -> {}", jpg_dest.display());
                                 }
+                                let mut got_nest_mp4 = false;
+                                if let (Some(did), Some(eid)) = (ndid.as_deref(), neid.as_deref()) {
+                                    if ha::save_nest_event_clip(&st_img.http, &u, &t, did, eid, &mp4_dest).await {
+                                        got_nest_mp4 = true;
+                                        let _ = st_img.db.set_notification_video(nid, &mp4_dest.to_string_lossy());
+                                        info!("Archived native Nest CameraClipPreview MP4 #{nid} -> {}", mp4_dest.display());
+                                    }
+                                }
                                 let cfgs_m = st_img.db.list_all_camera_configs();
+                                if !(got_ha_img && got_nest_mp4) {
                                 if let Some(fname) = frigate::resolve_frigate_name_for_entity(&st_img.http, &cam_eid, &cfg_m, &cfgs_m, &assigns_m, &def_m).await {
                                     let lbl = if hit_title_low.contains("personne") { "person" }
                                         else if hit_title_low.contains("véhicule") { "car" }
@@ -406,6 +415,7 @@ async fn main() {
                                         let _ = st_img.db.set_notification_video(nid, &mp4_dest.to_string_lossy());
                                         info!("Archived Blink event MP4 clip #{nid} -> {}", mp4_dest.display());
                                     }
+                                }
                                 }
                                 // Retain archived event images & clips for 90 days (3 months) per home
                                 let max_age = std::time::Duration::from_secs(90 * 86400);
@@ -1686,7 +1696,64 @@ async fn api_home_ha_camera_record(
         return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Caméra non autorisée pour cette maison."}))));
     }
     match ha::record_blink_camera(&st.http, &url, &tok, &entity_id).await {
-        Ok(_) => Ok(Json(serde_json::json!({"ok": true}))),
+        Ok(_) => {
+            // Asynchronously fetch & archive the newly recorded Blink clip + YOLOX snapshot (~14s after record)
+            let st_bg = st.clone();
+            let id_bg = id.clone();
+            let eid_bg = entity_id.clone();
+            let u_bg = url.clone();
+            let t_bg = tok.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(14)).await;
+                ha::update_entity(&st_bg.http, &u_bg, &t_bg, &eid_bg).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let base_dir = st_bg.config_path.parent().unwrap_or(std::path::Path::new(".")).join("events").join(&id_bg);
+                let _ = std::fs::create_dir_all(&base_dir);
+                let tmp_mp4 = base_dir.join(format!("tmp_{}.mp4", chrono::Utc::now().timestamp_millis()));
+                let got_vid = ha::save_blink_video(&st_bg.http, &u_bg, &t_bg, &eid_bg, &tmp_mp4).await;
+                let jpg_opt = ha::fetch_camera_snapshot_bytes(&st_bg.http, &u_bg, &t_bg, &eid_bg).await;
+                if got_vid || jpg_opt.is_some() {
+                    let cam_lbl = eid_bg.trim_start_matches("camera.").replace('_', " ");
+                    let mut title = "Clip enregistré".to_string();
+                    let mut sev = "info";
+                    let mut detail = format!("{cam_lbl} · enregistrement manuel Blink");
+                    let mut final_jpg = jpg_opt.clone();
+                    if let Some(ref raw_j) = jpg_opt {
+                        if let Some(yres) = frigate::classify_snapshot_yolox(&st_bg.http, raw_j, 0.42).await {
+                            if let Some(ann) = yres.annotated_jpg { final_jpg = Some(ann); }
+                            if let Some(top) = yres.detections.first() {
+                                let (nt, ns) = frigate::format_yolox_hit_fr(top);
+                                title = nt;
+                                sev = ns;
+                                let sum = yres.detections.iter().take(3)
+                                    .map(|d| format!("{} {:.0} %", d.label_fr, d.score * 100.0))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                detail = format!("{cam_lbl} · clip Blink + IA ({sum})");
+                            }
+                        }
+                    }
+                    if let Ok(nid) = st_bg.db.add_notification(&id_bg, "camera", sev, &title, &detail, Some(&eid_bg)) {
+                        if let Some(jb) = final_jpg {
+                            let jp = base_dir.join(format!("{nid}.jpg"));
+                            if std::fs::write(&jp, &jb).is_ok() {
+                                let _ = st_bg.db.set_notification_image(nid, &jp.to_string_lossy());
+                            }
+                        }
+                        if got_vid {
+                            let mp = base_dir.join(format!("{nid}.mp4"));
+                            if std::fs::rename(&tmp_mp4, &mp).is_ok() {
+                                let _ = st_bg.db.set_notification_video(nid, &mp.to_string_lossy());
+                            }
+                        }
+                        info!("Archived manual Blink clip notif #{nid} [{id_bg}] (video={got_vid})");
+                    } else {
+                        let _ = std::fs::remove_file(&tmp_mp4);
+                    }
+                }
+            });
+            Ok(Json(serde_json::json!({"ok": true, "archiving": true})))
+        }
         Err(msg) => Err((StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": msg})))),
     }
 }

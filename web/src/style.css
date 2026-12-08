@@ -1326,3 +1326,190 @@ html.drw-open, html.drw-open body {
 @media (max-width: 440px) {
   .ca-ev-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+
+/* ── Persistent Left Sidebar on Large Screens (>= 1024px) ───────────────────── */
+:root { --sb-w: 252px; }
+@media (min-width: 1024px) {
+  .drw {
+    width: var(--sb-w);
+    transform: none !important;
+    visibility: visible !important;
+    pointer-events: auto !important;
+    box-shadow: none;
+    background: color-mix(in srgb, var(--bg) 94%, var(--zone));
+    border-right: 1px solid var(--line);
+    padding: 20px 14px 20px;
+  }
+  .drw-bg,
+  .burger-btn,
+  .drw-x,
+  .bar .home-btn .mk {
+    display: none !important;
+  }
+  .bar,
+  .alerts,
+  #page {
+    margin-left: var(--sb-w);
+  }
+  .bar {
+    grid-template-columns: auto 1fr auto;
+    min-height: 56px;
+    padding-left: var(--pad);
+    padding-right: var(--pad);
+  }
+  .bar-cur {
+    justify-self: start;
+    padding-left: 12px;
+    border-left: 1px solid var(--line);
+    font-size: 11px;
+    letter-spacing: .15em;
+  }
+  .bar .home-btn {
+    padding: 5px 9px;
+  }
+  .bar .home-btn b {
+    font-size: 15px;
+    font-weight: 700;
+  }
+  .bar .st {
+    display: none;
+  }
+  .drw-hd {
+    padding: 0 6px 22px;
+  }
+  .drw-nav a {
+    min-height: 42px;
+    font-size: 14px;
+    border-radius: 12px;
+    padding: 0 12px;
+  }
+}
+
+/* ── Top Architectural Hero with Visible 3D Plan & Disposition on #cameras ──── */
+.ca-hero {
+  display: grid;
+  grid-template-columns: minmax(290px, 0.92fr) minmax(360px, 1.38fr);
+  gap: clamp(14px, 2vw, 24px);
+  padding: clamp(16px, 2vw, 24px);
+  border-radius: 24px;
+  align-items: stretch;
+}
+.ca-hero.no-plan {
+  grid-template-columns: minmax(0, 1fr);
+}
+.ca-hero-info {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 14px;
+  min-width: 0;
+}
+.ca-eyebrow {
+  display: block;
+  font: 600 10.5px/1 var(--fm);
+  letter-spacing: .16em;
+  text-transform: uppercase;
+  color: var(--ink4);
+  margin-bottom: 8px;
+}
+.ca-hero-top h1 {
+  margin: 0;
+  font: 800 clamp(28px, 3.6vw, 42px)/1.02 var(--f);
+  letter-spacing: -.045em;
+  color: var(--ink);
+}
+.ca-map-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.ca-map-list:empty { display: none; }
+.ca-mrow {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 5px 8px;
+  border-radius: 10px;
+  transition: background .14s;
+}
+.ca-mrow:hover, .ca-mrow.on {
+  background: color-mix(in srgb, var(--tip) 80%, transparent);
+}
+.ca-mdot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ink4);
+  flex: none;
+}
+.ca-mdot.live { background: var(--ok); }
+.ca-mdot.snap { background: var(--ink3); }
+.ca-mname {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  font: 600 13px/1.2 var(--f);
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ca-mname:hover { text-decoration: underline; }
+.ca-mtag {
+  font: 500 10.5px/1 var(--fm);
+  color: var(--ink3);
+  white-space: nowrap;
+}
+.ca-hero-plan {
+  min-width: 0;
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--bg) 70%, var(--zone));
+  border: 1px solid var(--line);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  overflow: hidden;
+}
+.ca-twin.en-twin {
+  grid-column: auto !important;
+  grid-row: auto !important;
+  min-height: 270px !important;
+  height: 100% !important;
+}
+.ca-twin .tw-view,
+.ca-twin .pt-stage {
+  height: clamp(235px, 24vw, 315px) !important;
+  min-height: 220px !important;
+}
+@media (max-width: 900px) {
+  .ca-hero {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 16px;
+    border-radius: 20px;
+  }
+  .ca-twin.en-twin { min-height: 210px !important; }
+  .ca-twin .tw-view,
+  .ca-twin .pt-stage { height: 220px !important; min-height: 195px !important; }
+}
+
+/* ── Fix Lightbox Dialog Top-Edge Header Clipping ───────────────────────────── */
+dialog.nf-lb {
+  margin: auto;
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 16px 18px 18px;
+}
+.nf-lb-hd {
+  padding-top: 2px;
+  margin-bottom: 12px;
+}
+.nf-lb-vid,
+.nf-lb-img {
+  max-height: min(64dvh, 620px);
+}
