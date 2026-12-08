@@ -3634,12 +3634,14 @@ async fn api_home_ha_camera_toggle_ai(
         return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Caméra non autorisée."}))));
     }
     let mut cfg = st.db.get_camera_config(&id, &entity_id);
+    let prev_pm = cfg.power_mode.clone();
     cfg.enabled = req.enabled;
     if let Some(pm) = req.power_mode {
         if matches!(pm.as_str(), "battery_pir" | "always_on" | "manual") {
             cfg.power_mode = pm;
         }
     }
+    let power_mode_changed = cfg.power_mode != prev_pm;
     st.db.upsert_camera_config(&cfg).map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")})))
     })?;
@@ -3665,6 +3667,15 @@ async fn api_home_ha_camera_toggle_ai(
             },
         )
         .await;
+        if power_mode_changed {
+            let all_cfgs = st_bg.db.list_all_camera_configs();
+            let assigns = st_bg.db.list_entity_assignments();
+            let def_h = st_bg.db.list_all_home_integrations().first().map(|i| i.home_id.clone()).unwrap_or_else(|| "bulle".to_string());
+            if let Some(fname) = frigate::resolve_frigate_name_for_entity(&st_bg.http, &eid_bg, &cfg_bg, &all_cfgs, &assigns, &def_h).await {
+                let want_on = cfg_bg.power_mode == "always_on" && cfg_bg.enabled;
+                let _ = frigate::set_camera_enabled(&st_bg.http, &fname, want_on, None).await;
+            }
+        }
         sync_all_warm_blink(&st_bg, &u_bg, &t_bg).await;
     });
 

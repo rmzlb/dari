@@ -89,6 +89,7 @@ export function startGo2rtcMse(
       try { if (ms.readyState === "open") ms.endOfStream(); } catch { /* noop */ }
       ms = null;
     }
+    try { video.playbackRate = 1.0; } catch { /* noop */ }
     if (releaseVideo) {
       video.pause();
       video.removeAttribute("src");
@@ -270,11 +271,24 @@ export function startGo2rtcMse(
           if (sb.buffered.length > 0 && !video.paused) {
             const start = sb.buffered.start(0);
             const end = sb.buffered.end(sb.buffered.length - 1);
-            if (video.currentTime < start) video.currentTime = Math.max(start, end - 0.35);
-            else if (end - video.currentTime > 2.8) video.currentTime = end - 0.4;
+            const lag = end - video.currentTime;
+            if (video.currentTime < start) {
+              video.currentTime = Math.max(start, end - 0.45);
+              if (video.playbackRate !== 1.0) video.playbackRate = 1.0;
+            } else if (lag > 5.0) {
+              // Hard jump only on genuine stall (>5s); otherwise glide smoothly with zero stutter!
+              video.currentTime = end - 0.55;
+              if (video.playbackRate !== 1.0) video.playbackRate = 1.0;
+            } else if (lag > 1.9) {
+              if (video.playbackRate !== 1.08) video.playbackRate = 1.08;
+            } else if (lag > 1.15) {
+              if (video.playbackRate !== 1.03) video.playbackRate = 1.03;
+            } else if (lag <= 0.85 && video.playbackRate !== 1.0) {
+              video.playbackRate = 1.0;
+            }
           }
         } catch { /* noop */ }
-      }, 1_500);
+      }, 1_000);
     };
 
     nextMs.addEventListener("sourceopen", onSourceOpen, { once: true });

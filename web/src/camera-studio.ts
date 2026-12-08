@@ -993,6 +993,20 @@ export class CameraStudio {
             <small class="cs-kv-line" data-st="qtog-msg" hidden></small>
           ` : `<small>Chargement des triggers…</small>`}
         </div>
+        ${c ? `<div class="cs-mini-card">
+          <div class="cs-card-hd">
+            <span class="cap">Alimentation & Réactivité</span>
+            <span class="cap">${c.power_mode === "always_on" ? "⚡ 24h" : "Éco"}</span>
+          </div>
+          <div class="seg sm cs-pseg" role="group" aria-label="Mode d’alimentation">
+            <button type="button" data-spwr="always_on" aria-pressed="${c.power_mode === "always_on"}"${edit ? "" : " disabled"} title="Branchée secteur/USB : direct instantané (< 40 ms), pré-roll RAM 30 s & IA continue">⚡ Secteur 24h</button>
+            <button type="button" data-spwr="battery_pir" aria-pressed="${c.power_mode !== "always_on"}"${edit ? "" : " disabled"} title="Sur piles/batterie : veille PIR (0 % batterie), réveil auto sur alerte ou en 1 clic">Batterie · Éco</button>
+          </div>
+          <small>${c.power_mode === "always_on"
+            ? "Flux gardé chaud en RAM (30 s de pré-roll) : direct ultra-fluide en < 40 ms sur la vue d’ensemble en mode Auto."
+            : "Reste en miniature nette en mode Auto (0 % drain, 0 conflit radio) et démarre en direct dès que tu cliques ou sur alerte."}</small>
+          <small class="cs-kv-line" data-st="pwr-msg" hidden></small>
+        </div>` : ""}
         ${this.renderFrigateCard(true)}
         <div class="cs-mini-card">
           <div class="cs-card-hd">
@@ -1409,6 +1423,34 @@ export class CameraStudio {
     if (sevf) {
       this.evFilter = (sevf.dataset.sevf as typeof this.evFilter) || "all";
       this.renderPanel();
+      return;
+    }
+    const sp = t.closest<HTMLButtonElement>("[data-spwr]");
+    if (sp && this.cfg && canManage()) {
+      const nextPm = sp.dataset.spwr === "always_on" ? "always_on" : "battery_pir";
+      if (this.cfg.power_mode === nextPm) return;
+      this.cfg.power_mode = nextPm;
+      this.renderPanel();
+      const msg = this.host.querySelector<HTMLElement>('[data-st="pwr-msg"]');
+      if (msg) { msg.hidden = false; msg.textContent = "Application du mode…"; }
+      void send<CameraConfig>("POST", homeApi(S.homeId, `/ha/camera/${encodeURIComponent(this.entityId)}/toggle-ai`), {
+        enabled: this.cfg.enabled,
+        power_mode: nextPm,
+      }).then((r) => {
+        if (r.ok && r.data) {
+          this.cfg = r.data;
+          this.onConfigSaved?.(r.data);
+          const m = this.host.querySelector<HTMLElement>('[data-st="pwr-msg"]');
+          if (m) {
+            m.hidden = false;
+            m.textContent = nextPm === "always_on"
+              ? "Mode Secteur 24h activé (pré-roll 30 s en chauffe) ✓"
+              : "Mode Batterie Éco activé (veille PIR) ✓";
+            window.setTimeout(() => { m.hidden = true; }, 3200);
+          }
+          window.setTimeout(() => void this.loadFrigate(), 2000);
+        }
+      });
       return;
     }
     const qt = t.closest<HTMLButtonElement>("[data-qtog]");

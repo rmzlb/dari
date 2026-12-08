@@ -192,7 +192,7 @@ export class CamerasPage implements Page {
   private wallMode: "live" | "auto" | "pause" = (() => {
     const saved = localStorage.getItem("dari_cams_wall_mode");
     if (saved === "live" || saved === "auto" || saved === "pause") return saved;
-    return localStorage.getItem("dari_cams_all_paused") === "1" ? "pause" : "live";
+    return localStorage.getItem("dari_cams_all_paused") === "1" ? "pause" : "auto";
   })();
   private get allPaused(): boolean { return this.wallMode === "pause"; }
   private set allPaused(v: boolean) { this.wallMode = v ? "pause" : "live"; localStorage.setItem("dari_cams_wall_mode", this.wallMode); }
@@ -537,32 +537,100 @@ export class CamerasPage implements Page {
     }
   }
 
+  private isWiredEntity(eid: string): boolean {
+    const cf = this.camConfigs.get(eid);
+    if (cf?.power_mode === "always_on") return true;
+    if (cf?.power_mode === "battery_pir" || cf?.power_mode === "manual") return false;
+    const cam = this.haCams().find((x) => x.entity_id === eid);
+    return cam?.wired === true;
+  }
+
+  /** Capture the last decoded live video frame into the card thumbnail so resting views stay fresh & crisp. */
+  private freezePosterFromVideo(entityId: string): void {
+    const card = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(entityId)}"]`);
+    if (!card) return;
+    const v = (this.studio?.entityId === entityId
+      ? this.studio.getStageSlot()?.querySelector<HTMLVideoElement>("video")
+      : null) ?? card.querySelector<HTMLVideoElement>("video");
+    const img = card.querySelector<HTMLImageElement>("img[data-snap]");
+    if (!v || !img || v.videoWidth < 64 || v.videoHeight < 64) return;
+    try {
+      const c = document.createElement("canvas");
+      c.width = Math.min(960, v.videoWidth);
+      c.height = Math.round((c.width * v.videoHeight) / v.videoWidth);
+      const ctx = c.getContext("2d");
+      if (ctx) {
+        ctx.drawImage(v, 0, 0, c.width, c.height);
+        img.src = c.toDataURL("image/jpeg", 0.84);
+      }
+    } catch { /* ignore cross-origin */ }
+  }
+
+  /** Put a card visually into clean resting thumbnail + play overlay (never stuck on a spinner!). */
+  private applyCardStandbyUi(entityId: string, label = "Veille éco", sub = "Batterie · 1 clic pour le direct"): void {
+    const card = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(entityId)}"]`);
+    if (!card) return;
+    const v = card.querySelector<HTMLVideoElement>("video");
+    const img = card.querySelector<HTMLImageElement>("img[data-snap]");
+    const wk = card.querySelector<HTMLElement>("[data-rtc-wake]");
+    const ov = card.querySelector<HTMLElement>("[data-play-ov]");
+    const chip = card.querySelector<HTMLElement>("[data-cam-chip]");
+    const qual = card.querySelector<HTMLElement>("[data-rtc-qual]");
+    const st = card.querySelector<HTMLElement>("[data-rtc-status]");
+    const btn = card.querySelector<HTMLButtonElement>(`figcaption [data-rtc-toggle="${CSS.escape(entityId)}"]`);
+    if (wk) wk.hidden = true;
+    if (v) v.hidden = true;
+    if (img) img.hidden = false;
+    if (ov) ov.hidden = false;
+    if (chip) chip.className = "cam-chip snap";
+    if (qual) qual.textContent = label;
+    if (st) st.textContent = sub;
+    if (btn) btn.textContent = "Direct";
+  }
+
+  /** Pause other live battery Blink siblings sharing the 900 MHz Sync Module to eliminate 307 System is busy errors! */
+  private releaseBatteryBlinkSiblings(exceptEid: string): void {
+    if (!this.isBlinkMse(exceptEid) || this.isWiredEntity(exceptEid)) return;
+    for (const eid of Array.from(this.rtcSessions.keys())) {
+      if (eid === exceptEid) continue;
+      if (this.isBlinkMse(eid) && !this.isWiredEntity(eid)) {
+        this.freezePosterFromVideo(eid);
+        this.stopRtc(eid);
+        this.pausedRtc[eid] = true;
+        this.applyCardStandbyUi(eid, "Veille Auto", "Mis en veille · Sync Module libéré");
+      }
+    }
+  }
+
   private checkIdleBattery(): void {
     if (document.hidden || this.rtcSessions.size === 0) return;
+    const batteryActive = Array.from(this.rtcSessions.keys()).filter((eid) => !this.isWiredEntity(eid));
+    if (!batteryActive.length) return; // NEVER auto-sleep wired 24h cameras!
     const idleMs = Date.now() - this.lastActiveAt;
-    if (idleMs >= 600_000) {
+    if (idleMs >= 300_000) {
       this.idleWarned = false;
       this.autoSlept = true;
-      for (const eid of Array.from(this.rtcSessions.keys())) {
+      for (const eid of batteryActive) {
+        this.freezePosterFromVideo(eid);
         this.stopRtc(eid);
-        const card = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(eid)}"]`);
-        const btn = card?.querySelector<HTMLButtonElement>(`[data-rtc-toggle="${CSS.escape(eid)}"]`);
-        const st = card?.querySelector<HTMLElement>("[data-rtc-status]");
-        if (btn) btn.textContent = "Reprendre";
-        if (st) st.textContent = "Veille éco (inactif 10 min) — bougez ou cliquez Reprendre";
+        this.pausedRtc[eid] = true;
+        this.applyCardStandbyUi(eid, "Veille éco", "Pause batterie (inactif 5 min) · cliquez Direct");
       }
-      if (this.studio) {
-        this.studio.setLiveStatus("Veille éco (inactif 10 min) — cliquez Direct");
+      if (this.studio && batteryActive.includes(this.studio.entityId)) {
+        this.studio.setLiveStatus("Veille batterie (inactif 5 min) — cliquez Direct");
         const pb = this.studio.getPauseBtn();
         if (pb) pb.textContent = "Direct";
       }
-    } else if (idleMs >= 580_000 && !this.idleWarned) {
+    } else if (idleMs >= 280_000 && !this.idleWarned) {
       this.idleWarned = true;
-      const rem = Math.max(1, Math.ceil((600_000 - idleMs) / 1000));
-      this.root.querySelectorAll<HTMLElement>("[data-rtc-status]").forEach((el) => {
-        if (el.textContent?.includes("direct")) el.textContent = `Veille batterie dans ${rem} s (bougez pour rester)`;
-      });
-      if (this.studio) this.studio.setLiveStatus(`Veille batterie dans ${rem} s…`);
+      const rem = Math.max(1, Math.ceil((300_000 - idleMs) / 1000));
+      for (const eid of batteryActive) {
+        const st = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(eid)}"] [data-rtc-status]`);
+        if (st && st.textContent?.toLowerCase().includes("direct")) st.textContent = `Veille batterie dans ${rem} s (bougez pour rester)`;
+      }
+      if (this.studio && batteryActive.includes(this.studio.entityId)) {
+        this.studio.setLiveStatus(`Veille batterie dans ${rem} s…`);
+      }
     }
   }
 
@@ -631,6 +699,8 @@ export class CamerasPage implements Page {
     const wake = card.querySelector<HTMLElement>("[data-rtc-wake]");
     if (!video) return;
     if (wake) wake.hidden = false;
+    const ov = card.querySelector<HTMLElement>("[data-play-ov]");
+    if (ov) ov.hidden = true;
 
     video.hidden = false;
     if (img) img.hidden = true;
@@ -647,6 +717,8 @@ export class CamerasPage implements Page {
       } else {
         if (wake) wake.hidden = true;
         video.hidden = true;
+        const ovFail = card.querySelector<HTMLElement>("[data-play-ov]");
+        if (ovFail) ovFail.hidden = false;
         if (img) {
           img.hidden = false;
           if (img.dataset.snap) img.src = `${img.dataset.snap}?t=${Date.now()}`;
@@ -688,6 +760,8 @@ export class CamerasPage implements Page {
     const btn = card.querySelector<HTMLButtonElement>(`[data-rtc-toggle="${CSS.escape(entityId)}"]`);
     if (btn) btn.textContent = "Pause";
     if (wake && !video.videoWidth) wake.hidden = false;
+    const ov = card.querySelector<HTMLElement>("[data-play-ov]");
+    if (ov) ov.hidden = true;
     video.hidden = false;
     if (img) img.hidden = true;
 
@@ -794,7 +868,10 @@ export class CamerasPage implements Page {
       const img = card?.querySelector<HTMLImageElement>("img[data-snap]");
       const wk = card?.querySelector<HTMLElement>("[data-rtc-wake]");
       if (paused) {
-        this.stopRtc(c.entity_id);
+        this.freezePosterFromVideo(c.entity_id);
+      this.stopRtc(c.entity_id);
+      const ovP = card?.querySelector<HTMLElement>("[data-play-ov]");
+      if (ovP) ovP.hidden = false;
         if (wk) wk.hidden = true;
         if (v) v.hidden = true;
         if (img) {
@@ -860,9 +937,9 @@ export class CamerasPage implements Page {
     const anyLiveCapable = ha.some((c) => this.supportsRtc(c.entity_id));
     const liveAllPill = anyLiveCapable
       ? `<div class="seg sm ca-wall-seg" role="group" aria-label="Mode de lecture">
-          <button type="button" data-wall="live" aria-pressed="${this.wallMode === "live"}" title="Toutes les caméras en ligne en direct">Direct</button>
-          <button type="button" data-wall="auto" aria-pressed="${this.wallMode === "auto"}" title="Filaires en direct, batterie réveillées automatiquement sur alerte">Auto</button>
-          <button type="button" data-wall="pause" aria-pressed="${this.wallMode === "pause"}" title="Mettre tous les flux en pause">Pause</button>
+          <button type="button" data-wall="auto" aria-pressed="${this.wallMode === "auto"}" title="Filaires en direct continu (< 40 ms), batteries en veille éco (1 clic ou alerte)">Auto</button>
+          <button type="button" data-wall="live" aria-pressed="${this.wallMode === "live"}" title="Lancer toutes les caméras en ligne en direct">Tout direct</button>
+          <button type="button" data-wall="pause" aria-pressed="${this.wallMode === "pause"}" title="Affichage en pause (pré-roll 30 s & IA filaires toujours actifs)">Pause</button>
         </div>`
       : "";
     const anyBlinkLive = ha.some((c) => c.supports_blink_live && c.online !== false);
@@ -895,7 +972,12 @@ export class CamerasPage implements Page {
       }
     }
     const hName = activeHome()?.name ?? "Maison";
-    this.set("eyebrow", `Surveillance · ${esc(hName)}`);
+    const mHint = this.wallMode === "auto"
+      ? "Auto · filaires en direct continu · batteries en veille éco"
+      : this.wallMode === "live"
+      ? "Tout direct · toutes les caméras en ligne"
+      : "Pause · pré-roll 30 s & IA filaires actifs en fond";
+    this.set("eyebrow", `Surveillance · ${esc(hName)} <span class="ca-mode-hint">· ${mHint}</span>`);
     const twinWrap = this.root.querySelector<HTMLElement>('[data-b="twin-wrap"]');
     const heroWrap = this.root.querySelector<HTMLElement>('[data-b="hero-wrap"]');
     if (twinWrap) twinWrap.hidden = !this.showTwin;
@@ -934,6 +1016,14 @@ export class CamerasPage implements Page {
     for (const c of ha) {
       const card = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(c.entity_id)}"]`);
       if (!card) continue;
+      const pwrEl = card.querySelector<HTMLButtonElement>("[data-toggle-power]");
+      if (pwrEl) {
+        const w = this.isWiredEntity(c.entity_id);
+        pwrEl.dataset.pwrState = w ? "always_on" : "battery_pir";
+        pwrEl.classList.toggle("is-wired", w);
+        pwrEl.textContent = w ? "⚡ 24h" : "Éco";
+        pwrEl.title = w ? "Secteur 24h (cliquer pour passer en Batterie Éco)" : "Batterie Éco (cliquer si branchée secteur H24)";
+      }
       const el = card.querySelector<HTMLElement>("[data-cam-env]");
       if (el) {
         const bits: string[] = [];
@@ -970,7 +1060,11 @@ export class CamerasPage implements Page {
           </figcaption>
         </figure>`;
       }),
-      ...ha.map((c) => {
+      ...[...ha].sort((a, b) => {
+        const ao = a.online === false ? 2 : this.isWiredEntity(a.entity_id) ? 0 : 1;
+        const bo = b.online === false ? 2 : this.isWiredEntity(b.entity_id) ? 0 : 1;
+        return ao - bo;
+      }).map((c) => {
         const url = homeApi(S.homeId, `/ha/camera/${encodeURIComponent(c.entity_id)}`);
         const isRtc = c.supports_webrtc !== false;
         const batt = c.battery_pct != null
@@ -982,10 +1076,17 @@ export class CamerasPage implements Page {
 
         const isOff = c.online === false;
         const canBlinkMse = !isRtc && Boolean(c.supports_blink_live) && !isOff;
+        const isWired = this.isWiredEntity(c.entity_id);
         if (this.allPaused && this.pausedRtc[c.entity_id] === undefined) {
           this.pausedRtc[c.entity_id] = true;
         }
-        const isPaused = this.allPaused || !!this.pausedRtc[c.entity_id];
+        const autoStandby = this.wallMode === "auto" && !isWired && this.pausedRtc[c.entity_id] !== false;
+        const isPaused = this.allPaused || this.pausedRtc[c.entity_id] === true || autoStandby;
+        const pwrBtn = ctrl
+          ? `<button type="button" class="pwr-tog${isWired ? " is-wired" : ""}" data-toggle-power="${esc(c.entity_id)}" data-pwr-state="${isWired ? "always_on" : "battery_pir"}" title="${isWired ? "Secteur 24h · direct instantané & pré-roll 30 s (cliquer pour passer en Batterie Éco)" : "Batterie Éco · veille PIR (cliquer si branchée secteur H24)"}">${isWired ? "⚡ 24h" : "Éco"}</button>`
+          : `<span class="pwr-tog static${isWired ? " is-wired" : ""}">${isWired ? "⚡ 24h" : "Éco"}</span>`;
+        const standbyChip = autoStandby ? "Veille Auto" : "En pause";
+        const standbySub = autoStandby ? "Batterie · 1 clic ou alerte" : "En pause · éco";
         const envBits: string[] = [];
         if (c.temperature_c != null) envBits.push(`${c.temperature_c.toFixed(1).replace(".", ",")} °C`);
         if (c.wifi_dbm != null) envBits.push(`${c.wifi_dbm} dBm`);
@@ -1023,18 +1124,20 @@ export class CamerasPage implements Page {
               <img alt="${esc(c.name)}" loading="lazy" data-snap="${esc(url)}" src="${esc(url)}?t=${t}"${isPaused ? "" : " hidden"} onerror="this.hidden=true;this.nextElementSibling.hidden=false" />
               <div class="cam-ph" hidden>${ic("cam", 24)}<span>Aperçu en attente</span></div>
               <div class="cam-ov-top">
-                <span class="cam-chip ${isPaused ? "snap" : "snap"}" data-cam-chip><i></i><span data-rtc-qual>${isPaused ? "En pause" : "Connexion…"}</span></span>
+                <span class="cam-chip snap" data-cam-chip><i></i><span data-rtc-qual>${isPaused ? standbyChip : isWired ? "Chaud…" : "Connexion…"}</span></span>
                 <button type="button" class="cam-fs-btn" data-open-fs="${esc(c.entity_id)}" aria-label="Plein écran 16:9">⛶</button>
               </div>
-              <div class="cam-wake" data-rtc-wake${isPaused ? " hidden" : ""}><span class="fl-spin"></span><span>Connexion direct Blink…</span></div>
+              <button type="button" class="cam-play-ov" data-play-ov data-rtc-toggle="${esc(c.entity_id)}"${isPaused ? "" : " hidden"} aria-label="Lancer le direct de ${esc(c.name)}"><span>▶ Direct</span></button>
+              <div class="cam-wake" data-rtc-wake${isPaused ? " hidden" : ""}><span class="fl-spin"></span><span>${isWired ? "Direct instantané…" : "Réveil Blink…"}</span></div>
             </div>
             <figcaption>
               <div class="cam-meta">
                 <b data-open-cam="${esc(c.entity_id)}">${esc(c.name)} ${batt}</b>
-                <small><span data-rtc-status>${isPaused ? "En pause · éco" : "Connexion direct Blink…"}</span>${envHtml}</small>
+                <small><span data-rtc-status>${isPaused ? standbySub : isWired ? "Flux secteur 24h…" : "Connexion direct Blink…"}</span>${envHtml}</small>
               </div>
               <div class="cam-acts">
-                ${ctrl ? (() => { const cf = this.camConfigs.get(c.entity_id); const on = cf ? cf.enabled : true; return `<button type="button" class="ai-tog ${on ? "ai-on" : "ai-off"}" data-toggle-ai="${esc(c.entity_id)}" data-ai-state="${on ? "1" : "0"}" title="Activer / désactiver la détection IA sur cette caméra"><i></i>${on ? (cf?.power_mode === "always_on" ? "IA 24h" : "IA ON") : "IA OFF"}</button>`; })() : ""}
+                ${ctrl ? (() => { const cf = this.camConfigs.get(c.entity_id); const on = cf ? cf.enabled : true; return `<button type="button" class="ai-tog ${on ? "ai-on" : "ai-off"}" data-toggle-ai="${esc(c.entity_id)}" data-ai-state="${on ? "1" : "0"}" title="Activer / désactiver la détection IA sur cette caméra"><i></i>${on ? (isWired ? "IA 24h" : "IA ON") : "IA OFF"}</button>`; })() : ""}
+                ${pwrBtn}
                 <button type="button" class="btn sm" data-rtc-toggle="${esc(c.entity_id)}">${isPaused ? "Direct" : "Pause"}</button>
                 ${ctrl ? `<button type="button" class="btn sm" data-dash-save="${esc(c.entity_id)}" title="Dashcam : sauver immédiatement les 15 dernières secondes + photo encadrée verte">● −15 s</button>` : ""}
                 <button type="button" class="btn sm" data-open-cam="${esc(c.entity_id)}">Ouvrir</button>
@@ -1051,18 +1154,20 @@ export class CamerasPage implements Page {
             <video autoplay muted playsinline${isPaused ? " hidden" : ""}></video>
             <img alt="${esc(c.name)}" data-snap="${esc(url)}" src="${esc(url)}?t=${t}"${isPaused ? "" : " hidden"} />
             <div class="cam-ov-top">
-              <span class="cam-chip ${isPaused ? "snap" : "live"}" data-cam-chip><i></i><span data-rtc-qual>${isPaused ? "En pause" : "Direct"}</span></span>
+              <span class="cam-chip ${isPaused ? "snap" : "live"}" data-cam-chip><i></i><span data-rtc-qual>${isPaused ? standbyChip : "Direct"}</span></span>
               <button type="button" class="cam-fs-btn" data-open-fs="${esc(c.entity_id)}" aria-label="Plein écran 16:9">⛶</button>
             </div>
+            <button type="button" class="cam-play-ov" data-play-ov data-rtc-toggle="${esc(c.entity_id)}"${isPaused ? "" : " hidden"} aria-label="Lancer le direct de ${esc(c.name)}"><span>▶ Direct</span></button>
             <div class="cam-wake" data-rtc-wake${isPaused ? " hidden" : ""}><span class="fl-spin"></span><span>Réveil caméra…</span></div>
           </div>
           <figcaption>
             <div class="cam-meta">
               <b data-open-cam="${esc(c.entity_id)}">${esc(c.name)} ${batt}</b>
-              <small data-rtc-status>${isPaused ? "En pause · éco" : "Connexion WebRTC…"}</small>
+              <small data-rtc-status>${isPaused ? standbySub : "Connexion WebRTC…"}</small>
             </div>
             <div class="cam-acts">
-              ${ctrl ? (() => { const cf = this.camConfigs.get(c.entity_id); const on = cf ? cf.enabled : true; return `<button type="button" class="ai-tog ${on ? "ai-on" : "ai-off"}" data-toggle-ai="${esc(c.entity_id)}" data-ai-state="${on ? "1" : "0"}" title="Activer / désactiver les alertes de cette caméra"><i></i>${on ? (cf?.power_mode === "always_on" ? "IA 24h" : "IA ON") : "IA OFF"}</button>`; })() : ""}
+              ${ctrl ? (() => { const cf = this.camConfigs.get(c.entity_id); const on = cf ? cf.enabled : true; return `<button type="button" class="ai-tog ${on ? "ai-on" : "ai-off"}" data-toggle-ai="${esc(c.entity_id)}" data-ai-state="${on ? "1" : "0"}" title="Activer / désactiver les alertes de cette caméra"><i></i>${on ? (isWired ? "IA 24h" : "IA ON") : "IA OFF"}</button>`; })() : ""}
+              ${pwrBtn}
               <button type="button" class="btn sm" data-rtc-toggle="${esc(c.entity_id)}">${isPaused ? "Direct" : "Pause"}</button>
               <button type="button" class="btn sm" data-open-cam="${esc(c.entity_id)}">Ouvrir</button>
               ${assignSel}
@@ -1544,6 +1649,16 @@ export class CamerasPage implements Page {
     this.camConfigs.clear();
     for (const c of list) this.camConfigs.set(c.entity_id, c);
     this.render();
+    if (this.wallMode === "auto") {
+      for (const c of this.haCams()) {
+        if (!this.supportsRtc(c.entity_id)) continue;
+        if (this.isWiredEntity(c.entity_id) && this.pausedRtc[c.entity_id] !== true && !this.rtcSessions.has(c.entity_id)) {
+          this.startOneRtc(c.entity_id, 0);
+        } else if (!this.isWiredEntity(c.entity_id) && this.pausedRtc[c.entity_id] === undefined && !this.rtcSessions.has(c.entity_id)) {
+          this.applyCardStandbyUi(c.entity_id, "Veille Auto", "Batterie · 1 clic ou alerte");
+        }
+      }
+    }
   }
 
   private disconnectCamSse(): void {
@@ -1651,22 +1766,9 @@ export class CamerasPage implements Page {
         const keep = cfg?.power_mode === "always_on" || c.wired === true;
         this.pausedRtc[c.entity_id] = !keep;
         if (!keep) {
+          this.freezePosterFromVideo(c.entity_id);
           this.stopRtc(c.entity_id);
-          const card = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(c.entity_id)}"]`);
-          const v = card?.querySelector<HTMLVideoElement>("video");
-          const img = card?.querySelector<HTMLImageElement>("img[data-snap]");
-          const wk = card?.querySelector<HTMLElement>("[data-rtc-wake]");
-          const chip = card?.querySelector<HTMLElement>("[data-cam-chip]");
-          const qual = card?.querySelector<HTMLElement>("[data-rtc-qual]");
-          const st = card?.querySelector<HTMLElement>("[data-rtc-status]");
-          const btn = card?.querySelector<HTMLButtonElement>(`[data-rtc-toggle="${CSS.escape(c.entity_id)}"]`);
-          if (wk) wk.hidden = true;
-          if (v) v.hidden = true;
-          if (img) img.hidden = false;
-          if (chip) chip.className = "cam-chip snap";
-          if (qual) qual.textContent = "Veille Auto";
-          if (st) st.textContent = "Auto · réveil sur alerte";
-          if (btn) btn.textContent = "Direct";
+          this.applyCardStandbyUi(c.entity_id, "Veille Auto", "Batterie · 1 clic ou alerte");
         }
       }
     }
@@ -1679,6 +1781,45 @@ export class CamerasPage implements Page {
     const wallBtn = t.closest<HTMLButtonElement>("[data-wall]");
     if (wallBtn) {
       this.setWallMode(wallBtn.dataset.wall as "live" | "auto" | "pause");
+      return;
+    }
+    const pwrBtn = t.closest<HTMLButtonElement>("[data-toggle-power]");
+    if (pwrBtn) {
+      e.stopPropagation();
+      const eid = pwrBtn.dataset.togglePower!;
+      const nextPm = pwrBtn.dataset.pwrState === "always_on" ? "battery_pir" : "always_on";
+      const curCfg = this.camConfigs.get(eid);
+      pwrBtn.disabled = true;
+      const r = await send<CameraConfig>("POST", homeApi(S.homeId, `/ha/camera/${encodeURIComponent(eid)}/toggle-ai`), {
+        enabled: curCfg ? curCfg.enabled : true,
+        power_mode: nextPm,
+      });
+      pwrBtn.disabled = false;
+      if (r.ok && r.data) {
+        this.camConfigs.set(eid, r.data);
+        const card = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(eid)}"]`);
+        const resEl = card?.querySelector<HTMLElement>("[data-ai-res]");
+        if (nextPm === "always_on") {
+          this.pausedRtc[eid] = false;
+          if (this.wallMode !== "pause" && !this.rtcSessions.has(eid)) this.startOneRtc(eid, 0);
+          if (resEl) {
+            resEl.hidden = false;
+            const otherOutdoor = this.isBlinkMse(eid) && this.haCams().some((x) =>
+              x.entity_id !== eid && this.isBlinkMse(x.entity_id) && x.wired !== true && this.camConfigs.get(x.entity_id)?.power_mode === "always_on"
+            );
+            resEl.textContent = otherOutdoor
+              ? "Secteur 24h activé ✓ (Sync Module Blink : 1 extérieure continue fiable à la fois)"
+              : "Secteur 24h activé — pré-roll 30 s & direct instantané ✓";
+            window.setTimeout(() => { resEl.hidden = true; }, 4200);
+          }
+        } else if (this.wallMode === "auto") {
+          this.freezePosterFromVideo(eid);
+          this.stopRtc(eid);
+          this.pausedRtc[eid] = true;
+          this.applyCardStandbyUi(eid, "Veille Auto", "Batterie · 1 clic ou alerte");
+        }
+        this.render();
+      }
       return;
     }
     const aiBtn = t.closest<HTMLButtonElement>("[data-toggle-ai]");
@@ -1808,7 +1949,7 @@ export class CamerasPage implements Page {
       this.studio?.toggleFullscreen(true);
       return;
     }
-    const openEl = t.closest<HTMLElement>("[data-open-cam]");
+    const openEl = t.closest("[data-rtc-toggle],[data-open-fs],[data-toggle-ai],[data-toggle-power]") ? null : t.closest<HTMLElement>("[data-open-cam]");
     if (openEl) {
       const eid = openEl.dataset.openCam!;
       this.openStudio(eid, { tab: "live", eventId: null, push: true });
@@ -1874,38 +2015,34 @@ export class CamerasPage implements Page {
     if (pin) return this.pt?.arm(pin.dataset.place!);
     const rtcBtn = t.closest<HTMLButtonElement>("[data-rtc-toggle]");
     if (rtcBtn) {
+      e.stopPropagation();
       const eid = rtcBtn.dataset.rtcToggle!;
-      const nowPaused = !(this.allPaused || this.pausedRtc[eid]);
+      const wasActive = this.rtcSessions.has(eid);
+      const nowPaused = wasActive;
       this.pausedRtc[eid] = nowPaused;
       if (!nowPaused && this.allPaused) {
-        this.allPaused = false;
+        this.wallMode = "auto";
+        localStorage.setItem("dari_cams_wall_mode", "auto");
         localStorage.setItem("dari_cams_all_paused", "0");
-        // Keep other cameras paused when waking only one
         for (const c of this.haCams()) {
           if (c.entity_id !== eid && this.pausedRtc[c.entity_id] === undefined) this.pausedRtc[c.entity_id] = true;
         }
-        this.render();
       }
-      rtcBtn.textContent = nowPaused ? "Direct" : "Pause";
       const card = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(eid)}"]`);
-      const st = card?.querySelector<HTMLElement>("[data-rtc-status]");
+      const footBtn = card?.querySelector<HTMLButtonElement>(`figcaption [data-rtc-toggle="${CSS.escape(eid)}"]`);
+      if (footBtn) footBtn.textContent = nowPaused ? "Direct" : "Pause";
       if (nowPaused) {
+        this.freezePosterFromVideo(eid);
         this.stopRtc(eid);
-        const v = card?.querySelector<HTMLVideoElement>("video");
-        const img = card?.querySelector<HTMLImageElement>("img");
-        const wk = card?.querySelector<HTMLElement>("[data-rtc-wake]");
-        if (wk) wk.hidden = true;
-        if (v) v.hidden = true;
-        if (img) {
-          if (img.dataset.liveMj) { delete img.dataset.liveMj; img.src = `${img.dataset.snap}?t=${Date.now()}`; }
-          img.hidden = false;
-        }
-        const chip = card?.querySelector<HTMLElement>("[data-cam-chip]");
-        const qual = card?.querySelector<HTMLElement>("[data-rtc-qual]");
-        if (chip) chip.className = "cam-chip snap";
-        if (qual) qual.textContent = "En pause";
-        if (st) st.textContent = "En pause · éco";
+        const img = card?.querySelector<HTMLImageElement>("img[data-snap]");
+        if (img && img.dataset.liveMj) { delete img.dataset.liveMj; img.src = `${img.dataset.snap}?t=${Date.now()}`; }
+        this.applyCardStandbyUi(
+          eid,
+          this.wallMode === "auto" && !this.isWiredEntity(eid) ? "Veille Auto" : "En pause",
+          this.isWiredEntity(eid) ? "Pause affichage · pré-roll 30 s actif" : "En pause · batterie préservée",
+        );
       } else {
+        this.releaseBatteryBlinkSiblings(eid);
         this.startOneRtc(eid);
       }
       return;
