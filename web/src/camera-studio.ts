@@ -5,6 +5,7 @@
    - Tab 4: Événements 3 mois (pre-filtered to this camera) */
 import { getJSON, homeApi, send } from "./api";
 import { activeHa, canManage, loadNotifs, S } from "./store";
+import type { StreamQuality } from "./mse-player";
 import type { NotificationItem, NotificationsResponse } from "./types";
 import { esc, ic, say } from "./ui";
 
@@ -165,6 +166,9 @@ export class CameraStudio {
   private onConfigSaved?: (cfg: CameraConfig) => void;
   private onTabChange?: (tab: StudioTab) => void;
   private onReplayChange?: (eventId: number | null) => void;
+  private quality: StreamQuality = "hd";
+  private onQualityChange?: (q: StreamQuality) => void;
+  private evFilter: "all" | "person" | "animal" | "vehicle" | "photo" = "all";
 
   constructor(
     private host: HTMLElement,
@@ -180,6 +184,8 @@ export class CameraStudio {
       brand?: string | null;
       initialTab?: StudioTab;
       initialEventId?: number | null;
+      quality?: StreamQuality;
+      onQualityChange?: (q: StreamQuality) => void;
       onBack?: () => void;
       onEventCreated?: () => void;
       onConfigSaved?: (cfg: CameraConfig) => void;
@@ -193,6 +199,8 @@ export class CameraStudio {
     this.brand = opts?.brand || "";
     if (opts?.initialTab) this.tab = opts.initialTab;
     if (opts?.initialEventId != null) this.pendingReplayId = opts.initialEventId;
+    if (opts?.quality) this.quality = opts.quality;
+    this.onQualityChange = opts?.onQualityChange;
     this.onBack = opts?.onBack;
     this.onEventCreated = opts?.onEventCreated;
     this.onConfigSaved = opts?.onConfigSaved;
@@ -324,10 +332,16 @@ export class CameraStudio {
     }
   }
 
+  public setQuality(q: StreamQuality): void {
+    this.quality = q;
+    const qb = this.host.querySelector<HTMLElement>('[data-st="qual-btn"]');
+    if (qb) qb.textContent = q === "eco" ? "360p Éco" : q === "sd" ? "480p" : "HD 720p";
+    this.host.querySelectorAll<HTMLButtonElement>("[data-sq]").forEach((b) =>
+      b.setAttribute("aria-pressed", String(b.dataset.sq === q))
+    );
+  }
+
   public enterReplay(it: NotificationItem, forceMode?: "video" | "image", silent = false): void {
-    if (this.tab === "triggers" || this.tab === "events") {
-      this.setTab("live", true);
-    }
     this.replayItem = it;
     const layer = this.host.querySelector<HTMLElement>('[data-st="replay-layer"]');
     if (!layer) return;
@@ -377,6 +391,8 @@ export class CameraStudio {
       }, { once: true });
     }
     this.renderTimeline();
+    this.renderUnderEvents();
+    if (this.tab === "events") this.renderPanel();
     if (!silent) this.onReplayChange?.(it.id);
   }
 
@@ -392,6 +408,8 @@ export class CameraStudio {
       layer.innerHTML = "";
     }
     this.renderTimeline();
+    this.renderUnderEvents();
+    if (this.tab === "events") this.renderPanel();
     if (had && !silent) this.onReplayChange?.(null);
   }
 
@@ -627,7 +645,8 @@ export class CameraStudio {
         const hit = this.events.find((x) => x.id === this.pendingReplayId);
         if (hit) { this.pendingReplayId = null; this.enterReplay(hit, undefined, true); }
       }
-      if (this.tab === "events") this.renderPanel();
+      this.renderUnderEvents();
+      if (this.tab === "events" || this.tab === "live") this.renderPanel();
     }
   }
 
@@ -635,71 +654,83 @@ export class CameraStudio {
     this.host.innerHTML = `
       <div class="zone cs-wrap">
         <div class="cs-top">
-          <div>
-            <div class="cs-hd-l">
-              <button type="button" class="cs-back" data-stact="back">${ic("chevL", 14)}<span>Vue d’ensemble</span></button>
-              <div>
-                <h2 class="cs-h2">${esc(this.name)}</h2>
-                <small class="cs-sub" data-st="live-status">${!this.camOnline ? `${esc(this.brand || "Caméra")} · hors ligne` : this.blinkLive ? `${esc(this.brand || "Blink")} · connexion vidéo directe…` : this.snapshotMode ? `${esc(this.brand || "Snapshot")} · photo HD + IA locale` : "Connexion WebRTC…"}</small>
+          <div class="cs-hd-l">
+            <button type="button" class="cs-back" data-stact="back">${ic("chevL", 14)}<span>Vue d’ensemble</span></button>
+            <div>
+              <h2 class="cs-h2">${esc(this.name)}</h2>
+              <small class="cs-sub" data-st="live-status">${!this.camOnline ? `${esc(this.brand || "Caméra")} · hors ligne` : this.blinkLive ? `${esc(this.brand || "Blink")} · connexion vidéo directe…` : this.snapshotMode ? `${esc(this.brand || "Snapshot")} · photo HD + IA locale` : "Connexion WebRTC…"}</small>
+            </div>
+          </div>
+          ${this.blinkLive ? `<div class="seg sm" data-st="qseg" title="Qualité vidéo Blink (fluidité / bande passante)">
+            <button type="button" data-sq="hd" aria-pressed="${this.quality === "hd"}">HD 720p</button>
+            <button type="button" data-sq="sd" aria-pressed="${this.quality === "sd"}">480p</button>
+            <button type="button" data-sq="eco" aria-pressed="${this.quality === "eco"}">360p Éco</button>
+          </div>` : ""}
+        </div>
+
+        <div class="cs-split">
+          <div class="cs-left" data-st="stage-wrap">
+            <div class="cs-stage-wrap">
+              <div class="cs-viewport" data-st="viewport">
+                <div class="cs-panzoom" data-st="panzoom">
+                  <div class="cs-vslot" data-st="video-slot"></div>
+                  <div class="cs-zlayer" data-st="zlayer"></div>
+                </div>
+                <div class="cs-replay-layer" data-st="replay-layer" hidden></div>
+                <svg width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true">
+                  <defs>
+                    <filter id="dari-sharp-soft"><feConvolveMatrix order="3" kernelMatrix="0 -0.35 0 -0.35 2.4 -0.35 0 -0.35 0" preserveAlpha="true"/></filter>
+                    <filter id="dari-sharp-max"><feConvolveMatrix order="3" kernelMatrix="0 -0.7 0 -0.7 3.8 -0.7 0 -0.7 0" preserveAlpha="true"/></filter>
+                  </defs>
+                </svg>
+                <div class="cs-hud-top">
+                  <span style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    <span class="cs-pill-live" data-st="zoom-readout">1.0×</span>
+                    <span class="cs-pill-live" data-st="qual-readout" hidden></span>
+                    <span class="cs-pill-live cs-pill-ai" data-st="ai-readout" hidden></span>
+                  </span>
+                  <span class="cs-hud-hint" data-st="hud-hint">Molette : zoom · glisser : déplacer</span>
+                </div>
+                <div class="cs-hud-bar">
+                  <button type="button" class="cs-hbtn" data-stact="zout" title="Dézoomer">−</button>
+                  <button type="button" class="cs-hbtn" data-stact="zreset" title="Réinitialiser le zoom">1×</button>
+                  <button type="button" class="cs-hbtn" data-stact="zin" title="Zoomer">+</button>
+                  <span class="cs-hsep"></span>
+                  <button type="button" class="cs-hbtn" data-stact="toggle-zones" title="Afficher/masquer les zones">Zones</button>
+                  <button type="button" class="cs-hbtn" data-stact="clarity" data-st="clarity-btn" title="Clarté adaptative (jour / nuit IR)">Auto · Jour</button>
+                  ${this.snapshotMode
+                    ? `<button type="button" class="cs-hbtn" data-stact="snap-hd" data-st="photo-btn" title="Archiver une photo HD dans l’historique Dari">Photo</button>
+                       <button type="button" class="cs-hbtn" data-stact="blink-snap" data-st="bsnap-btn" title="Photo fraîche + analyse IA locale">↻ IA</button>
+                       <button type="button" class="cs-hbtn" data-stact="blink-rec" data-st="brec-btn" title="Enregistrer un clip vidéo Blink">● Clip</button>`
+                    : `<button type="button" class="cs-hbtn" data-stact="snap-hd" data-st="photo-btn" title="Capturer et archiver la photo HD dans l’historique (avec cadre IA si détection)">Photo</button>
+                       <button type="button" class="cs-hbtn" data-stact="mute" data-st="mute-btn" title="Son">Muet</button>
+                       <button type="button" class="cs-hbtn" data-stact="pause" data-st="pause-btn">Pause</button>
+                       ${this.blinkLive ? `<span class="cs-hsep"></span>
+                       <button type="button" class="cs-hbtn cs-hbtn-green" data-stact="dash-clip" data-st="dash-btn" title="Dashcam : archiver les 15 dernières secondes (+faststart) dans l’historique">● −15 s</button>
+                       <button type="button" class="cs-hbtn" data-stact="cycle-qual" data-st="qual-btn" title="Changer la qualité (HD / 480p / 360p Éco)">${this.quality === "eco" ? "360p Éco" : this.quality === "sd" ? "480p" : "HD 720p"}</button>` : ""}`}
+                  <button type="button" class="cs-hbtn" data-stact="fs" title="Plein écran">⛶</button>
+                </div>
               </div>
             </div>
+            <div class="cs-tl" data-st="timeline"></div>
+            <div class="cs-under-evs" data-st="under-evs"></div>
           </div>
-          <div class="seg sm" data-st="tabs">
-            <button type="button" data-stab="live" aria-pressed="true">${this.snapshotMode && !this.blinkLive ? "Aperçu & Zoom" : "Direct & Zoom"}</button>
-            <button type="button" data-stab="zones" aria-pressed="false">Zones d’alerte</button>
-            <button type="button" data-stab="triggers" aria-pressed="false">Triggers & Alertes</button>
-            <button type="button" data-stab="events" aria-pressed="false">Événements (3 mois)</button>
-          </div>
-        </div>
 
-        <div class="cs-stage-wrap" data-st="stage-wrap">
-          <div class="cs-viewport" data-st="viewport">
-            <div class="cs-panzoom" data-st="panzoom">
-              <div class="cs-vslot" data-st="video-slot"></div>
-              <div class="cs-zlayer" data-st="zlayer"></div>
+          <aside class="cs-right">
+            <div class="seg sm cs-rtabs" data-st="tabs">
+              <button type="button" data-stab="live" aria-pressed="true">Aperçu</button>
+              <button type="button" data-stab="zones" aria-pressed="false">Zones</button>
+              <button type="button" data-stab="triggers" aria-pressed="false">Triggers</button>
+              <button type="button" data-stab="events" aria-pressed="false">Événements</button>
             </div>
-            <div class="cs-replay-layer" data-st="replay-layer" hidden></div>
-            <svg width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true">
-              <defs>
-                <filter id="dari-sharp-soft"><feConvolveMatrix order="3" kernelMatrix="0 -0.35 0 -0.35 2.4 -0.35 0 -0.35 0" preserveAlpha="true"/></filter>
-                <filter id="dari-sharp-max"><feConvolveMatrix order="3" kernelMatrix="0 -0.7 0 -0.7 3.8 -0.7 0 -0.7 0" preserveAlpha="true"/></filter>
-              </defs>
-            </svg>
-            <div class="cs-hud-top">
-              <span style="display:flex;align-items:center;gap:6px">
-                <span class="cs-pill-live" data-st="zoom-readout">1.0×</span>
-                <span class="cs-pill-live" data-st="qual-readout" hidden></span>
-                <span class="cs-pill-live cs-pill-ai" data-st="ai-readout" hidden></span>
-              </span>
-              <span class="cs-hud-hint" data-st="hud-hint">Molette pour zoomer · glisser pour déplacer</span>
-            </div>
-            <div class="cs-hud-bar">
-              <button type="button" class="cs-hbtn" data-stact="zout" title="Dézoomer">−</button>
-              <button type="button" class="cs-hbtn" data-stact="zreset" title="Réinitialiser le zoom">1×</button>
-              <button type="button" class="cs-hbtn" data-stact="zin" title="Zoomer">+</button>
-              <span class="cs-hsep"></span>
-              <button type="button" class="cs-hbtn" data-stact="toggle-zones" title="Afficher/masquer les zones">Zones</button>
-              <button type="button" class="cs-hbtn" data-stact="clarity" data-st="clarity-btn" title="Qualité adaptative auto (jour / nuit IR / zoom / plein écran) · 0 % batterie">Image: Auto</button>
-              ${this.snapshotMode
-                ? `<button type="button" class="cs-hbtn" data-stact="blink-snap" data-st="bsnap-btn" title="Prendre une photo et analyser avec l’IA locale YOLOX-s">↻ Photo + IA</button>
-                   <button type="button" class="cs-hbtn" data-stact="blink-rec" data-st="brec-btn" title="Enregistrer un clip vidéo Blink dans l’historique">● Clip</button>`
-                : `<button type="button" class="cs-hbtn" data-stact="snap-hd" title="Capturer une image HD du direct">Photo HD</button>
-                   <button type="button" class="cs-hbtn" data-stact="mute" data-st="mute-btn" title="Son">Muet</button>
-                   <button type="button" class="cs-hbtn" data-stact="pause" data-st="pause-btn">Pause</button>
-                   ${this.blinkLive ? `<span class="cs-hsep"></span>
-                   <button type="button" class="cs-hbtn cs-hbtn-green" data-stact="dash-clip" data-st="dash-btn" title="Dashcam : archiver immédiatement les 15 dernières secondes + photo encadrée verte">● −15 s</button>
-                   <button type="button" class="cs-hbtn" data-stact="blink-snap" data-st="bsnap-btn" title="Photo fraîche + analyse IA locale YOLOX-s">↻ IA</button>` : ""}`}
-              <button type="button" class="cs-hbtn" data-stact="fs" title="Plein écran">⛶</button>
-            </div>
-          </div>
-          <div class="cs-tl" data-st="timeline"></div>
+            <div class="cs-panel" data-st="panel"></div>
+          </aside>
         </div>
-
-        <div class="cs-panel" data-st="panel"></div>
       </div>`;
     if (this.snapshotMode) this.mountSnapshotImg();
     this.applyTransform();
     this.renderTimeline();
+    this.renderUnderEvents();
     this.renderPanel();
   }
 
@@ -923,8 +954,8 @@ export class CameraStudio {
     const hint = this.host.querySelector<HTMLElement>('[data-st="hud-hint"]');
     if (!panel) return;
 
-    // Keep live video visible on Live & Zones tabs, compact/hidden on Triggers & Events so video stays alive without re-negotiating WebRTC!
-    if (stageWrap) stageWrap.hidden = this.tab === "triggers" || this.tab === "events";
+    // Split cockpit: ALWAYS keep the live/replay video mounted & visible on the left across all tabs!
+    if (stageWrap) stageWrap.hidden = false;
     if (hint) {
       hint.textContent = this.tab === "zones"
         ? "Cliquez et glissez sur l’image pour tracer une zone d’alerte"
@@ -934,13 +965,55 @@ export class CameraStudio {
     this.applyTransform();
 
     if (this.tab === "live") {
-      const zCnt = (this.cfg?.zones ?? []).filter((z) => z.active).length;
-      const trigState = this.cfg ? (this.cfg.enabled ? "Actifs" : "En pause") : "…";
-      panel.innerHTML = `<div class="cs-info-row">
-        <div class="cs-mini-card"><span class="cap">Zoom & Pan</span><b>Numérique 1× → 4×</b><small>Capture HD locale instantanée (PNG) · zéro latence</small></div>
-        <div class="cs-mini-card"><span class="cap">Zones actives</span><b>${zCnt} zone${zCnt > 1 ? "s" : ""}</b><small>Cliquez sur « Zones d’alerte » pour dessiner sur l’image</small></div>
-        <div class="cs-mini-card"><span class="cap">Triggers IA</span><b>${trigState}</b><small>${this.cfg?.schedule_enabled ? `Plage ${esc(this.cfg.schedule_start)} → ${esc(this.cfg.schedule_end)}` : "Actifs 24h/24"} · cooldown ${this.cfg?.cooldown_sec ?? 30} s</small></div>
+      const c = this.cfg;
+      const edit = canManage();
+      const incCnt = (c?.zones ?? []).filter((z) => z.active && z.mode !== "exclude").length;
+      const excCnt = (c?.zones ?? []).filter((z) => z.active && z.mode === "exclude").length;
+      const qChip = (key: string, label: string, on: boolean, hint: string) =>
+        `<button type="button" class="cs-qchip${on ? " on" : ""}" data-qtog="${key}" title="${esc(hint)}"${edit ? "" : " disabled"}><i></i>${esc(label)}</button>`;
+      const schedTxt = c?.schedule_enabled
+        ? (c.schedule_windows?.length ? `${c.schedule_windows.length} plages` : `${c.schedule_start} → ${c.schedule_end}`)
+        : "24h/24";
+      panel.innerHTML = `<div class="cs-insp-stack">
+        <div class="cs-mini-card">
+          <div class="cs-card-hd">
+            <span class="cap">Ce qui déclenche l’IA</span>
+            <button type="button" class="cs-link-btn" data-stab="triggers">Réglages fins →</button>
+          </div>
+          ${c ? `
+            <div class="cs-qchips">
+              ${qChip("enabled", c.enabled ? "Détection ON" : "Détection OFF", c.enabled, "Activer/couper les alertes IA de cette caméra")}
+              ${qChip("notify_person", "Personne", c.notify_person, "Alerter quand une personne bouge")}
+              ${qChip("notify_animal", "Animal", c.notify_animal !== false, "Chiens, chats, oiseaux en mouvement")}
+              ${qChip("notify_vehicle", "Véhicule", c.notify_vehicle !== false, "Voitures, vélos, motos en mouvement")}
+              ${qChip("notify_motion", "Mouvement", c.notify_motion, "Mouvement natif PIR caméra")}
+              ${qChip("show_bbox", "Cadre vert", c.show_bbox !== false, "Encadrer en vert #22c55e l’objet détecté")}
+            </div>
+            <small class="cs-kv-line">Seuil <b>${c.min_confidence ?? 48} %</b> · ${esc(schedTxt)} · cooldown <b>${c.cooldown_sec} s</b> · clip <b>−${c.pre_roll_sec ?? 10}s/+${c.post_roll_sec ?? 5}s</b></small>
+            <small class="cs-kv-line" data-st="qtog-msg" hidden></small>
+          ` : `<small>Chargement des triggers…</small>`}
+        </div>
         ${this.renderFrigateCard(true)}
+        <div class="cs-mini-card">
+          <div class="cs-card-hd">
+            <span class="cap">Zones & Masques IA</span>
+            <button type="button" class="cs-link-btn" data-stab="zones">Dessiner →</button>
+          </div>
+          <b>${incCnt} zone${incCnt > 1 ? "s" : ""} d’alerte · ${excCnt} masque${excCnt > 1 ? "s" : ""}</b>
+          <small>Tracez une zone d’alerte ou un masque d’exclusion directement sur la vidéo à gauche (ancrage bas-centre Frigate).</small>
+        </div>
+        <div class="cs-mini-card">
+          <div class="cs-card-hd">
+            <span class="cap">Actions rapides</span>
+            <span class="cap">${this.events.length} capture${this.events.length > 1 ? "s" : ""}</span>
+          </div>
+          <div class="cs-qacts">
+            ${edit ? `<button type="button" class="btn sm" data-stact="snap-hd">Photo → Historique</button>` : ""}
+            ${edit && this.blinkLive ? `<button type="button" class="btn sm on-green" data-stact="dash-clip">● Clip −15 s</button>` : ""}
+            ${edit ? `<button type="button" class="btn sm" data-stact="blink-snap">↻ Scan IA</button>` : ""}
+          </div>
+          <small>Les photos et clips sont archivés 90 jours dans l’historique Dari (téléchargeables depuis le replay).</small>
+        </div>
       </div>`;
       return;
     }
@@ -1088,21 +1161,39 @@ export class CameraStudio {
       return;
     }
 
-    // Tab 4: Events strictly filtered to THIS camera
-    if (!this.events.length) {
-      panel.innerHTML = `<div class="empty-big">${ic("cam", 18)}<span>Aucun événement IA enregistré pour ${esc(this.name)} sur les 90 derniers jours.</span></div>`;
-      return;
-    }
-    panel.innerHTML = `<div class="ca-ev-grid">${this.events.map((it) => {
-      const hhmm = new Date(it.ts * 1000).toLocaleString("fr-FR", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
-      const imgUrl = it.has_image ? `${homeApi(S.homeId, `/notifications/${it.id}/image`)}?v=${it.ts}` : "";
-      const vtag = it.has_video ? `<span class="sentry-vtag">▶ Vidéo</span>` : "";
-      return `<button type="button" class="sentry-card" data-tl-ev="${it.id}">
-        ${imgUrl ? `<img src="${esc(imgUrl)}" alt="" loading="lazy" />` : `<div class="sentry-ph">${ic("cam", 22)}</div>`}
-        <span class="sentry-badge${it.severity === "alert" ? " alr" : ""}">${esc(it.title)}</span>${vtag}
-        <div class="sentry-meta"><b>${esc(it.detail.split("·")[0].trim())}</b><span>${esc(hhmm)}</span></div>
-      </button>`;
-    }).join("")}</div>`;
+    // Tab 4: Events strictly filtered to THIS camera (plays inline on the LEFT without leaving the list!)
+    const fold = (x: string) => x.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+    const list = this.events.filter((it) => {
+      if (this.evFilter === "all") return true;
+      const hay = fold(`${it.title} ${it.detail}`);
+      if (this.evFilter === "person") return hay.includes("personne");
+      if (this.evFilter === "animal") return /animal|chien|chat|oiseau/.test(hay);
+      if (this.evFilter === "vehicle") return /vehicule|voiture|velo|moto|camion|bus/.test(hay);
+      if (this.evFilter === "photo") return !it.has_video && Boolean(it.has_image);
+      return true;
+    });
+    const pills: Array<[typeof this.evFilter, string]> = [
+      ["all", `Tous (${this.events.length})`],
+      ["person", "Personne"],
+      ["animal", "Animal"],
+      ["vehicle", "Véhicule"],
+      ["photo", "Photos"],
+    ];
+    panel.innerHTML = `<div class="cs-ev-filt">${pills.map(([k, lb]) =>
+      `<button type="button" class="dm-pill${this.evFilter === k ? " on" : ""}" data-sevf="${k}">${esc(lb)}</button>`
+    ).join("")}</div>` + (list.length
+      ? `<div class="cs-ev-list">${list.map((it) => {
+          const hhmm = new Date(it.ts * 1000).toLocaleString("fr-FR", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+          const imgUrl = it.has_image ? `${homeApi(S.homeId, `/notifications/${it.id}/image`)}?v=${it.ts}` : "";
+          const on = this.replayItem?.id === it.id;
+          const vtag = it.has_video ? `<span class="sentry-vtag">▶ Vidéo</span>` : `<span class="sentry-vtag">Photo</span>`;
+          return `<button type="button" class="sentry-card${on ? " is-playing" : ""}" data-tl-ev="${it.id}">
+            ${imgUrl ? `<img src="${esc(imgUrl)}" alt="" loading="lazy" />` : `<div class="sentry-ph">${ic("cam", 20)}</div>`}
+            <span class="sentry-badge${it.severity === "alert" ? " alr" : ""}">${esc(it.title)}</span>${vtag}
+            <div class="sentry-meta"><b>${esc(it.detail)}</b><span>${esc(hhmm)}</span></div>
+          </button>`;
+        }).join("")}</div>`
+      : `<div class="empty-big">${ic("cam", 18)}<span>Aucun événement${this.evFilter !== "all" ? " pour ce filtre" : ` pour ${esc(this.name)}`} — cliquez sur « Photo » ou « ● −15 s » pour archiver une capture.</span></div>`);
   }
 
   private async saveConfig(): Promise<void> {
@@ -1224,19 +1315,73 @@ export class CameraStudio {
     badge.hidden = false;
   }
 
-  private captureHdFrame(): void {
+  private renderUnderEvents(): void {
+    const box = this.host.querySelector<HTMLElement>('[data-st="under-evs"]');
+    if (!box) return;
+    const rec = this.events.slice(0, 8);
+    const tabBtn = this.host.querySelector<HTMLButtonElement>('[data-stab="events"]');
+    if (tabBtn) tabBtn.textContent = this.events.length ? `Événements (${this.events.length})` : "Événements";
+    if (!rec.length) {
+      box.innerHTML = `<div class="cs-ue-hd"><span class="cap">Événements · ${esc(this.name)}</span><small class="cs-ue-empty">Aucune capture récente · utilisez Photo ou ● −15 s</small></div>`;
+      return;
+    }
+    box.innerHTML = `
+      <div class="cs-ue-hd">
+        <span class="cap">Dernières captures · ${esc(this.name)} (${this.events.length})</span>
+        ${this.events.length > 4 ? `<button type="button" class="cs-link-btn" data-stab="events">Tout voir →</button>` : ""}
+      </div>
+      <div class="cs-ue-strip">${rec.map((it) => {
+        const hh = new Date(it.ts * 1000).toLocaleString("fr-FR", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+        const imgUrl = it.has_image ? `${homeApi(S.homeId, `/notifications/${it.id}/image`)}?v=${it.ts}` : "";
+        const on = this.replayItem?.id === it.id;
+        return `<button type="button" class="cs-ue-card${on ? " is-playing" : ""}" data-tl-ev="${it.id}" title="${esc(it.title)} · ${esc(it.detail)}">
+          ${imgUrl ? `<img src="${esc(imgUrl)}" alt="" loading="lazy" />` : `<div class="sentry-ph">${ic("cam", 16)}</div>`}
+          <span class="cs-ue-tag">${it.has_video ? "▶ " : ""}${esc(it.title)}</span>
+          <small>${esc(hh)}</small>
+        </button>`;
+      }).join("")}</div>`;
+  }
+
+  /** Capture live HD frame directly into Dari's 90-day Event History (with local YOLOX-s green boxes!). */
+  private async captureHdFrame(): Promise<void> {
+    const btn = this.host.querySelector<HTMLButtonElement>('[data-st="photo-btn"]');
+    if (btn) { btn.disabled = true; btn.textContent = "Enreg…"; }
+    this.setLiveStatus("Archivage photo HD dans l’historique…");
+    let blob: Blob | null = null;
     const v = this.getVideoEl();
-    if (!v || !v.videoWidth) return;
-    const c = document.createElement("canvas");
-    c.width = v.videoWidth;
-    c.height = v.videoHeight;
-    const ctx = c.getContext("2d");
-    if (!ctx) return;
-    ctx.drawImage(v, 0, 0, c.width, c.height);
-    const a = document.createElement("a");
-    a.href = c.toDataURL("image/png");
-    a.download = `dari-${this.entityId.replace(/[^a-z0-9_-]/gi, "_")}-${Date.now()}.png`;
-    a.click();
+    if (v && v.videoWidth > 0 && v.videoHeight > 0) {
+      try {
+        const c = document.createElement("canvas");
+        c.width = v.videoWidth;
+        c.height = v.videoHeight;
+        const ctx = c.getContext("2d");
+        if (ctx) {
+          ctx.drawImage(v, 0, 0, c.width, c.height);
+          blob = await new Promise<Blob | null>((res) => c.toBlob(res, "image/jpeg", 0.92));
+        }
+      } catch { blob = null; }
+    }
+    try {
+      const resp = await fetch(homeApi(S.homeId, `/ha/camera/${encodeURIComponent(this.entityId)}/save-photo`), {
+        method: "POST",
+        headers: blob ? { "Content-Type": "image/jpeg" } : {},
+        body: blob ?? undefined,
+      });
+      const data = await resp.json().catch(() => ({})) as { ok?: boolean; title?: string; error?: string; detections?: number };
+      if (resp.ok && data.ok) {
+        const extra = data.detections ? ` · ${data.detections} objet${data.detections > 1 ? "s" : ""} IA` : "";
+        this.setLiveStatus(`${data.title || "Photo"} archivée dans l’historique${extra} ✓`);
+        void loadNotifs();
+        void this.loadCamEvents();
+        this.onEventCreated?.();
+      } else {
+        this.setLiveStatus(data.error || "Impossible d’archiver la photo");
+      }
+    } catch {
+      this.setLiveStatus("Erreur réseau lors de l’archivage photo");
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "Photo"; }
+    }
   }
 
   private onClick = (e: Event) => {
@@ -1251,6 +1396,39 @@ export class CameraStudio {
     const rm = t.closest<HTMLButtonElement>("[data-rmode]");
     if (rm && this.replayItem) {
       this.enterReplay(this.replayItem, rm.dataset.rmode === "image" ? "image" : "video", true);
+      return;
+    }
+    const sq = t.closest<HTMLButtonElement>("[data-sq]");
+    if (sq) {
+      const next = (sq.dataset.sq as StreamQuality) || "hd";
+      this.setQuality(next);
+      this.onQualityChange?.(next);
+      return;
+    }
+    const sevf = t.closest<HTMLButtonElement>("[data-sevf]");
+    if (sevf) {
+      this.evFilter = (sevf.dataset.sevf as typeof this.evFilter) || "all";
+      this.renderPanel();
+      return;
+    }
+    const qt = t.closest<HTMLButtonElement>("[data-qtog]");
+    if (qt && this.cfg && canManage()) {
+      const k = qt.dataset.qtog as keyof CameraConfig;
+      const cur = (k === "notify_animal" || k === "notify_vehicle" || k === "show_bbox")
+        ? this.cfg[k] !== false
+        : Boolean(this.cfg[k]);
+      (this.cfg as unknown as Record<string, unknown>)[k] = !cur;
+      this.renderPanel();
+      const msg = this.host.querySelector<HTMLElement>('[data-st="qtog-msg"]');
+      if (msg) { msg.hidden = false; msg.textContent = "Enregistrement…"; }
+      void send<CameraConfig>("PUT", homeApi(S.homeId, `/camera-config/${encodeURIComponent(this.entityId)}`), this.cfg).then((r) => {
+        if (r.ok && r.data) {
+          this.cfg = r.data;
+          this.onConfigSaved?.(r.data);
+          const m = this.host.querySelector<HTMLElement>('[data-st="qtog-msg"]');
+          if (m) { m.hidden = false; m.textContent = "Synchronisé ✓"; window.setTimeout(() => { m.hidden = true; }, 1800); }
+        }
+      });
       return;
     }
     const zdel = t.closest<HTMLButtonElement>("[data-zdel]");
@@ -1357,7 +1535,12 @@ export class CameraStudio {
       localStorage.setItem("dari_cam_clarity", this.clarity);
       this.applyClarity();
     }
-    else if (act === "snap-hd") this.captureHdFrame();
+    else if (act === "snap-hd") void this.captureHdFrame();
+    else if (act === "cycle-qual") {
+      const next: StreamQuality = this.quality === "hd" ? "sd" : this.quality === "sd" ? "eco" : "hd";
+      this.setQuality(next);
+      this.onQualityChange?.(next);
+    }
     else if (act === "mute") {
       const v = this.getVideoEl();
       const b = this.host.querySelector<HTMLElement>('[data-st="mute-btn"]');

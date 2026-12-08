@@ -42,7 +42,7 @@ LINGER_WIRED_SEC = 45.0
 MAX_CONTINUOUS_SEC = 1800.0
 PREROLL_SECONDS = 30.0
 PREROLL_MAX_BYTES = 4_800_000  # ~4.8 MB = ~30s+ of 720p Blink H.264 @ 100-140 KB/s
-STAGGER_GAP_SEC = 2.0
+STAGGER_GAP_SEC = 1.0
 
 _HUBS: dict[str, "BlinkCameraHub"] = {}
 _WARM_TARGETS: set[str] = set()
@@ -167,12 +167,40 @@ class BlinkCameraHub:
             self._empty_since = None
             self._ensure_running()
 
+    def _latest_idr_seed(self) -> list[bytes]:
+        """Return PAT/PMT + MPEG-TS chunks starting right at the latest H.264 SPS/IDR keyframe
+        of the current IMMIS session so go2rtc/MSE emits video+audio on packet 1 (< 80 ms!)."""
+        if not self._preroll:
+            return list(self._pat_pmt[:2]) + list(self._fast_ring)
+        cur_sid = self._session_seq
+        items = [it for it in self._preroll if it[1] == cur_sid]
+        if not items:
+            return list(self._pat_pmt[:2])
+        # Find most recent keyframe with >= 14 KB trailing data (or earlier keyframe if right on boundary)
+        acc = 0
+        kf_idx = None
+        fallback_kf = None
+        for i in range(len(items) - 1, -1, -1):
+            acc += len(items[i][3])
+            if items[i][2]:
+                if fallback_kf is None:
+                    fallback_kf = i
+                if acc >= 14_000:
+                    kf_idx = i
+                    break
+            if acc > 420_000:
+                break
+        pick = kf_idx if kf_idx is not None else fallback_kf
+        hdr = list((self._session_pat_pmt.get(cur_sid) or self._pat_pmt)[:2])
+        if pick is not None:
+            tail = [it[3] for it in items[pick:]]
+            # Bound queue seed cleanly to <= 96 items so live edge stays < 0.8s behind
+            return hdr + tail[-96:]
+        return hdr + list(self._fast_ring)[-48:]
+
     def subscribe(self) -> asyncio.Queue[bytes | None]:
-        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=128)
-        for ch in self._pat_pmt:
-            with suppress(asyncio.QueueFull):
-                q.put_nowait(ch)
-        for ch in self._fast_ring:
+        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=160)
+        for ch in self._latest_idr_seed():
             with suppress(asyncio.QueueFull):
                 q.put_nowait(ch)
         self.subscribers.add(q)
@@ -835,7 +863,8 @@ class DariBlinkStreamView(HomeAssistantView):
                 if q.empty() and hub._last_error:
                     return web.json_response({"error": hub._last_error}, status=502)
 
-            if fmt == "ts":
+            qual = (request.query.get("q", "hd") or "hd").strip().lower()
+            if fmt == "ts" and qual not in ("sd", "eco"):
                 resp = web.StreamResponse(
                     status=200,
                     headers={"Content-Type": "video/mp2t", "Cache-Control": "no-store, no-cache, must-revalidate"},
@@ -853,7 +882,25 @@ class DariBlinkStreamView(HomeAssistantView):
                     await resp.write_eof()
                 return resp
 
-            if fmt == "mp4":
+            if fmt == "ts" and qual in ("sd", "eco"):
+                ctype = "video/mp2t"
+                if qual == "eco":
+                    ff_args = [
+                        "-map", "0:v:0", "-vf", "scale=-2:360", "-r", "12",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                        "-profile:v", "baseline", "-b:v", "160k", "-maxrate", "220k", "-bufsize", "160k",
+                        "-g", "12", "-keyint_min", "12", "-an",
+                        "-f", "mpegts", "-mpegts_flags", "+resend_headers", "pipe:1",
+                    ]
+                else:
+                    ff_args = [
+                        "-map", "0:v:0", "-vf", "scale=-2:480", "-r", "18",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                        "-profile:v", "main", "-b:v", "360k", "-maxrate", "480k", "-bufsize", "360k",
+                        "-g", "18", "-keyint_min", "18", "-an",
+                        "-f", "mpegts", "-mpegts_flags", "+resend_headers", "pipe:1",
+                    ]
+            elif fmt == "mp4":
                 ctype = "video/mp4"
                 ff_args = [
                     "-map", "0:v:0", "-c:v", "copy", "-an",
@@ -869,7 +916,8 @@ class DariBlinkStreamView(HomeAssistantView):
             proc = await asyncio.create_subprocess_exec(
                 "/usr/bin/ffmpeg", "-hide_banner", "-loglevel", "error",
                 "-fflags", "+nobuffer+genpts+igndts+discardcorrupt", "-flags", "low_delay",
-                "-analyzeduration", "5000000", "-probesize", "3000000",
+                "-analyzeduration", "600000" if fmt == "ts" else "5000000",
+                "-probesize", "400000" if fmt == "ts" else "3000000",
                 "-f", "mpegts", "-i", "pipe:0", *ff_args,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             )
@@ -943,5 +991,5 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     hass.http.register_view(DariBlinkClipView())
     hass.http.register_view(DariBlinkSnapView())
     hass.http.register_view(DariBlinkStreamView())
-    _LOGGER.info("Dari Blink Live Hub v4 registered (30s pre-roll + newest-frame decode + exact trigger offset)")
+    _LOGGER.info("Dari Blink Live Hub v4.2 registered (IDR-aligned instant seed + 30s pre-roll + HD/480p/360p quality)")
     return True

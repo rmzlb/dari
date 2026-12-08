@@ -7,6 +7,7 @@
 import { homeApi } from "./api";
 
 export type MseState = "connecting" | "live" | "reconnecting" | "fallback";
+export type StreamQuality = "hd" | "sd" | "eco";
 
 export interface MseHandle {
   stop: () => void;
@@ -14,12 +15,18 @@ export interface MseHandle {
 }
 
 const CODECS = [
-  "avc1.640029", // H.264 High 4.1
-  "avc1.640028", // H.264 High 4.0 (Blink 720p)
   "avc1.64002A", // H.264 High 4.2
-  "avc1.4D401F", // H.264 Main 3.1 (Blink 720p)
+  "avc1.640029", // H.264 High 4.1 (go2rtc canonical)
+  "avc1.640028", // H.264 High 4.0 (Blink 720p)
+  "avc1.64001F", // H.264 High 3.1
+  "avc1.64001E", // H.264 High 3.0
   "avc1.4D0029", // H.264 Main 4.1
-  "avc1.42E01E", // H.264 Baseline 3.0
+  "avc1.4D401F", // H.264 Main 3.1 (Blink 720p)
+  "avc1.4D401E", // H.264 Main 3.0 (480p SD)
+  "avc1.42E01F", // H.264 Constrained Baseline 3.1
+  "avc1.42E01E", // H.264 Constrained Baseline 3.0
+  "avc1.420029",
+  "avc1.42001E", // H.264 Baseline 3.0 (480p/360p zerolatency)
   "mp4a.40.2",   // AAC-LC
 ];
 
@@ -42,6 +49,7 @@ export function startGo2rtcMse(
   video: HTMLVideoElement,
   onState: (state: MseState, detail?: string) => void,
   startDelayMs = 0,
+  quality: StreamQuality = "hd",
 ): MseHandle {
   const msInfo = getMediaSourceCtor();
   if (!msInfo) {
@@ -89,14 +97,16 @@ export function startGo2rtcMse(
     }
   };
 
-  const scheduleReconnect = (reason?: string) => {
+  const scheduleReconnect = (reason?: string, fastMs?: number) => {
     if (closed) return;
     cleanupConn(false); // Keep the last decoded video frame visible (NO flash to stale thumbnail!)
     retryCount += 1;
     // Only switch to MJPEG when browser lacks MSE; on Blink 307 Sync busy, retry gently in place
-    const backoff = !everPlayed && retryCount >= 3
-      ? Math.min(18000, 4000 * Math.min(retryCount, 5))
-      : Math.min(8000, 1400 * Math.min(retryCount, 5));
+    const backoff = fastMs != null
+      ? fastMs
+      : !everPlayed && retryCount >= 4
+      ? Math.min(14000, 3200 * Math.min(retryCount, 4))
+      : Math.min(6000, 650 * Math.min(retryCount, 5));
     onState(everPlayed ? "reconnecting" : "connecting", reason);
     retryTimer = window.setTimeout(() => {
       retryTimer = null;
@@ -166,7 +176,8 @@ export function startGo2rtcMse(
       if (closed || ms !== nextMs) return;
       if (prevUrl) URL.revokeObjectURL(prevUrl);
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
-      const wsUrl = `${proto}//${location.host}${homeApi(homeId, `/ha/camera/${encodeURIComponent(entityId)}/mse`)}`;
+      const qStr = quality !== "hd" ? `?q=${encodeURIComponent(quality)}` : "";
+      const wsUrl = `${proto}//${location.host}${homeApi(homeId, `/ha/camera/${encodeURIComponent(entityId)}/mse`)}${qStr}`;
       const sock = new WebSocket(wsUrl);
       sock.binaryType = "arraybuffer";
       ws = sock;
@@ -186,6 +197,11 @@ export function startGo2rtcMse(
           if (msg.type === "mse" && msg.value && !sb) {
             try {
               const mime = msg.value;
+              // Guard: NEVER lock onto an audio-only go2rtc offer (missing avc1) which stalls video forever!
+              if (!/avc1|hev1|hvc1|vp09|av01/i.test(mime)) {
+                scheduleReconnect("Attente image clé vidéo…", 450);
+                return;
+              }
               if (!msInfo.ctor.isTypeSupported(mime)) {
                 scheduleReconnect(`Mime non supporté: ${mime}`);
                 return;

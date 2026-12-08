@@ -4,7 +4,7 @@
 import { getJSON, homeApi, send } from "./api";
 import { CameraStudio, renderAiOverlayHtml, type CameraConfig, type StudioTab } from "./camera-studio";
 import { HaFlow } from "./ha-flow";
-import { startGo2rtcMse } from "./mse-player";
+import { startGo2rtcMse, type StreamQuality } from "./mse-player";
 import { pinButton, placementOf, PlaceTwin } from "./place";
 import { activeHa, activeHome, canManage, canManagePrimary, isPrimary, loadCameras, loadHa, S, type Page, type Topic } from "./store";
 import type { CameraPublic, HaEntity, LanScanResponse, NotificationItem, NotificationsResponse } from "./types";
@@ -206,6 +206,10 @@ export class CamerasPage implements Page {
   private pendingRouteTab: StudioTab = "live";
   private lbShowBoxes = true;
   private lbMode: "video" | "image" = "video";
+  private streamQuality: StreamQuality = (() => {
+    const v = localStorage.getItem("dari_cam_quality");
+    return v === "sd" || v === "eco" ? v : "hd";
+  })();
   private rtcSessions = new Map<string, RtcHandle>();
   private hideTimer: number | null = null;
   private lastActiveAt = Date.now();
@@ -722,31 +726,54 @@ export class CamerasPage implements Page {
           if (st) st.textContent = "En direct · Blink (MJPEG)";
         }
       }
-    }, delayMs);
+    }, delayMs, this.streamQuality);
 
     this.rtcSessions.set(entityId, handle);
   }
 
   private startActiveRtc(): void {
     if (document.hidden || this.allPaused) return;
-    let blinkIdx = 0;
-    for (const c of this.haCams()) {
+    // Start wired always_on cameras FIRST with 0 ms delay; only stagger 2nd+ battery Blink Sync Module cams (avoids 307 busy!)
+    const ordered = [...this.haCams()].sort((a, b) => {
+      const aw = a.wired === true || this.camConfigs.get(a.entity_id)?.power_mode === "always_on" ? 0 : 1;
+      const bw = b.wired === true || this.camConfigs.get(b.entity_id)?.power_mode === "always_on" ? 0 : 1;
+      return aw - bw;
+    });
+    let batteryBlinkIdx = 0;
+    for (const c of ordered) {
       if (!this.supportsRtc(c.entity_id)) continue;
       if (this.selectedCam && c.entity_id !== this.selectedCam) {
         if (this.rtcSessions.has(c.entity_id)) this.stopRtc(c.entity_id);
         continue;
       }
-      // In "Auto" (activity-driven) mode, only keep wired always_on cameras running; wake battery cams on SSE alert!
+      const isWired = c.wired === true || this.camConfigs.get(c.entity_id)?.power_mode === "always_on";
       if (this.wallMode === "auto" && !this.selectedCam) {
-        const cfg = this.camConfigs.get(c.entity_id);
-        const keepAuto = cfg?.power_mode === "always_on" || c.wired === true;
-        if (!keepAuto && this.pausedRtc[c.entity_id] !== false) continue;
+        if (!isWired && this.pausedRtc[c.entity_id] !== false) continue;
       }
       if (!this.pausedRtc[c.entity_id] && !this.rtcSessions.has(c.entity_id)) {
         const isBlink = c.supports_webrtc === false && c.supports_blink_live;
-        const delay = isBlink && !this.selectedCam ? blinkIdx * 2_500 : 0;
-        if (isBlink) blinkIdx += 1;
+        let delay = 0;
+        if (isBlink && !isWired && !this.selectedCam) {
+          delay = batteryBlinkIdx * 3_800;
+          batteryBlinkIdx += 1;
+        }
         this.startOneRtc(c.entity_id, delay);
+      }
+    }
+  }
+
+  private setStreamQuality(q: StreamQuality): void {
+    if (this.streamQuality === q) return;
+    this.streamQuality = q;
+    localStorage.setItem("dari_cam_quality", q);
+    this.root.querySelectorAll<HTMLButtonElement>("[data-wall-q]").forEach((b) =>
+      b.setAttribute("aria-pressed", String(b.dataset.wallQ === q))
+    );
+    this.studio?.setQuality(q);
+    for (const eid of Array.from(this.rtcSessions.keys())) {
+      if (this.isBlinkMse(eid)) {
+        this.stopRtc(eid);
+        this.startOneBlinkMse(eid, 0);
       }
     }
   }
@@ -838,7 +865,15 @@ export class CamerasPage implements Page {
           <button type="button" data-wall="pause" aria-pressed="${this.wallMode === "pause"}" title="Mettre tous les flux en pause">Pause</button>
         </div>`
       : "";
-    this.set("head-acts", `${liveAllPill}${alarmPills}${evPill}${twinPill}${addPill}`);
+    const anyBlinkLive = ha.some((c) => c.supports_blink_live && c.online !== false);
+    const qualPill = anyBlinkLive
+      ? `<div class="seg sm ca-wall-seg" role="group" aria-label="Qualité vidéo" title="Qualité vidéo Blink (HD natif sans latence, 480p/360p pour connexion lente)">
+          <button type="button" data-wall-q="hd" aria-pressed="${this.streamQuality === "hd"}">HD</button>
+          <button type="button" data-wall-q="sd" aria-pressed="${this.streamQuality === "sd"}">480p</button>
+          <button type="button" data-wall-q="eco" aria-pressed="${this.streamQuality === "eco"}">360p</button>
+        </div>`
+      : "";
+    this.set("head-acts", `${liveAllPill}${qualPill}${alarmPills}${evPill}${twinPill}${addPill}`);
 
     const disarmedAl = alarms.find((a) => !a.state.startsWith("armed"));
     const banner = this.root.querySelector<HTMLElement>('[data-b="arm-banner"]');
@@ -938,18 +973,12 @@ export class CamerasPage implements Page {
       ...ha.map((c) => {
         const url = homeApi(S.homeId, `/ha/camera/${encodeURIComponent(c.entity_id)}`);
         const isRtc = c.supports_webrtc !== false;
-        const isOwner = activeHome()?.my_role === "owner";
         const batt = c.battery_pct != null
           ? `<span class="tag${c.battery_pct <= 20 ? " alr" : ""}" title="Batterie">${ic("battery", 11)} ${c.battery_pct}%</span>`
           : c.battery_low === true
           ? `<span class="tag alr" title="Batterie faible">${ic("battery", 11)} Faible</span>`
           : "";
-        const assignSel = isOwner && S.homes.length > 1
-          ? `<select class="cam-home-sel" data-assign-cam="${esc(c.entity_id)}" title="Maison">
-              ${S.homes.map((hm) => `<option value="${esc(hm.id)}"${hm.id === S.homeId ? " selected" : ""}>${esc(hm.name)}</option>`).join("")}
-              <option value="__hidden__">Masquer</option>
-            </select>`
-          : "";
+        const assignSel = "";
 
         const isOff = c.online === false;
         const canBlinkMse = !isRtc && Boolean(c.supports_blink_live) && !isOff;
@@ -1287,6 +1316,8 @@ export class CamerasPage implements Page {
         brand: cam.brand ?? null,
         initialTab: wantTab,
         initialEventId: opts?.eventId ?? null,
+        quality: this.streamQuality,
+        onQualityChange: (q) => this.setStreamQuality(q),
         onBack: () => {
           this.closeStudio();
           this.startActiveRtc();
@@ -1740,6 +1771,11 @@ export class CamerasPage implements Page {
           : `Photo actualisée · rien détecté (${r.data.ms} ms)`;
         if (r.data.notif_id) { this.mediaBust = Date.now(); void this.loadEvents(); }
       }
+      return;
+    }
+    const wq = t.closest<HTMLButtonElement>("[data-wall-q]");
+    if (wq) {
+      this.setStreamQuality((wq.dataset.wallQ as StreamQuality) || "hd");
       return;
     }
     const lbm = t.closest<HTMLButtonElement>("[data-lbm]");

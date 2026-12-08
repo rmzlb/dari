@@ -1,6 +1,6 @@
 /* App chrome: top bar (home switcher, live state, weather), mobile dock, alert bar, ⌘K palette, new-home dialog. */
 import { getJSON, homeApi, send } from "./api";
-import { activeHa, activeHome, activeNotifs, activeWeather, canManagePrimary, emit, isPrimary, loadHomes, S, SECTIONS, switchHome, type Section, type Topic } from "./store";
+import { activeHa, activeNotifs, activeWeather, canManagePrimary, emit, isPrimary, loadHomes, S, SECTIONS, switchHome, type Section, type Topic } from "./store";
 import type { AnomalyRecord, HomePublic } from "./types";
 import { esc, hm, ic, nf, say, val } from "./ui";
 
@@ -26,8 +26,6 @@ export class Shell {
       <header class="bar">
         <div class="brand">
           <button type="button" class="burger-btn" data-act="drawer" aria-label="Ouvrir le menu" aria-controls="dari-drawer" aria-expanded="false">${ic("menu", 19)}</button>
-          <button type="button" class="home-btn" data-act="homes" aria-haspopup="menu" aria-expanded="false"><span class="mk" title="Dari">${DARI_MARK}</span><b data-b="home-name">Maison</b>${ic("chevD", 14)}</button>
-          <div class="menu" data-b="home-menu" role="menu" hidden></div>
           <span class="st" data-b="live"><i></i><span class="tx">Connexion</span></span>
         </div>
         <div class="bar-cur" data-b="cur-sec">Énergie</div>
@@ -142,12 +140,6 @@ export class Shell {
   }
 
   private renderHome(): void {
-    const h = activeHome();
-    this.q("home-name").textContent = h?.name ?? "Maison";
-    const menu = this.q("home-menu");
-    menu.innerHTML = `${S.homes.map((x: HomePublic) => `<button type="button" role="menuitemradio" aria-checked="${x.id === S.homeId}" data-home="${esc(x.id)}">
-        <span class="nm"><b>${esc(x.name)}</b><small>${esc(x.city)} · ${esc(x.my_role)}${x.is_primary ? " · Enphase + Freebox" : x.ha_configured ? " · Home Assistant" : ""}</small></span>${x.id === S.homeId ? ic("check", 15) : ""}</button>`).join("")}
-      <button type="button" role="menuitem" data-act="wz-open"><span class="nm"><b>${ic("plus", 14)} Nouvelle maison</b></span></button>`;
     const dh = this.root.querySelector<HTMLElement>('[data-b="drw-homes"]');
     if (dh) {
       dh.innerHTML = S.homes.map((x: HomePublic) =>
@@ -322,8 +314,8 @@ export class Shell {
   }
 
   private closeMenu(): void {
-    this.q("home-menu").hidden = true;
-    this.root.querySelector('[data-act="homes"]')?.setAttribute("aria-expanded", "false");
+    const m = this.root.querySelector<HTMLElement>('[data-b="home-menu"]');
+    if (m) m.hidden = true;
   }
 
   private onOutside = (e: Event) => {
@@ -350,18 +342,7 @@ export class Shell {
     }
     const act = t.closest<HTMLButtonElement>("[data-act]");
     switch (act?.dataset.act) {
-      case "homes": {
-        if (t.closest(".mk") && S.section !== "energy") {
-          this.closeMenu();
-          location.hash = "#energy";
-          return;
-        }
-        const menu = this.q("home-menu"), open = menu.hidden;
-        menu.hidden = !open;
-        act.setAttribute("aria-expanded", String(open));
-        if (open) menu.querySelector<HTMLElement>('[aria-checked="true"]')?.focus();
-        return;
-      }
+
       case "drawer": {
         const isOpen = this.root.querySelector('[data-b="drw"]')?.classList.contains("open") ?? false;
         return this.setDrawer(!isOpen);

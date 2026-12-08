@@ -908,6 +908,7 @@ async fn main() {
         .route("/api/homes/{id}/ha/camera/{entity_id}/refresh", post(api_home_ha_camera_refresh))
         .route("/api/homes/{id}/ha/camera/{entity_id}/record", post(api_home_ha_camera_record))
         .route("/api/homes/{id}/ha/camera/{entity_id}/save-clip", post(api_home_ha_camera_save_clip))
+        .route("/api/homes/{id}/ha/camera/{entity_id}/save-photo", post(api_home_ha_camera_save_photo).layer(DefaultBodyLimit::max(8 * 1024 * 1024)))
         .route("/api/homes/{id}/ha/camera/{entity_id}/toggle-ai", post(api_home_ha_camera_toggle_ai))
         .route("/api/homes/{id}/ha/camera/{entity_id}/live.mp4", get(api_home_ha_camera_live_mp4))
         .route("/api/homes/{id}/ha/camera/{entity_id}/live.mjpeg", get(api_home_ha_camera_live_mjpeg))
@@ -1900,6 +1901,14 @@ fn ct_eq(a: &str, b: &str) -> bool {
 #[derive(Deserialize)]
 struct InternalBlinkQuery {
     k: String,
+    #[serde(default)]
+    q: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct MseStreamQuery {
+    #[serde(default)]
+    q: Option<String>,
 }
 
 /// Strictly loopback-only MPEG-TS feed for local `go2rtc` (keeps HA token out of go2rtc & spaces out of stream src).
@@ -1926,7 +1935,8 @@ async fn api_internal_blink_ts(
     if !ha::entity_belongs_to_home(&st.http, &url, &tok, is_builtin, &id, &entity_id, &integrations, &assignments).await {
         return Err(StatusCode::FORBIDDEN);
     }
-    ha::proxy_blink_live(&st.stream_http, &url, &tok, &entity_id, "ts").await
+    let qual = match q.q.as_deref() { Some("sd") => "sd", Some("eco") => "eco", _ => "hd" };
+    ha::proxy_blink_live_q(&st.stream_http, &url, &tok, &entity_id, "ts", qual).await
 }
 
 /// Authenticated WebSocket MSE/WebRTC bridge for Blink cameras backed by local `go2rtc`.
@@ -1935,6 +1945,7 @@ async fn api_home_ha_camera_mse(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
     Path((id, entity_id)): Path<(String, String)>,
+    Query(mq): Query<MseStreamQuery>,
 ) -> Response {
     let cur = current_user_email(&headers);
     if st.db.get_member_role(&id, cur.as_deref()).is_none() {
@@ -1954,12 +1965,24 @@ async fn api_home_ha_camera_mse(
     if clean_home.is_empty() || clean_slug.is_empty() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let stream_name = format!("dari_{clean_home}_{clean_slug}");
+    let qual = match mq.q.as_deref() { Some("sd") => "sd", Some("eco") => "eco", _ => "hd" };
+    let stream_name = if qual == "hd" {
+        format!("dari_{clean_home}_{clean_slug}")
+    } else {
+        format!("dari_{clean_home}_{clean_slug}_{qual}")
+    };
     let listen_port = std::env::var("MAISON_PORT").ok().and_then(|s| s.parse::<u16>().ok()).unwrap_or(8789);
-    let source_url = format!(
-        "http://127.0.0.1:{listen_port}/_internal/blink/{clean_home}/camera.{clean_slug}?k={}",
-        internal_blink_key()
-    );
+    let source_url = if qual == "hd" {
+        format!(
+            "http://127.0.0.1:{listen_port}/_internal/blink/{clean_home}/camera.{clean_slug}?k={}",
+            internal_blink_key()
+        )
+    } else {
+        format!(
+            "http://127.0.0.1:{listen_port}/_internal/blink/{clean_home}/camera.{clean_slug}?k={}&q={qual}",
+            internal_blink_key()
+        )
+    };
     let http = st.http.clone();
     ws.on_upgrade(move |socket| ha::bridge_go2rtc_ws(socket, http, stream_name, source_url))
 }
@@ -3760,5 +3783,100 @@ async fn api_home_ha_camera_save_clip(
         "has_video": has_vid,
         "detections": det_count,
         "duration_sec": dur_s,
+    })))
+}
+
+/// Save a live HD camera photo directly into Dari's 90-day Event History (SQLite + disk + SSE),
+/// instead of forcing a file download onto the user's computer. Accepts an optional browser-captured
+/// JPEG body (instant frame from WebRTC/MSE `<video>`) or pulls directly from the server RAM ring.
+async fn api_home_ha_camera_save_photo(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, entity_id)): Path<(String, String)>,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let cur = current_user_email(&headers);
+    let role = st.db.get_member_role(&id, cur.as_deref()).unwrap_or_default();
+    if !homes::can_manage(&role) {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Rôle owner ou admin requis."}))));
+    }
+    let h = st.db.get_home(&id).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Maison introuvable."})))
+    })?;
+    let (url, tok, is_builtin) = resolve_home_ha(&st, &h).await;
+    let integrations = st.db.list_home_integrations(&id);
+    let assignments = st.db.list_entity_assignments();
+    if !ha::entity_belongs_to_home(&st.http, &url, &tok, is_builtin, &id, &entity_id, &integrations, &assignments).await {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Caméra non autorisée."}))));
+    }
+    let raw_jpg: Vec<u8> = if body.len() >= 2048 && body.starts_with(&[0xFF, 0xD8]) {
+        body.to_vec()
+    } else if let Some(b) = ha::fetch_blink_live_frame(&st.http, &url, &tok, &entity_id).await {
+        b
+    } else if let Some(b) = ha::fetch_camera_snapshot_bytes(&st.http, &url, &tok, &entity_id).await {
+        b
+    } else {
+        return Err((StatusCode::CONFLICT, Json(serde_json::json!({"error": "Image indisponible — attendez l’affichage du direct puis réessayez."}))));
+    };
+
+    let cfg = st.db.get_camera_config(&id, &entity_id);
+    let cam_lbl = pretty_cam_slug(&entity_id);
+    let mut title = "Photo sauvegardée".to_string();
+    let mut sev = "info";
+    let mut detail = format!("{cam_lbl} · capture directe");
+    let mut final_jpg = raw_jpg.clone();
+    let mut saved_dets: Vec<frigate::YoloxDetection> = Vec::new();
+    let min_c = (cfg.min_confidence.clamp(30, 90) as f64) / 100.0;
+    if let Some(yres) = frigate::classify_snapshot_yolox_ext(&st.http, &raw_jpg, min_c, cfg.show_bbox).await {
+        let matched = frigate::filter_detections_for_config(&yres.detections, &cfg);
+        if !matched.is_empty() {
+            saved_dets = matched;
+            if cfg.show_bbox {
+                if let Some(ann) = frigate::annotate_snapshot_yolox(&st.http, &raw_jpg, &saved_dets).await {
+                    final_jpg = ann;
+                }
+            }
+            let (nt, ns) = frigate::format_yolox_hit_fr(&saved_dets[0]);
+            let sum = saved_dets.iter().take(3)
+                .map(|d| format!("{} {:.0} %", d.label_fr, d.score * 100.0))
+                .collect::<Vec<_>>()
+                .join(", ");
+            title = format!("Photo · {nt}");
+            sev = ns;
+            detail = format!("{cam_lbl} · capture + IA ({sum})");
+        }
+    }
+
+    let nid = st.db.add_notification(&id, "camera", sev, &title, &detail, Some(&entity_id)).map_err(|e| {
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")})))
+    })?;
+    if !saved_dets.is_empty() {
+        let ms = frigate::build_notif_meta(&saved_dets, None, None, None);
+        let _ = st.db.set_notification_meta(nid, &ms);
+    }
+    let base_dir = st.config_path.parent().unwrap_or(std::path::Path::new(".")).join("events").join(&id);
+    let _ = std::fs::create_dir_all(&base_dir);
+    let jp = base_dir.join(format!("{nid}.jpg"));
+    if std::fs::write(&jp, &final_jpg).is_ok() {
+        let _ = st.db.set_notification_image(nid, &jp.to_string_lossy());
+    }
+    emit_cam_event(&st, &id, serde_json::json!({
+        "kind": "new",
+        "id": nid,
+        "entity_id": entity_id,
+        "title": title,
+        "detail": detail,
+        "severity": sev,
+        "has_image": true,
+        "has_video": false,
+        "ts": Utc::now().timestamp(),
+    }));
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "id": nid,
+        "title": title,
+        "detail": detail,
+        "has_image": true,
+        "detections": saved_dets.len(),
     })))
 }

@@ -754,6 +754,17 @@ pub async fn proxy_blink_live(
     entity_id: &str,
     fmt: &str,
 ) -> Result<Response, StatusCode> {
+    proxy_blink_live_q(client, url, token, entity_id, fmt, "hd").await
+}
+
+pub async fn proxy_blink_live_q(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    entity_id: &str,
+    fmt: &str,
+    quality: &str,
+) -> Result<Response, StatusCode> {
     if !matches!(fmt, "mp4" | "mjpeg" | "ts") || !entity_id.starts_with("camera.") {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -769,7 +780,8 @@ pub async fn proxy_blink_live(
     if base.is_empty() || tok.is_empty() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    let upstream = format!("{base}/api/dari_blink_live/{clean_eid}.{fmt}?max_sec=180");
+    let q_clean = match quality { "sd" => "sd", "eco" => "eco", _ => "hd" };
+    let upstream = format!("{base}/api/dari_blink_live/{clean_eid}.{fmt}?max_sec=180&q={q_clean}");
     // Only bound time-to-first-header (22s for Blink wake + IMMIS TLS), NOT total stream duration!
     let resp = tokio::time::timeout(
         Duration::from_secs(22),
@@ -1656,24 +1668,52 @@ pub async fn bridge_go2rtc_ws(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "http://127.0.0.1:1984".to_string());
 
-    let reg = http
-        .put(format!("{go2rtc}/api/streams"))
-        .query(&[("name", stream_name.as_str()), ("src", source_url.as_str())])
-        .timeout(Duration::from_secs(4))
-        .send()
-        .await;
-    if let Err(e) = reg {
-        let _ = cli_tx.send(AxMsg::Text(json!({"type":"error","value":format!("go2rtc injoignable: {e}")}).to_string().into())).await;
-        return;
+    static REG_CACHE: std::sync::OnceLock<tokio::sync::RwLock<std::collections::HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    let cache = REG_CACHE.get_or_init(|| tokio::sync::RwLock::new(std::collections::HashMap::new()));
+    let already_reg = {
+        let r = cache.read().await;
+        r.get(&stream_name).map(|v| v == &source_url).unwrap_or(false)
+    };
+    if !already_reg {
+        let reg = http
+            .put(format!("{go2rtc}/api/streams"))
+            .query(&[("name", stream_name.as_str()), ("src", source_url.as_str())])
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await;
+        if let Err(e) = reg {
+            let _ = cli_tx.send(AxMsg::Text(json!({"type":"error","value":format!("go2rtc injoignable: {e}")}).to_string().into())).await;
+            return;
+        }
+        cache.write().await.insert(stream_name.clone(), source_url.clone());
     }
 
     let ws_base = go2rtc
         .replacen("https://", "wss://", 1)
         .replacen("http://", "ws://", 1);
     let ws_url = format!("{ws_base}/api/ws?src={stream_name}");
-    let (up_stream, _) = match tokio_tungstenite::connect_async(&ws_url).await {
-        Ok(x) => x,
+    let up_stream = match tokio_tungstenite::connect_async(&ws_url).await {
+        Ok((s, _)) => s,
+        Err(_) if already_reg => {
+            // go2rtc may have restarted; re-register once and retry immediately
+            let _ = http
+                .put(format!("{go2rtc}/api/streams"))
+                .query(&[("name", stream_name.as_str()), ("src", source_url.as_str())])
+                .timeout(Duration::from_secs(4))
+                .send()
+                .await;
+            match tokio_tungstenite::connect_async(&ws_url).await {
+                Ok((s, _)) => s,
+                Err(e) => {
+                    cache.write().await.remove(&stream_name);
+                    let _ = cli_tx.send(AxMsg::Text(json!({"type":"error","value":format!("go2rtc WS: {e}")}).to_string().into())).await;
+                    return;
+                }
+            }
+        }
         Err(e) => {
+            cache.write().await.remove(&stream_name);
             let _ = cli_tx.send(AxMsg::Text(json!({"type":"error","value":format!("go2rtc WS: {e}")}).to_string().into())).await;
             return;
         }
