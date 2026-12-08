@@ -766,9 +766,10 @@ export class CamerasPage implements Page {
             const hhmm = new Date(it.ts * 1000).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
             const imgUrl = it.has_image ? homeApi(S.homeId, `/notifications/${it.id}/image`) : "";
             const badgeCls = it.severity === "alert" ? " sentry-badge alr" : " sentry-badge";
+            const vtag = it.has_video ? `<span class="sentry-vtag">▶ Vidéo</span>` : "";
             return `<button type="button" class="sentry-card" data-ev-open="${idx}">
               ${imgUrl ? `<img src="${esc(imgUrl)}" alt="" loading="lazy" />` : `<div class="sentry-ph">${ic("cam", 22)}</div>`}
-              <span class="${badgeCls}">${esc(it.title)}</span>
+              <span class="${badgeCls}">${esc(it.title)}</span>${vtag}
               <div class="sentry-meta"><b>${esc(it.detail.split("·")[0].trim() || "Caméra")}</b><span>${esc(hhmm)}</span></div>
             </button>`;
           }).join("")}
@@ -790,11 +791,15 @@ export class CamerasPage implements Page {
     if (tEl) tEl.textContent = it.title;
     if (sEl) sEl.textContent = `${it.detail} · ${dt} (${idx + 1}/${this.lbFiltered.length})`;
     const imgUrl = it.has_image ? homeApi(S.homeId, `/notifications/${it.id}/image`) : "";
-    if (imgUrl) {
+    const vidUrl = it.has_video ? homeApi(S.homeId, `/notifications/${it.id}/video`) : "";
+    if (vidUrl) {
+      stg.innerHTML = `<video class="nf-lb-vid" controls autoplay muted playsinline loop${imgUrl ? ` poster="${esc(imgUrl)}"` : ""} src="${esc(vidUrl)}"></video>`;
+      if (dl) { dl.hidden = false; dl.href = vidUrl; dl.download = `dari-event-${it.id}.mp4`; dl.textContent = "Télécharger MP4"; }
+    } else if (imgUrl) {
       stg.innerHTML = `<img class="nf-lb-img" src="${esc(imgUrl)}" alt="" />`;
-      if (dl) { dl.hidden = false; dl.href = imgUrl; dl.download = `dari-event-${it.id}.jpg`; }
+      if (dl) { dl.hidden = false; dl.href = imgUrl; dl.download = `dari-event-${it.id}.jpg`; dl.textContent = "Télécharger JPG"; }
     } else {
-      stg.innerHTML = `<div class="empty-big">${ic("cam", 24)}<span>Capture photo non fournie par la caméra pour cet événement</span></div>`;
+      stg.innerHTML = `<div class="empty-big">${ic("cam", 24)}<span>Capture en cours de préparation ou indisponible pour cet événement</span></div>`;
       if (dl) dl.hidden = true;
     }
     if (!dlg.open) dlg.showModal();
@@ -873,6 +878,17 @@ export class CamerasPage implements Page {
         if (pb) pb.textContent = "Pause";
         this.startOneRtc(eid);
       }
+      return;
+    }
+    const evIdBtn = t.closest<HTMLElement>("[data-ev-id]");
+    if (evIdBtn) {
+      const nid = Number(evIdBtn.dataset.evId);
+      let idx = this.lbFiltered.findIndex((x) => x.id === nid);
+      if (idx === -1) {
+        this.lbFiltered = [...this.evItems];
+        idx = this.lbFiltered.findIndex((x) => x.id === nid);
+      }
+      if (idx !== -1) this.openLightbox(idx);
       return;
     }
     const evOpen = t.closest<HTMLElement>("[data-ev-open]");

@@ -328,8 +328,8 @@ async fn main() {
                                 execute_camera_trigger_actions(&st_act.http, &u_act, &t_act, &home_act, &cfg_act, &title_act, &detail_act).await;
                             });
                         }
-                        // Archive event image snapshot locally onto disk for permanent 90-day history!
-                        if cam_cfg.save_snapshots && hit.category == "camera" && (hit.nest_event_id.is_some() || hit.entity_id.starts_with("camera.")) {
+                        // Archive event photo + playable MP4 clip locally onto disk for permanent 90-day history!
+                        if cam_cfg.save_snapshots && hit.category == "camera" && !hit.title.starts_with("Batterie") && (hit.nest_event_id.is_some() || hit.entity_id.starts_with("camera.")) {
                             let st_img = db_state.clone();
                             let u = ha_url_cb.clone();
                             let t = ha_tok_cb.clone();
@@ -337,21 +337,56 @@ async fn main() {
                             let cam_eid = hit.entity_id.clone();
                             let ndid = hit.nest_device_id.clone();
                             let neid = hit.nest_event_id.clone();
+                            let cfg_m = cam_cfg.clone();
+                            let assigns_m = assignments.clone();
+                            let def_m = default_home.clone();
+                            let hit_title_low = hit.title.to_lowercase();
                             tokio::spawn(async move {
                                 let base_dir = st_img.config_path.parent().unwrap_or(std::path::Path::new(".")).join("events").join(&home_dir);
-                                let dest = base_dir.join(format!("{nid}.jpg"));
-                                if ha::save_event_snapshot(&st_img.http, &u, &t, &cam_eid, ndid.as_deref(), neid.as_deref(), &dest).await {
-                                    let _ = st_img.db.set_notification_image(nid, &dest.to_string_lossy());
-                                    info!("Archived camera event image #{nid} -> {}", dest.display());
-                                    // Retain archived event images for 90 days (3 months) per home
-                                    let max_age = std::time::Duration::from_secs(90 * 86400);
-                                    if let Ok(rd) = std::fs::read_dir(&base_dir) {
-                                        for entry in rd.flatten() {
-                                            if let Ok(meta) = entry.metadata() {
-                                                if let Ok(modified) = meta.modified() {
-                                                    if modified.elapsed().unwrap_or_default() > max_age {
-                                                        let _ = std::fs::remove_file(entry.path());
-                                                    }
+                                let jpg_dest = base_dir.join(format!("{nid}.jpg"));
+                                let mp4_dest = base_dir.join(format!("{nid}.mp4"));
+                                let got_ha_img = ha::save_event_snapshot(&st_img.http, &u, &t, &cam_eid, ndid.as_deref(), neid.as_deref(), &jpg_dest).await;
+                                if got_ha_img {
+                                    let _ = st_img.db.set_notification_image(nid, &jpg_dest.to_string_lossy());
+                                    info!("Archived native HA event image #{nid} -> {}", jpg_dest.display());
+                                }
+                                // Fallback to Frigate live snapshot (essential for Nest WebRTC battery cams!) + capture MP4 clip on active wake!
+                                let cfgs_m = st_img.db.list_all_camera_configs();
+                                if let Some(fname) = frigate::resolve_frigate_name_for_entity(&st_img.http, &cam_eid, &cfg_m, &cfgs_m, &assigns_m, &def_m).await {
+                                    let lbl = if hit_title_low.contains("personne") { "person" }
+                                        else if hit_title_low.contains("véhicule") { "car" }
+                                        else if hit_title_low.contains("animal") { "dog" }
+                                        else { "motion" };
+                                    let st_i = st_img.clone();
+                                    let jp_str = jpg_dest.to_string_lossy().to_string();
+                                    let st_v = st_img.clone();
+                                    let mp_str = mp4_dest.to_string_lossy().to_string();
+                                    frigate::capture_wake_media(
+                                        st_img.http.clone(),
+                                        fname,
+                                        lbl.to_string(),
+                                        cfg_m.wake_duration_sec,
+                                        !got_ha_img,
+                                        jpg_dest,
+                                        mp4_dest,
+                                        move || {
+                                            let _ = st_i.db.set_notification_image(nid, &jp_str);
+                                            info!("Archived Frigate wake snapshot #{nid} -> {jp_str}");
+                                        },
+                                        move || {
+                                            let _ = st_v.db.set_notification_video(nid, &mp_str);
+                                            info!("Archived Frigate wake video #{nid} -> {mp_str}");
+                                        },
+                                    ).await;
+                                }
+                                // Retain archived event images & clips for 90 days (3 months) per home
+                                let max_age = std::time::Duration::from_secs(90 * 86400);
+                                if let Ok(rd) = std::fs::read_dir(&base_dir) {
+                                    for entry in rd.flatten() {
+                                        if let Ok(meta) = entry.metadata() {
+                                            if let Ok(modified) = meta.modified() {
+                                                if modified.elapsed().unwrap_or_default() > max_age {
+                                                    let _ = std::fs::remove_file(entry.path());
                                                 }
                                             }
                                         }
@@ -447,6 +482,13 @@ async fn main() {
                                 if frigate::save_event_snapshot(&st_img.http, &feid, &fcam, &dest).await {
                                     let _ = st_img.db.set_notification_image(nid, &dest.to_string_lossy());
                                     info!("Archived Frigate bbox snapshot #{nid} -> {}", dest.display());
+                                }
+                                let mp4_dest = base_dir.join(format!("{nid}.mp4"));
+                                if frigate::save_event_clip(&st_img.http, &feid, &fcam, now_s, &mp4_dest).await {
+                                    let _ = st_img.db.set_notification_video(nid, &mp4_dest.to_string_lossy());
+                                    info!("Archived Frigate AI video #{nid} -> {}", mp4_dest.display());
+                                }
+                                if true {
                                     let max_age = std::time::Duration::from_secs(90 * 86400);
                                     if let Ok(rd) = std::fs::read_dir(&base_dir) {
                                         for entry in rd.flatten() {
@@ -535,6 +577,7 @@ async fn main() {
         .route("/api/homes/{id}/notifications/read", post(api_home_notifications_read))
         .route("/api/homes/{id}/notifications/{nid}", delete(api_home_notification_delete))
         .route("/api/homes/{id}/notifications/{nid}/image", get(api_home_notification_image))
+        .route("/api/homes/{id}/notifications/{nid}/video", get(api_home_notification_video))
         .route("/api/homes/{id}/camera-config/{entity_id}", get(api_home_camera_config_get).put(api_home_camera_config_put))
         .route("/api/homes/{id}/camera-config/{entity_id}/test", post(api_home_camera_config_test))
         .route("/api/homes/{id}/frigate/status", get(api_home_frigate_status))
@@ -2388,6 +2431,8 @@ async fn api_home_notification_delete(
     if role.is_empty() {
         return Err(StatusCode::FORBIDDEN);
     }
+    if let Some(p) = st.db.get_notification_image(&id, nid) { let _ = tokio::fs::remove_file(p).await; }
+    if let Some(p) = st.db.get_notification_video(&id, nid) { let _ = tokio::fs::remove_file(p).await; }
     let _ = st.db.delete_notification(&id, nid);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2413,6 +2458,55 @@ async fn api_home_notification_image(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
+
+
+async fn api_home_notification_video(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, nid)): Path<(String, i64)>,
+) -> Result<Response, StatusCode> {
+    let cur = current_user_email(&headers);
+    if st.db.get_member_role(&id, cur.as_deref()).is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let path = st.db.get_notification_video(&id, nid).ok_or(StatusCode::NOT_FOUND)?;
+    let bytes = tokio::fs::read(&path).await.map_err(|_| StatusCode::NOT_FOUND)?;
+    let total = bytes.len();
+    if total == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if let Some(rng) = headers.get(axum::http::header::RANGE).and_then(|v| v.to_str().ok()) {
+        if let Some(spec) = rng.strip_prefix("bytes=") {
+            let mut parts = spec.split('-');
+            let start: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let end_opt: Option<usize> = parts.next().filter(|s| !s.is_empty()).and_then(|s| s.parse().ok());
+            if start < total {
+                let end = end_opt.unwrap_or(total - 1).min(total - 1);
+                if end >= start {
+                    let slice = bytes[start..=end].to_vec();
+                    return Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(axum::http::header::CONTENT_TYPE, "video/mp4")
+                        .header(axum::http::header::ACCEPT_RANGES, "bytes")
+                        .header(axum::http::header::CONTENT_LENGTH, slice.len())
+                        .header(axum::http::header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+                        .header(axum::http::header::CACHE_CONTROL, "private, max-age=86400")
+                        .body(axum::body::Body::from(slice))
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
+                }
+            }
+            return Err(StatusCode::RANGE_NOT_SATISFIABLE);
+        }
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "video/mp4")
+        .header(axum::http::header::ACCEPT_RANGES, "bytes")
+        .header(axum::http::header::CONTENT_LENGTH, total)
+        .header(axum::http::header::CACHE_CONTROL, "private, max-age=86400")
+        .body(axum::body::Body::from(bytes))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
 
 fn parse_hhmm(s: &str) -> Option<u32> {
     let mut parts = s.trim().split(':');

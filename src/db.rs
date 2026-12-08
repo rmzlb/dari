@@ -201,6 +201,7 @@ pub struct NotificationRecord {
     pub detail: String,
     pub entity_id: Option<String>,
     pub has_image: bool,
+    pub has_video: bool,
     pub read: bool,
 }
 
@@ -419,6 +420,7 @@ impl Db {
                 detail TEXT NOT NULL DEFAULT '',
                 entity_id TEXT,
                 image_path TEXT,
+                video_path TEXT,
                 read INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_notifications_home_ts ON notifications(home_id, ts DESC);
@@ -464,6 +466,7 @@ impl Db {
             ",
         )?;
         let _ = conn.execute("ALTER TABLE notifications ADD COLUMN image_path TEXT", []);
+        let _ = conn.execute("ALTER TABLE notifications ADD COLUMN video_path TEXT", []);
         let _ = conn.execute("ALTER TABLE homes ADD COLUMN ha_url TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE homes ADD COLUMN ha_token TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE homes ADD COLUMN address TEXT NOT NULL DEFAULT ''", []);
@@ -1883,7 +1886,7 @@ impl Db {
             )
             .unwrap_or(0) as usize;
         let mut stmt = match c.prepare(
-            "SELECT id, ts, home_id, category, severity, title, detail, entity_id, image_path, read
+            "SELECT id, ts, home_id, category, severity, title, detail, entity_id, image_path, video_path, read
              FROM notifications WHERE home_id = ?1 ORDER BY ts DESC, id DESC LIMIT ?2",
         ) {
             Ok(s) => s,
@@ -1892,6 +1895,7 @@ impl Db {
         let list = stmt
             .query_map(params![home_id, limit as i64], |r| {
                 let img: Option<String> = r.get(8)?;
+                let vid: Option<String> = r.get(9)?;
                 Ok(NotificationRecord {
                     id: r.get(0)?,
                     ts: r.get(1)?,
@@ -1902,7 +1906,8 @@ impl Db {
                     detail: r.get(6)?,
                     entity_id: r.get(7)?,
                     has_image: img.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
-                    read: r.get::<_, i64>(9)? != 0,
+                    has_video: vid.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+                    read: r.get::<_, i64>(10)? != 0,
                 })
             })
             .ok()
@@ -1951,7 +1956,7 @@ impl Db {
             .map(|s| format!("%{s}%"));
 
         let mut stmt = match c.prepare(
-            "SELECT id, ts, home_id, category, severity, title, detail, entity_id, image_path, read
+            "SELECT id, ts, home_id, category, severity, title, detail, entity_id, image_path, video_path, read
              FROM notifications
              WHERE home_id = ?1
                AND ts >= ?2
@@ -1966,6 +1971,7 @@ impl Db {
         let list = stmt
             .query_map(params![home_id, min_ts, cat, pat, limit as i64], |r| {
                 let img: Option<String> = r.get(8)?;
+                let vid: Option<String> = r.get(9)?;
                 Ok(NotificationRecord {
                     id: r.get(0)?,
                     ts: r.get(1)?,
@@ -1976,7 +1982,8 @@ impl Db {
                     detail: r.get(6)?,
                     entity_id: r.get(7)?,
                     has_image: img.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
-                    read: r.get::<_, i64>(9)? != 0,
+                    has_video: vid.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+                    read: r.get::<_, i64>(10)? != 0,
                 })
             })
             .ok()
@@ -1995,6 +2002,24 @@ impl Db {
         let c = self.conn.lock().unwrap();
         c.query_row(
             "SELECT image_path FROM notifications WHERE home_id = ?1 AND id = ?2",
+            params![home_id, id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .filter(|s| !s.is_empty())
+    }
+
+    pub fn set_notification_video(&self, id: i64, video_path: &str) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute("UPDATE notifications SET video_path = ?1 WHERE id = ?2", params![video_path, id])?;
+        Ok(())
+    }
+
+    pub fn get_notification_video(&self, home_id: &str, id: i64) -> Option<String> {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT video_path FROM notifications WHERE home_id = ?1 AND id = ?2",
             params![home_id, id],
             |r| r.get::<_, Option<String>>(0),
         )

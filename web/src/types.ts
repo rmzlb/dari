@@ -200,6 +200,7 @@ export interface NotificationItem {
   detail: string;
   entity_id: string | null;
   has_image?: boolean;
+  has_video?: boolean;
   read: boolean;
 }
 export interface NotificationsResponse {

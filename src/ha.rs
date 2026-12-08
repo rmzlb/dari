@@ -1526,6 +1526,7 @@ pub async fn save_event_snapshot(
                 .send()
                 .await
             {
+                if resp.status().as_u16() == 400 { return false; }
                 if resp.status().is_success() {
                     let ctype = resp
                         .headers()
@@ -1601,7 +1602,7 @@ pub async fn run_event_listener(
             if let Some(arr) = devs.as_array() {
                 for d in arr {
                     let did = d.get("id").and_then(|s| s.as_str()).unwrap_or("");
-                    let nm = d.get("name_by_user").or_else(|| d.get("name")).and_then(|s| s.as_str()).unwrap_or("");
+                    let nm = d.get("name_by_user").and_then(|s| s.as_str()).filter(|s| !s.trim().is_empty()).or_else(|| d.get("name").and_then(|s| s.as_str())).unwrap_or("");
                     if let Some(entry) = dev_to_cam.get_mut(did) {
                         if !nm.is_empty() {
                             entry.1 = nm.to_string();

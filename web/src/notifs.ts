@@ -60,7 +60,7 @@ export class NotifsPage implements Page {
       <div class="zone nf-list" data-b="list"></div>
       <dialog class="wz nf-lb" data-b="lb" aria-label="Aperçu événement">
         <div class="nf-lb-hd"><b data-b="lb-title"></b><button type="button" class="ibtn" data-act="lb-close" aria-label="Fermer">${ic("x", 15)}</button></div>
-        <img class="nf-lb-img" data-b="lb-img" alt="" />
+        <div data-b="lb-media"></div>
         <small class="nf-lb-sub" data-b="lb-sub"></small>
       </dialog>
     </div>`;
@@ -113,8 +113,9 @@ export class NotifsPage implements Page {
 
     listEl.innerHTML = items.map((n) => {
       const imgUrl = n.has_image ? homeApi(S.homeId, `/notifications/${n.id}/image`) : "";
-      const thumb = imgUrl
-        ? `<button type="button" class="nf-thumb" data-zoom="${esc(imgUrl)}" data-ztitle="${esc(n.title)}" data-zsub="${esc(`${n.detail} · ${relTime(n.ts)}`)}"><img src="${esc(imgUrl)}" alt="" loading="lazy" /></button>`
+      const vidUrl = n.has_video ? homeApi(S.homeId, `/notifications/${n.id}/video`) : "";
+      const thumb = (imgUrl || vidUrl)
+        ? `<button type="button" class="nf-thumb" data-zoom="${esc(imgUrl)}" data-zvid="${esc(vidUrl)}" data-ztitle="${esc(n.title)}" data-zsub="${esc(`${n.detail} · ${relTime(n.ts)}`)}">${imgUrl ? `<img src="${esc(imgUrl)}" alt="" loading="lazy" />` : catIcon(n.category)}</button>`
         : `<span class="nf-ico">${catIcon(n.category)}</span>`;
       return `
       <div class="nf-row${n.read ? "" : " unread"}${n.severity === "alert" ? " sev-alert" : ""}">
@@ -137,11 +138,15 @@ export class NotifsPage implements Page {
     const zoom = t.closest<HTMLButtonElement>("[data-zoom]");
     if (zoom) {
       const dlg = this.root.querySelector<HTMLDialogElement>('[data-b="lb"]');
-      const img = this.root.querySelector<HTMLImageElement>('[data-b="lb-img"]');
+      const media = this.root.querySelector<HTMLElement>('[data-b="lb-media"]');
       const ttl = this.root.querySelector<HTMLElement>('[data-b="lb-title"]');
       const sub = this.root.querySelector<HTMLElement>('[data-b="lb-sub"]');
-      if (dlg && img) {
-        img.src = zoom.dataset.zoom!;
+      if (dlg && media) {
+        const vurl = zoom.dataset.zvid || "";
+        const iurl = zoom.dataset.zoom || "";
+        media.innerHTML = vurl
+          ? `<video class="nf-lb-vid" controls autoplay muted playsinline loop${iurl ? ` poster="${esc(iurl)}"` : ""} src="${esc(vurl)}"></video>`
+          : `<img class="nf-lb-img" src="${esc(iurl)}" alt="" />`;
         if (ttl) ttl.textContent = zoom.dataset.ztitle ?? "";
         if (sub) sub.textContent = zoom.dataset.zsub ?? "";
         dlg.showModal();
@@ -149,6 +154,7 @@ export class NotifsPage implements Page {
       return;
     }
     if (t.closest('[data-act="lb-close"]') || t.matches('[data-b="lb"]')) {
+      this.root.querySelector<HTMLVideoElement>('[data-b="lb-media"] video')?.pause();
       this.root.querySelector<HTMLDialogElement>('[data-b="lb"]')?.close();
       return;
     }

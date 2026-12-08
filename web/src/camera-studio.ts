@@ -498,11 +498,12 @@ export class CameraStudio {
     panel.innerHTML = `<div class="ca-ev-grid">${this.events.map((it) => {
       const hhmm = new Date(it.ts * 1000).toLocaleString("fr-FR", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
       const imgUrl = it.has_image ? homeApi(S.homeId, `/notifications/${it.id}/image`) : "";
-      return `<div class="sentry-card">
+      const vtag = it.has_video ? `<span class="sentry-vtag">▶ Vidéo</span>` : "";
+      return `<button type="button" class="sentry-card" data-ev-id="${it.id}">
         ${imgUrl ? `<img src="${esc(imgUrl)}" alt="" loading="lazy" />` : `<div class="sentry-ph">${ic("cam", 22)}</div>`}
-        <span class="sentry-badge${it.severity === "alert" ? " alr" : ""}">${esc(it.title)}</span>
+        <span class="sentry-badge${it.severity === "alert" ? " alr" : ""}">${esc(it.title)}</span>${vtag}
         <div class="sentry-meta"><b>${esc(it.detail.split("·")[0].trim())}</b><span>${esc(hhmm)}</span></div>
-      </div>`;
+      </button>`;
     }).join("")}</div>`;
   }
 

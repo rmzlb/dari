@@ -640,6 +640,195 @@ pub async fn save_event_snapshot(
     false
 }
 
+
+fn is_valid_mp4(bytes: &[u8]) -> bool {
+    bytes.len() > 8_000 && bytes.windows(4).take(40).any(|w| w == b"ftyp")
+}
+
+/// Download a playable MP4 clip for an existing Frigate event ID (used for native YOLOX detections).
+pub async fn save_event_clip(
+    http: &reqwest::Client,
+    event_id: &str,
+    camera: &str,
+    start_ts: i64,
+    dest: &Path,
+) -> bool {
+    let base = base_url();
+    // Wait for Frigate to flush at least one 10s MP4 segment
+    tokio::time::sleep(Duration::from_secs(16)).await;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+        }
+        let end_ts = chrono::Utc::now().timestamp();
+        let urls = [
+            format!("{base}/api/events/{event_id}/clip.mp4"),
+            format!("{base}/api/{camera}/start/{}/end/{end_ts}/clip.mp4", start_ts - 5),
+            format!("{base}/api/{camera}/start/{}/end/{end_ts}/preview.mp4", start_ts - 5),
+        ];
+        for url in urls {
+            if let Ok(resp) = http.get(&url).timeout(Duration::from_secs(20)).send().await {
+                if resp.status().is_success() {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if is_valid_mp4(&bytes) {
+                            if let Some(parent) = dest.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            if std::fs::write(dest, &bytes).is_ok() {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// During an on-demand PIR wake (e.g. Google Nest WebRTC battery camera where Google's cloud API rejects
+/// CameraEventImage.GenerateImage), capture BOTH:
+///   1) a fresh HD JPEG snapshot right when Frigate receives its first new live frame (~7-10s),
+///   2) a full playable MP4 video clip retained via Frigate's manual event API (score=0.0 so no duplicate notif!).
+/// Uses the exact same active wake stream -> 0% extra battery drain!
+pub async fn capture_wake_media<FImg, FVid>(
+    http: reqwest::Client,
+    camera: String,
+    label: String,
+    wake_duration_sec: i64,
+    need_image: bool,
+    jpg_dest: std::path::PathBuf,
+    mp4_dest: std::path::PathBuf,
+    on_image: FImg,
+    on_video: FVid,
+) where
+    FImg: FnOnce() + Send + 'static,
+    FVid: FnOnce() + Send + 'static,
+{
+    let base = base_url();
+    let start_ts = chrono::Utc::now().timestamp();
+    let prev_jpg: Vec<u8> = match http
+        .get(format!("{base}/api/{camera}/latest.jpg"))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r.bytes().await.map(|b| b.to_vec()).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+
+    // Step 1: wait for a BRAND-NEW live JPEG frame (up to 24s)
+    let mut got_live = false;
+    let mut img_saved = !need_image;
+    let mut on_img_opt = Some(on_image);
+    for _ in 0..16 {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        if let Ok(resp) = http
+            .get(format!("{base}/api/{camera}/latest.jpg?bbox=1&timestamp=1"))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes().await {
+                    if bytes.len() > 4000 && bytes.starts_with(&[0xFF, 0xD8]) && bytes.as_ref() != prev_jpg.as_slice() {
+                        got_live = true;
+                        if !img_saved {
+                            if let Some(parent) = jpg_dest.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            if std::fs::write(&jpg_dest, &bytes).is_ok() {
+                                img_saved = true;
+                                if let Some(cb) = on_img_opt.take() {
+                                    cb();
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if !got_live {
+        warn!("Frigate wake media: no fresh frame arrived for {camera} within 24s");
+        return;
+    }
+
+    // Step 2: create a manual Frigate retention event (score=0.0 -> ignored by Dari's AI poller so zero dup notif,
+    // while forcing Frigate to flush & retain all 1080p MP4 segments for the whole wake window!)
+    let mut manual_event_id: Option<String> = None;
+    let create_body = serde_json::json!({
+        "sub_label": "Réveil PIR",
+        "score": 0.0,
+        "duration": wake_duration_sec.clamp(20, 180),
+        "include_recording": true,
+        "pre_capture": 10
+    });
+    if let Ok(resp) = http
+        .post(format!("{base}/api/events/{camera}/{label}/create"))
+        .json(&create_body)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<serde_json::Value>().await {
+                manual_event_id = v
+                    .get("event_id")
+                    .or_else(|| v.get("id"))
+                    .and_then(|s| s.as_str())
+                    .map(String::from);
+            }
+        }
+    }
+
+    // Step 3: wait until the wake window has recorded clean segments (works even after camera goes back to sleep!)
+    let elapsed = chrono::Utc::now().timestamp() - start_ts;
+    let target_wait = (wake_duration_sec - 2).clamp(18, 55) - elapsed;
+    if target_wait > 0 {
+        tokio::time::sleep(Duration::from_secs(target_wait as u64)).await;
+    }
+    if let Some(ref feid) = manual_event_id {
+        let _ = http
+            .put(format!("{base}/api/events/{feid}/end"))
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await;
+    }
+
+    // Retry fetching MP4 clip while Frigate flushes final 10s segment from /tmp/cache (0 camera wake!)
+    for attempt in 0..4 {
+        tokio::time::sleep(Duration::from_secs(if attempt == 0 { 4 } else { 5 })).await;
+        let end_ts = chrono::Utc::now().timestamp() + 2;
+        let mut urls = Vec::new();
+        if let Some(ref feid) = manual_event_id {
+            urls.push(format!("{base}/api/events/{feid}/clip.mp4"));
+        }
+        urls.push(format!("{base}/api/{camera}/start/{}/end/{end_ts}/clip.mp4", start_ts - 2));
+        urls.push(format!("{base}/api/{camera}/start/{}/end/{end_ts}/preview.mp4", start_ts - 2));
+        for url in urls {
+            if let Ok(resp) = http.get(&url).timeout(Duration::from_secs(25)).send().await {
+                if resp.status().is_success() {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if is_valid_mp4(&bytes) {
+                            if let Some(parent) = mp4_dest.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            if std::fs::write(&mp4_dest, &bytes).is_ok() {
+                                info!("Archived Frigate wake MP4 clip for {camera} ({} KB)", bytes.len() / 1024);
+                                on_video();
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    warn!("Frigate wake media: MP4 clip unavailable for {camera}");
+}
+
 /// Long-running background poller on Frigate NVR `/api/events` + auto-sleep enforcement.
 pub async fn run_event_poller<F, R>(http: reqwest::Client, on_reconnect: R, on_hit: F)
 where
