@@ -722,8 +722,8 @@ pub async fn capture_wake_media<FImg, FVid>(
     let mut got_live = false;
     let mut on_img_opt = Some(on_image);
     let mut stream_active = false;
-    for _ in 0..20 {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+    for _ in 0..42 {
+        tokio::time::sleep(Duration::from_millis(600)).await;
         if !stream_active {
             if let Ok(sr) = http
                 .get(format!("{base}/api/stats"))
@@ -740,7 +740,7 @@ pub async fn capture_wake_media<FImg, FVid>(
                         .unwrap_or(0.0);
                     if fps > 0.2 {
                         stream_active = true;
-                        tokio::time::sleep(Duration::from_millis(2000)).await;
+                        tokio::time::sleep(Duration::from_millis(500)).await;
                     } else {
                         continue;
                     }
@@ -855,8 +855,31 @@ pub async fn capture_wake_media<FImg, FVid>(
                             if let Some(parent) = mp4_dest.parent() {
                                 let _ = std::fs::create_dir_all(parent);
                             }
-                            if std::fs::write(&mp4_dest, &bytes).is_ok() {
-                                info!("Archived Frigate wake MP4 clip for {camera} ({} KB)", bytes.len() / 1024);
+                            let tmp_raw = mp4_dest.with_extension("raw.mp4");
+                            let tmp_fast = mp4_dest.with_extension("fast.mp4");
+                            let saved = if std::fs::write(&tmp_raw, &bytes).is_ok() {
+                                let remux_ok = tokio::process::Command::new("/usr/bin/ffmpeg")
+                                    .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+                                    .arg(&tmp_raw)
+                                    .args(["-c", "copy", "-movflags", "+faststart"])
+                                    .arg(&tmp_fast)
+                                    .status()
+                                    .await
+                                    .map(|st| st.success())
+                                    .unwrap_or(false);
+                                if remux_ok && std::fs::metadata(&tmp_fast).map(|m| m.len() >= 4096).unwrap_or(false) {
+                                    let _ = std::fs::remove_file(&tmp_raw);
+                                    std::fs::rename(&tmp_fast, &mp4_dest).is_ok()
+                                } else {
+                                    let _ = std::fs::remove_file(&tmp_fast);
+                                    std::fs::rename(&tmp_raw, &mp4_dest).is_ok()
+                                }
+                            } else {
+                                std::fs::write(&mp4_dest, &bytes).is_ok()
+                            };
+                            if saved {
+                                let kb = std::fs::metadata(&mp4_dest).map(|m| m.len() / 1024).unwrap_or(bytes.len() as u64 / 1024);
+                                info!("Archived Frigate wake +faststart MP4 clip for {camera} ({kb} KB)");
                                 on_video();
                                 return;
                             }

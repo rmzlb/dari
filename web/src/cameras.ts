@@ -191,9 +191,9 @@ export class CamerasPage implements Page {
   private pausedRtc: Record<string, boolean> = {};
   private wallMode: "live" | "auto" | "pause" = (() => {
     const saved = localStorage.getItem("dari_cams_wall_mode");
-    if (saved === "live" || saved === "auto" || saved === "pause") return saved;
-    return localStorage.getItem("dari_cams_all_paused") === "1" ? "pause" : "auto";
+    return saved === "live" ? "live" : "auto";
   })();
+  private pendingArrivalPeek = false;
   private get allPaused(): boolean { return this.wallMode === "pause"; }
   private set allPaused(v: boolean) { this.wallMode = v ? "pause" : "live"; localStorage.setItem("dari_cams_wall_mode", this.wallMode); }
   private autoSlept = false;
@@ -336,8 +336,10 @@ export class CamerasPage implements Page {
     window.addEventListener("wheel", this.onActivity, { passive: true });
     window.addEventListener("touchstart", this.onActivity, { passive: true });
     this.timers.push(window.setInterval(() => this.checkIdleBattery(), 5_000));
+    this.readHashIntent();
     this.peekTimer = window.setInterval(() => this.tickPeek(), 1_000);
     if (this.wallMode === "auto" && !this.pendingRouteSlug) {
+      this.pendingArrivalPeek = true;
       this.peekUntil = Date.now() + 35_000;
       this.peekDone = false;
     }
@@ -346,7 +348,6 @@ export class CamerasPage implements Page {
     this.flow = new HaFlow(S.homeId, () => loadHa());
     this.timers.push(window.setInterval(() => this.refreshSnapshots(), 45_000));
     if (!isPrimary()) this.timers.push(window.setInterval(() => loadHa(), 60_000));
-    this.readHashIntent();
     root.addEventListener("pointerenter", this.onCardHoverIn, true);
     root.addEventListener("pointerleave", this.onCardHoverOut, true);
     this.render();
@@ -456,7 +457,7 @@ export class CamerasPage implements Page {
   update(t: Topic): void {
     if (t === "cameras" || t === "ha" || t === "snap" || t === "placements" || t === "homes") this.render();
     if (t === "notifs" || t === "home") void this.loadEvents();
-    if (t === "home") { void this.loadCamConfigs(); this.connectCamSse(); }
+    if (t === "home") { this.pausedRtc = {}; this.frozenPosters.clear(); if (this.wallMode === "auto" && !this.selectedCam) { this.pendingArrivalPeek = true; this.peekUntil = Date.now() + 35_000; } void this.loadCamConfigs(); this.connectCamSse(); }
     if (t === "homes" || t === "home") this.pt?.refresh();
   }
 
@@ -587,6 +588,9 @@ export class CamerasPage implements Page {
       if (!this.supportsRtc(c.entity_id)) continue;
       if (this.isWiredEntity(c.entity_id) || this.isReachableForAutoPeek(c)) {
         this.pausedRtc[c.entity_id] = false;
+        const card = this.root.querySelector<HTMLElement>(`[data-ha-cam="${CSS.escape(c.entity_id)}"]`);
+        const ov = card?.querySelector<HTMLElement>("[data-play-ov]");
+        if (ov) ov.hidden = true;
       }
     }
     this.startActiveRtc();
@@ -928,8 +932,9 @@ export class CamerasPage implements Page {
       if (!this.pausedRtc[c.entity_id] && !this.rtcSessions.has(c.entity_id)) {
         const isBlink = c.supports_webrtc === false && c.supports_blink_live;
         let delay = 0;
-        if (isBlink && !isWired && !this.selectedCam) {
-          delay = batteryBlinkIdx * 3_800;
+        const usesSyncRadio = isBlink && c.wired !== true;
+        if (usesSyncRadio && !this.selectedCam) {
+          delay = batteryBlinkIdx * 4_500;
           batteryBlinkIdx += 1;
         }
         this.startOneRtc(c.entity_id, delay);
@@ -1299,6 +1304,19 @@ export class CamerasPage implements Page {
       this.selectedCam = null;
       this.updateBreadcrumb(null);
       this.renderCamTabs();
+      this.renderPeekBar();
+    }
+    if (this.pendingArrivalPeek && !this.selectedCam && ha.length > 0 && this.wallMode === "auto") {
+      this.pendingArrivalPeek = false;
+      this.peekUntil = Date.now() + 35_000;
+      this.peekDone = false;
+      for (const c of ha) {
+        if (!this.supportsRtc(c.entity_id)) continue;
+        if (this.isWiredEntity(c.entity_id) || this.isReachableForAutoPeek(c)) {
+          this.pausedRtc[c.entity_id] = false;
+        }
+      }
+      this.renderPeekBar();
     }
     this.startActiveRtc();
   }
