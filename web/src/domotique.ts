@@ -1,5 +1,6 @@
 /* Domotique: live control + 1,200+ searchable Home Assistant brands with official French wizards. */
 import { getJSON, homeApi, send } from "./api";
+import { camName } from "./cam-ui";
 import { HaFlow } from "./ha-flow";
 import { pinButton, PlaceTwin } from "./place";
 import { activeHa, activeHome, canManage, loadHa, S, type Page, type Topic } from "./store";
@@ -53,16 +54,12 @@ interface FrigateCamRow {
   frigate_name: string;
   entity_id: string;
   enabled: boolean;
-  camera_fps: number;
-  connection_quality: string;
   power_mode?: string;
-  wake_duration_sec?: number;
   auto_sleep_in_sec?: number | null;
 }
 
 interface FrigateOverview {
   online: boolean;
-  inference_ms?: number | null;
   cameras: FrigateCamRow[];
 }
 
@@ -228,28 +225,21 @@ export class DomotiquePage implements Page {
       </div>`);
     }
 
-    // 3. Frigate NVR local AI engine rows for this home
+    // 3. Local detection, one row per camera
     for (const fc of fCams) {
-      const ms = f?.inference_ms != null ? `${Math.round(f.inference_ms)} ms` : "CPU";
-      const dur = fc.wake_duration_sec ?? 45;
-      const pm = fc.power_mode ?? "battery_pir";
-      const fmtRem = (sec: number) => sec < 90 ? `${sec} s` : `${Math.ceil(sec / 60)} min`;
-      const sleepTxt = fc.enabled && fc.auto_sleep_in_sec != null && fc.auto_sleep_in_sec > 0
-        ? ` · extinction ${fmtRem(fc.auto_sleep_in_sec)}`
-        : fc.enabled ? " · continu 24h" : "";
+      const cam = ha.cameras.find((c) => c.entity_id === fc.entity_id);
+      const name = camName(cam?.name ?? fc.frigate_name.replace(/_/g, " "));
+      const left = fc.auto_sleep_in_sec;
       const sub = fc.enabled
-        ? (fc.camera_fps > 0 ? `${fc.camera_fps.toFixed(1)} fps · YOLOX ${ms}${sleepTxt}` : `Réveil flux…${sleepTxt}`)
-        : (pm === "battery_pir" ? `Veille PIR · 0 % batterie (réveil auto ${dur} s)` : "En veille · 0 % batterie");
+        ? (left != null && left > 0 ? `Analyse l’image · s’arrête dans ${left < 90 ? `${left} s` : `${Math.ceil(left / 60)} min`}` : "Analyse l’image en continu")
+        : fc.power_mode === "battery_pir" ? "En veille · se réveille au mouvement" : "En veille";
       rows.push(`<div class="row">
-        <span class="nm dm-row-brand">
-          <img class="dm-mini-ico" src="https://brands.home-assistant.io/_/frigate/icon.png" alt="" onerror="this.style.display='none'" />
-          <span><b>Frigate IA · ${esc(fc.frigate_name.replace(/_/g, " "))}</b><small>${esc(sub)}</small></span>
-        </span>
+        <span class="nm dm-row-brand"><span class="dm-mini-ico">${ic("cam", 16)}</span><span><b>Détection · ${esc(name)}</b><small>${esc(sub)}</small></span></span>
         <span style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-          <span class="tag${fc.enabled ? " on" : ""}">${fc.enabled ? "IA active" : (pm === "battery_pir" ? "Veille PIR" : "En veille")}</span>
+          <span class="tag${fc.enabled ? " on" : ""}">${fc.enabled ? "Active" : "Veille"}</span>
           ${ctrl ? (fc.enabled
-            ? `<button type="button" class="btn sm" data-fr-off="${esc(fc.frigate_name)}">Rendormir</button>`
-            : `<button type="button" class="btn sm pri" data-fr-wake="${esc(fc.frigate_name)}|${dur}">Réveil ${dur} s</button><button type="button" class="btn sm" data-fr-eco="${esc(fc.frigate_name)}">30 min</button>`) : ""}
+            ? `<button type="button" class="btn sm" data-fr-off="${esc(fc.frigate_name)}">Arrêter</button>`
+            : `<button type="button" class="btn sm" data-fr-eco="${esc(fc.frigate_name)}">Activer 30 min</button>`) : ""}
         </span>
       </div>`);
     }
@@ -384,20 +374,8 @@ export class DomotiquePage implements Page {
       frOff.disabled = true;
       const r = await send("PUT", homeApi(S.homeId, `/frigate/camera/${encodeURIComponent(frOff.dataset.frOff!)}`), { enabled: false });
       frOff.disabled = false;
-      if (!r.ok) return say(this.root.querySelector('[data-b="msg"]'), r.error ?? "Échec Frigate", "err");
-      say(this.root.querySelector('[data-b="msg"]'), "Frigate IA mis en veille · 0 % batterie ✓", "ok");
-      void this.fetchFrigate();
-      return;
-    }
-    const frWake = t.closest<HTMLButtonElement>("[data-fr-wake]");
-    if (frWake) {
-      const [fname, durS] = frWake.dataset.frWake!.split("|");
-      const dur = Number(durS) || 45;
-      frWake.disabled = true;
-      const r = await send("POST", homeApi(S.homeId, `/frigate/camera/${encodeURIComponent(fname)}/wake`), { duration_sec: dur, reason: "Test Domotique" });
-      frWake.disabled = false;
-      if (!r.ok) return say(this.root.querySelector('[data-b="msg"]'), r.error ?? "Échec réveil Frigate", "err");
-      say(this.root.querySelector('[data-b="msg"]'), `Frigate réveillée ${dur} s — rendormissement auto ensuite ✓`, "ok");
+      if (!r.ok) return say(this.root.querySelector('[data-b="msg"]'), r.error ?? "Échec", "err");
+      say(this.root.querySelector('[data-b="msg"]'), "Détection arrêtée", "ok");
       void this.fetchFrigate();
       return;
     }
@@ -406,8 +384,8 @@ export class DomotiquePage implements Page {
       frEco.disabled = true;
       const r = await send("PUT", homeApi(S.homeId, `/frigate/camera/${encodeURIComponent(frEco.dataset.frEco!)}`), { enabled: true, auto_sleep_min: 30 });
       frEco.disabled = false;
-      if (!r.ok) return say(this.root.querySelector('[data-b="msg"]'), r.error ?? "Échec Frigate", "err");
-      say(this.root.querySelector('[data-b="msg"]'), "Frigate IA activée pour 30 min (mode éco batterie) ✓", "ok");
+      if (!r.ok) return say(this.root.querySelector('[data-b="msg"]'), r.error ?? "Échec", "err");
+      say(this.root.querySelector('[data-b="msg"]'), "Détection active pour 30 min", "ok");
       window.setTimeout(() => void this.fetchFrigate(), 5000);
       return;
     }

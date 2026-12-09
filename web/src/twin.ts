@@ -419,7 +419,7 @@ export class Twin {
     this.svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
     this.svg.innerHTML = out.join("");
     this.labs.innerHTML = "";
-    this.renderLegend(null);
+    this.renderLegend();
   }
 
   /** Device dots (and camera view cones); in the plan, other levels are faded. */
@@ -438,22 +438,15 @@ export class Twin {
     return out.join("");
   }
 
-  /** Narrow stage: the numbers move to a legend under the building. Always: probable consumers. */
-  private renderLegend(f: TwinFrame | null): void {
-    const items: string[] = [];
-    if (f && !f.quiet) {
-      if (f.hasSolar) items.push(`<span class="${f.prodKw >= 0.03 ? "sol" : ""}"><em>Soleil</em>${kw(f.prodKw)}</span>`);
-      if (Math.abs(f.gridKw) > 0.02) items.push(`<span><em>${f.gridKw >= 0 ? "Réseau" : "Export"}</em>${kw(Math.abs(f.gridKw))}</span>`);
-      if (f.refKw != null) items.push(`<span class="ref"><em>${esc(f.refLabel ?? "An dernier")}</em>${kw(f.refKw)}</span>`);
-      if (f.consKw != null && f.refKw != null && f.consKw > f.refKw * 1.3 + 0.3) items.push(`<span class="alr">+${kw(f.consKw - f.refKw)}</span>`);
-    }
+  /** Probable consumers under the building; the numbers stay in the page hero, never repeated here. */
+  private renderLegend(): void {
     const cons = this.consumers.map((c) => `<span class="tw-c${c.active ? " on" : ""}" title="${esc(c.note)}"><i></i>${esc(c.label)}${c.kw != null ? ` <b>${kw(c.kw)}</b>` : ""}</span>`);
-    this.leg.innerHTML = `${items.length ? `<div class="tw-nums">${items.join("")}</div>` : ""}${cons.length ? `<div class="tw-cons">${cons.join("")}</div>` : ""}`;
+    this.leg.innerHTML = cons.length ? `<div class="tw-cons">${cons.join("")}</div>` : "";
   }
 
   private labels(W: number, cam: Cam, sh: Shape, f: TwinFrame | null, refPt: P2 | null, over: boolean, zOf: (k: number) => number): void {
     const narrow = W < 520;
-    this.renderLegend(narrow ? f : null);
+    this.renderLegend();
     if (!f || narrow || f.quiet) {
       this.labs.innerHTML = "";
       return;

@@ -1,7 +1,8 @@
 /* Dedicated Notifications center (#notifs): per-home AI camera events (Nest/Blink/Reolink),
    LAN security alerts, energy events, plus optional native browser/OS push alerts. */
 import { homeApi, send } from "./api";
-import { activeHome, activeNotifs, loadNotifs, S, type Page, type Topic } from "./store";
+import { eventCamName } from "./cam-ui";
+import { activeHa, activeHome, activeNotifs, loadNotifs, S, type Page, type Topic } from "./store";
 import type { NotificationItem } from "./types";
 import { esc, ic } from "./ui";
 
@@ -70,7 +71,7 @@ export class NotifsPage implements Page {
   }
 
   update(t: Topic): void {
-    if (t === "notifs" || t === "homes") this.render();
+    if (t === "notifs" || t === "homes" || t === "ha") this.render();
   }
 
   unmount(): void {
@@ -111,22 +112,24 @@ export class NotifsPage implements Page {
       return;
     }
 
+    const cams = activeHa()?.cameras ?? [];
     listEl.innerHTML = items.map((n) => {
+      const detail = n.entity_id ? eventCamName(n, cams) : n.detail;
       const imgUrl = n.has_image ? homeApi(S.homeId, `/notifications/${n.id}/image`) : "";
       const vidUrl = n.has_video ? homeApi(S.homeId, `/notifications/${n.id}/video`) : "";
       const thumb = (imgUrl || vidUrl)
-        ? `<button type="button" class="nf-thumb" data-zoom="${esc(imgUrl)}" data-zvid="${esc(vidUrl)}" data-ztitle="${esc(n.title)}" data-zsub="${esc(`${n.detail} · ${relTime(n.ts)}`)}">${imgUrl ? `<img src="${esc(imgUrl)}" alt="" loading="lazy" />` : catIcon(n.category)}</button>`
+        ? `<button type="button" class="nf-thumb" data-zoom="${esc(imgUrl)}" data-zvid="${esc(vidUrl)}" data-ztitle="${esc(n.title)}" data-zsub="${esc(`${detail} · ${relTime(n.ts)}`)}" aria-label="Agrandir ${esc(n.title)}">${imgUrl ? `<img src="${esc(imgUrl)}" alt="" loading="lazy" />` : catIcon(n.category)}</button>`
         : `<span class="nf-ico">${catIcon(n.category)}</span>`;
       return `
       <div class="nf-row${n.read ? "" : " unread"}${n.severity === "alert" ? " sev-alert" : ""}">
         ${thumb}
         <div class="nf-main">
           <div class="nf-top"><b>${esc(n.title)}</b><span class="nf-time">${esc(relTime(n.ts))}</span></div>
-          ${n.detail ? `<p class="nf-det">${esc(n.detail)}</p>` : ""}
+          ${detail ? `<p class="nf-det">${esc(detail)}</p>` : ""}
         </div>
         <div class="nf-acts">
           <a class="btn sm" href="${catHref(n.category)}">Voir</a>
-          ${!n.read ? `<button type="button" class="btn sm" data-read="${n.id}" title="Marquer lu">${ic("check", 13)}</button>` : ""}
+          ${!n.read ? `<button type="button" class="btn sm" data-read="${n.id}" aria-label="Marquer comme lu">${ic("check", 13)}</button>` : ""}
           <button type="button" class="ibtn" data-del="${n.id}" aria-label="Supprimer">${ic("x", 14)}</button>
         </div>
       </div>`;

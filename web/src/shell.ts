@@ -10,6 +10,8 @@ const DARI_MARK = `<svg width="30" height="30" viewBox="0 0 64 64" fill="none" a
 export const SECTION_LABEL: Record<Section, string> = { energy: "Énergie", network: "Réseau", cameras: "Caméras", domotique: "Domotique", notifs: "Notifications", settings: "Réglages" };
 const SECTION_ICON: Record<Section, string> = { energy: "zap", network: "wifi", cameras: "cam", domotique: "bulb", notifs: "bell", settings: "sliders" };
 const NET_KINDS = ["new_mac", "freebox_cpu", "freebox_upload", "freebox_offline"];
+/** An anomaly older than this is history: it no longer floats over the page. */
+const ALERT_FRESH_SEC = 3600;
 const SETTINGS_TABS: [string, string, boolean][] = [["maison", "Maison", false], ["acces", "Accès", false], ["tarifs", "Tarifs et alertes", true], ["historique", "Historique", true], ["sources", "Sources", true], ["appareils", "Appareils", true]];
 
 interface Cmd { group: string; label: string; hint: string; icon: string; run: () => void; }
@@ -20,6 +22,7 @@ export class Shell {
   private sel = 0;
   private lastFocus: HTMLElement | null = null;
   private pendingInvite: string | null = null;
+  private hiddenAlerts = new Set<number>();
 
   constructor(private root: HTMLElement) {
     root.innerHTML = `
@@ -45,10 +48,10 @@ export class Shell {
           <button type="button" class="ibtn drw-x" data-act="drawer-close" aria-label="Fermer le menu">${ic("x", 17)}</button>
         </div>
         <nav class="drw-nav" aria-label="Sections">
-          ${SECTIONS.map((s, i) => `<a href="#${s}" data-nav="${s}" data-drw-close>
+          ${SECTIONS.map((s) => `<a href="#${s}" data-nav="${s}" data-drw-close>
             <span class="drw-ic">${ic(SECTION_ICON[s], 18)}</span>
             <span class="drw-lb">${SECTION_LABEL[s]}</span>
-            ${s === "notifs" ? `<span class="drw-badge" data-b="drw-nf-badge" hidden></span>` : `<kbd class="drw-k">${i + 1}</kbd>`}
+            ${s === "notifs" ? `<span class="drw-badge" data-b="drw-nf-badge" hidden></span>` : ""}
           </a>`).join("")}
         </nav>
         <div class="drw-sep"></div>
@@ -180,14 +183,17 @@ export class Shell {
     if (dw) dw.innerHTML = w && w.temp_c != null ? `${nf(w.temp_c, 0)}° · ${esc(w.condition)}` : "";
   }
 
+  /** What is happening now floats over the page (nothing moves); older anomalies stay in their section. */
   private renderAlerts(): void {
-    const el = this.q("alerts");
-    const list = isPrimary() ? (S.snap?.active_anomalies ?? []).filter((a) => !a.ack) : [];
-    if (!list.length) { el.innerHTML = ""; return; }
-    const a: AnomalyRecord = list[0], to = NET_KINDS.includes(a.kind) ? "#network" : "#energy";
-    el.innerHTML = `<div class="alert-bar">${ic("alert", 15)}<span class="lb"><b>${esc(a.title)}</b><span>${esc(a.detail)}</span></span>
+    const el = this.q("alerts"), now = Date.now() / 1000;
+    const list = isPrimary() ? (S.snap?.active_anomalies ?? []).filter((a) => !a.ack && now - a.ts < ALERT_FRESH_SEC && !this.hiddenAlerts.has(a.id)) : [];
+    const a: AnomalyRecord | undefined = list[0];
+    const html = a ? `<div class="alert-bar" role="status">${ic("alert", 15)}<span class="lb"><b>${esc(a.title)}</b><span>${esc(a.detail)}</span></span>
       <em>${hm(a.ts)}${list.length > 1 ? ` · +${list.length - 1}` : ""}</em>
-      <a class="btn sm" href="${to}">Voir</a>${canManagePrimary() ? `<button type="button" class="btn sm" data-ack="${a.id}">Acquitter</button>` : ""}</div>`;
+      <a class="btn sm" href="${NET_KINDS.includes(a.kind) ? "#network" : "#energy"}">Voir</a>${canManagePrimary()
+        ? `<button type="button" class="btn sm" data-ack="${a.id}">Acquitter</button>`
+        : `<button type="button" class="ibtn" data-alert-hide="${a.id}" aria-label="Masquer l’alerte">${ic("x", 14)}</button>`}</div>` : "";
+    if (el.dataset.html !== html) { el.dataset.html = html; el.innerHTML = html; }
   }
 
   /* ── ⌘K ─────────────────────────────────────────────────────────── */
@@ -332,6 +338,8 @@ export class Shell {
     if (home) { this.closeMenu(); this.setDrawer(false); switchHome(home.dataset.home!); return; }
     const ck = t.closest<HTMLElement>("[data-ck]");
     if (ck) return this.runCk(Number(ck.dataset.ck));
+    const hide = t.closest<HTMLElement>("[data-alert-hide]");
+    if (hide) { this.hiddenAlerts.add(Number(hide.dataset.alertHide)); return this.renderAlerts(); }
     const ack = t.closest<HTMLButtonElement>("[data-ack]");
     if (ack) {
       ack.disabled = true;

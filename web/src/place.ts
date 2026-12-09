@@ -91,6 +91,7 @@ export class PlaceTwin {
       .map((p) => ({ id: p.key, x: p.x!, y: p.y!, level: p.level, label: byKey.get(p.key)!.label, tone: byKey.get(p.key)!.tone, angle: this.kind === "camera" ? p.angle ?? 0 : null }));
     this.twin.setMarkers(markers);
     const item = this.armed ? byKey.get(this.armed) : undefined;
+    this.el.hidden = !item && !S.placements.some((p) => p.kind === this.kind && p.x != null);
     if (!item) {
       this.armed = null;
       this.twin.setPlan(null);

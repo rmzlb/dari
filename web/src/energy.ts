@@ -1,4 +1,4 @@
-/* Energy page: live reading next to the twin, deviations vs last year, then history, cost per month, comparator and detail. */
+/* Energy page: live reading next to the twin, one sentence that explains it, the comparison that says the most, then history, cost per month, comparator and detail. */
 import { getJSON, homeApi, send } from "./api";
 import { alpha, axisLabel, mountChart, palette, tipRow, tooltip } from "./charts";
 import { Comparator } from "./compare";
@@ -8,10 +8,12 @@ import { sunPosition, type P3 } from "./geometry";
 import { EPISODE_LABEL, HistoryExplorer, type HoverInfo } from "./history";
 import { activeHa, activeHome, activeWeather, canManage, isPrimary, loadHa, S, type Page, type Topic } from "./store";
 import { modelFromHome, Twin, type TwinConsumer } from "./twin";
-import type { Comparison, EnergySummary, LoadKey, LoadsReport, Metric, Unit } from "./types";
-import { ago, chip, dayMonth, delta, esc, eur, hm, ic, isoDay, kwh, nf, say } from "./ui";
+import type { Comparison, EnergySummary, Episode, LoadKey, LoadsReport, Metric, Unit } from "./types";
+import { ago, chip, dayMonth, delta, esc, eur, hm, ic, isoDay, kwh, nf, say, type Delta } from "./ui";
 
 const UNIT_CAP: Record<Unit, string> = { day: "Jour", week: "Semaine", month: "Mois", year: "Année" };
+const UNIT_NOW: Record<Unit, string> = { day: "Aujourd’hui", week: "Cette semaine", month: "Ce mois-ci", year: "Cette année" };
+type GapRow = { c: Comparison; a: number; b: number; d: Delta | null; total: number; score: number };
 const NIGHT: { alt: number; dir: P3 } = { alt: -90, dir: [0, 0, 1] };
 const GEG_DATE = new Intl.DateTimeFormat("fr-FR", { dateStyle: "medium", timeZone: "UTC" });
 const GEG_DAY = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "short", timeZone: "UTC" });
@@ -70,6 +72,7 @@ export class EnergyPage implements Page {
   private gegPeriods: GegPeriod[] = [];
   private gegChart: ReturnType<typeof mountChart> | null = null;
   private gegUnit: GegUnit = "period";
+  private episode: Episode | null = null;
 
   mount(root: HTMLElement): void {
     this.root = root;
@@ -81,13 +84,14 @@ export class EnergyPage implements Page {
             <div class="cap" data-b="hcap">Conso</div>
             <div class="hero" data-b="hero"><span class="na">—</span></div>
             <div class="stats" data-b="stats"></div>
+            ${this.primary ? `<p class="en-insight" data-b="insight"></p>` : ""}
           </div>
           <div class="en-twin" data-b="twin"></div>
           ${this.primary ? `<div class="en-gaps">
             <div class="gp-h"><span class="cap">Vs l’an dernier</span>
               <div class="seg" role="group" aria-label="Mesure"><button type="button" data-metric="cons">Conso</button><button type="button" data-metric="prod">Production</button></div>
             </div>
-            <div class="gp-grid" data-b="gaps">${(["day", "week", "month", "year"] as Unit[]).map((u) => `<div class="gp zone sk"><span class="cap">${UNIT_CAP[u]}</span><b>—</b></div>`).join("")}</div>
+            <div class="gp-one" data-b="gaps"><div class="gp zone sk"><span class="cap">Mois</span><b>—</b><span class="gp-bar"></span><span class="s">—</span></div></div>
           </div>` : `<div class="en-gaps" data-b="side"></div>`}
         </div>
         ${this.primary ? `
@@ -283,7 +287,10 @@ export class EnergyPage implements Page {
 
   private async loadLoads(): Promise<void> {
     const r = await getJSON<LoadsReport>(homeApi(S.homeId, "/energy/loads"));
-    if (r?.available && this.twin) this.twin.setConsumers(consumers(r, Date.now() / 1000));
+    if (!r?.available || !this.twin) return;
+    this.twin.setConsumers(consumers(r, Date.now() / 1000));
+    this.episode = r.episode;
+    this.renderInsight();
   }
 
   private onHover(h: HoverInfo | null): void {
@@ -381,30 +388,49 @@ export class EnergyPage implements Page {
     });
   }
 
-  private renderGaps(): void {
-    const sm = this.summary;
-    if (!sm || !this.primary) return;
-    const m = this.metric, cons = m === "cons";
-    const rows = sm.periods.map((c: Comparison) => {
+  private gapRows(m: Metric): GapRow[] {
+    const cons = m === "cons";
+    return (this.summary?.periods ?? []).map((c) => {
       const a = cons ? c.cmp.a_cons : c.cmp.a_prod, b = cons ? c.cmp.b_cons : c.cmp.b_prod;
       const d = delta(a, b, m), total = cons ? c.a.totals.cons_kwh : c.a.totals.prod_kwh;
       return { c, a, b, d, total, score: d && d.tone !== "flat" ? Math.abs(Math.log(d.ratio)) : 0 };
     });
-    const best = rows.reduce((i, r, k) => (r.score > (rows[i]?.score ?? 0) ? k : i), -1);
-    this.set("gaps", rows.map((r, k) => {
-      const lit = k === best, max = Math.max(r.a, r.b, 1e-6);
-      const partial = r.c.cmp.coverage > 0 && r.c.cmp.coverage < 0.9;
-      const refTxt = r.b > 0.05 ? `${kwh(r.b)} kWh${partial ? " · partiel" : ""}` : "pas de données";
-      const f = cons && r.c.in_progress ? r.c.forecast : null, last = r.c.b_full.cost_eur, diff = f ? f.cost_eur - last : 0;
-      const fTxt = f ? `<span class="s gp-f">≈ ${eur(f.cost_eur)} prévus${last > 0.5 ? ` · <b class="${diff > 0.5 ? "alr" : diff < -0.5 ? "ok" : ""}">${diff >= 0 ? "+" : "−"}${eur(Math.abs(diff))}</b> vs ${esc(r.c.b.start.slice(0, 4))}` : ""}</span>` : "";
-      const temps = r.c.temp_a != null && r.c.temp_b != null ? ` · ${nf(r.c.temp_a, 1)} °C en moyenne contre ${nf(r.c.temp_b, 1)} °C l’an dernier` : "";
-      return `<button type="button" class="gp ${lit ? "lit" : "zone"}" data-gap="${r.c.unit}" aria-label="Comparer ${UNIT_CAP[r.c.unit]}" title="${f ? `Fin de période estimée au rythme des 7 derniers jours : ${kwh(f.cons_kwh)} kWh` : ""}${temps}">
+  }
+
+  /** The period that differs most from last year (the month when none does). */
+  private topGap(m: Metric): GapRow | null {
+    const rows = this.gapRows(m);
+    return rows.reduce<GapRow | null>((best, r) => (!best || r.score > best.score ? r : best), rows.find((r) => r.c.unit === "month") ?? null);
+  }
+
+  /** One sentence under the hero: what explains the consumption, else how it compares with last year. */
+  private renderInsight(): void {
+    if (!this.primary) return;
+    const e = this.episode, top = this.topGap("cons");
+    let html = "";
+    if (e?.ongoing && e.excess_eur >= 1) html = `${esc(e.label || EPISODE_LABEL[e.probable].replace(" probable", ""))} depuis le ${dayMonth(e.start)} : <b>+${eur(e.excess_eur)}</b> au-dessus de vos habitudes.`;
+    else if (top?.d) html = top.d.tone === "flat" ? `${UNIT_NOW[top.c.unit]}, comme l’an dernier.` : `${UNIT_NOW[top.c.unit]} : <b>${top.d.txt}</b> par rapport à l’an dernier.`;
+    this.set("insight", html);
+  }
+
+  /** A single comparison card, the one that says the most; the comparator below holds every period. */
+  private renderGaps(): void {
+    if (!this.summary || !this.primary) return;
+    const m = this.metric, cons = m === "cons", r = this.topGap(m);
+    this.renderInsight();
+    if (!r) return;
+    const max = Math.max(r.a, r.b, 1e-6);
+    const partial = r.c.cmp.coverage > 0 && r.c.cmp.coverage < 0.9;
+    const refTxt = r.b > 0.05 ? `${kwh(r.b)} kWh${partial ? " · partiel" : ""}` : "pas de données";
+    const f = cons && r.c.in_progress ? r.c.forecast : null, last = r.c.b_full.cost_eur, diff = f ? f.cost_eur - last : 0;
+    const fTxt = f ? `<span class="s gp-f">≈ ${eur(f.cost_eur)} prévus${last > 0.5 ? ` · <b class="${diff > 0.5 ? "alr" : diff < -0.5 ? "ok" : ""}">${diff >= 0 ? "+" : "−"}${eur(Math.abs(diff))}</b> vs ${esc(r.c.b.start.slice(0, 4))}` : ""}</span>` : "";
+    const temps = r.c.temp_a != null && r.c.temp_b != null ? ` · ${nf(r.c.temp_a, 1)} °C en moyenne contre ${nf(r.c.temp_b, 1)} °C l’an dernier` : "";
+    this.set("gaps", `<button type="button" class="gp zone" data-gap="${r.c.unit}" aria-label="Comparer ${UNIT_CAP[r.c.unit]}" title="${f ? `Fin de période estimée au rythme des 7 derniers jours : ${kwh(f.cons_kwh)} kWh` : ""}${temps}">
         <span class="gp-t"><span class="cap">${UNIT_CAP[r.c.unit]} <em>${esc(r.c.a.label)}</em></span>${chip(r.d)}</span>
         <b>${kwh(r.total)}<small>kWh</small></b>
         <span class="gp-bar${cons ? "" : " sol"}"><i style="width:${((r.a / max) * 100).toFixed(1)}%"></i>${r.b > 0.05 ? `<u style="left:${((r.b / max) * 100).toFixed(1)}%"></u>` : ""}</span>
         <span class="s">${r.c.in_progress ? "même point " : ""}${esc(r.c.b.label)} · ${refTxt}</span>
         ${fTxt}
-      </button>`;
-    }).join(""));
+      </button>`);
   }
 }

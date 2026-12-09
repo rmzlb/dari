@@ -136,7 +136,7 @@ export class HomeSettings {
               <div class="ha-mig">
                 <div class="ha-mig-hd">
                   <b>Migrer une ancienne config Home Assistant</b>
-                  <small>Importer une sauvegarde <code>.tar</code> ou un fichier <code>core.config_entries</code> directement dans <b>${esc(h.name)}</b> (sans deuxième serveur HA).</small>
+                  <small>Importer une sauvegarde <code>.tar</code> ou un fichier <code>core.config_entries</code> directement dans <b>${esc(h.name)}</b> (sans deuxième serveur Home Assistant).</small>
                 </div>
                 <label class="btn sm ha-file-btn">
                   ${ic("upload", 13)} Choisir un fichier (.tar / core.config_entries)

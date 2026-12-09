@@ -1,6 +1,7 @@
 /* Settings: tabs routed as #settings/<tab>. Bulle-only tabs (telemetry, LAN) appear for its owners and admins. */
 import { getJSON, homeApi, send } from "./api";
-import { activeHome, canManage, canManagePrimary, emit, isPrimary, loadAccess, loadHomes, loadMembers, S, type Page, type Topic } from "./store";
+import { camName } from "./cam-ui";
+import { activeHa, activeHome, canManage, canManagePrimary, emit, isPrimary, loadAccess, loadHomes, loadMembers, S, type Page, type Topic } from "./store";
 import { HomeSettings } from "./settings-home";
 import type { AccessEmailsResponse, AppSettings, HomeMember, ImportSummaryCsv, ImportSummaryLinky, TelemetrySnapshot } from "./types";
 import { esc, ic, nf, say, val } from "./ui";
@@ -14,6 +15,13 @@ const TABS: [Tab, string, boolean][] = [
 const field = (label: string, input: string, wide = false) => `<label${wide ? ' class="wide"' : ""}>${label}${input}</label>`;
 const num = (k: string, v: number, attrs = "") => `<input data-f="${k}" type="number" value="${v}" ${attrs} />`;
 const sel = (k: string, v: string, opts: [string, string][]) => `<select data-f="${k}">${opts.map(([o, l]) => `<option value="${o}"${o === v ? " selected" : ""}>${l}</option>`).join("")}</select>`;
+
+interface DetectionStatus {
+  online: boolean;
+  model_name?: string;
+  inference_ms?: number | null;
+  cameras: { frigate_name: string; entity_id: string; enabled: boolean; camera_fps: number; connection_quality: string }[];
+}
 
 export class SettingsPage implements Page {
   private root!: HTMLElement;
@@ -90,7 +98,10 @@ export class SettingsPage implements Page {
     else if (!snap) body.innerHTML = `<span class="empty">Connexion…</span>`;
     else if (this.tab === "tarifs") body.innerHTML = this.tariffs(snap);
     else if (this.tab === "historique") body.innerHTML = this.imports(snap);
-    else if (this.tab === "sources") body.innerHTML = this.sources(snap);
+    else if (this.tab === "sources") {
+      body.innerHTML = this.sources(snap);
+      void this.loadDetection();
+    }
     else {
       body.innerHTML = `<div class="zone"><div class="dt-h"><span class="cap">Appareils du réseau</span>
         <span class="tools"><input type="search" data-f="dev-q" value="${esc(this.devSearch)}" placeholder="Nom, IP, MAC…" aria-label="Rechercher" /><button type="button" class="btn sm" data-act="dev-active" aria-pressed="${this.devActive}">En ligne</button></span></div>
@@ -252,8 +263,9 @@ export class SettingsPage implements Page {
         <div class="rows">
           ${link("Enphase Envoy", en.info.reachable, `${esc(src.enphase_ip)} · ${en.inverters.length} micro-onduleurs`)}
           ${link("Freebox", fb.info.reachable, `${esc(fb.info.box_model_name ?? "")} · ${fb.hosts.filter((h) => h.active).length} appareils actifs`)}
-          ${link("Relais caméras go2rtc", !!src.go2rtc_online, `${src.cameras_count ?? 0} flux`)}
+          ${link("Relais vidéo", !!src.go2rtc_online, `${src.cameras_count ?? 0} flux`)}
         </div>
+        <div class="rows" data-b="detection"></div>
         ${fb.security.double_nat_detected ? `<p class="warn">${ic("alert", 14)} Deco en mode routeur : les appareils derrière lui sont invisibles. App Deco → Avancé → Mode de fonctionnement → Point d’accès.</p>` : ""}
       </div>
       <div class="zone"><div class="dt-h"><span class="cap">Enphase</span><a class="cap" href="https://entrez.enphaseenergy.com/" target="_blank" rel="noopener">Jeton ${ic("ext", 12)}</a></div>
@@ -263,6 +275,18 @@ export class SettingsPage implements Page {
           <div class="acts"><button type="button" class="btn pri" data-act="save-enphase">Mettre à jour</button><span class="msg" data-b="enp-msg"></span></div>
         </div></div>
     </div>`;
+  }
+
+  /** The detection engine's technical state: the camera pages stay free of it. */
+  private async loadDetection(): Promise<void> {
+    const r = await getJSON<DetectionStatus>(homeApi(S.homeId, "/frigate/status"));
+    if (!r || this.tab !== "sources") return;
+    const cams = activeHa()?.cameras ?? [];
+    const row = (ok: boolean, name: string, detail: string, tag: string) => `<div class="row"><i class="dot ${ok ? "ok" : ""}"></i><span class="nm">${esc(name)}<small>${esc(detail)}</small></span><span class="tag">${esc(tag)}</span></div>`;
+    this.set("detection", [
+      row(r.online, "Détection locale", `${r.model_name ?? "—"} · ${r.inference_ms != null ? `${Math.round(r.inference_ms)} ms par image` : "—"}`, r.online ? "connecté" : "hors ligne"),
+      ...r.cameras.map((c) => row(c.enabled, camName(cams.find((x) => x.entity_id === c.entity_id)?.name ?? c.frigate_name), `${c.camera_fps.toFixed(1)} images/s · flux ${c.connection_quality}`, c.enabled ? "analyse" : "veille")),
+    ].join(""));
   }
 
   /* ── Appareils ─────────────────────────────────────────────────── */
