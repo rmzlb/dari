@@ -793,6 +793,7 @@ export class CamerasPage implements Page {
     const src = this.frozenPosters.get(eid)?.url ?? `${url}?t=${t}`;
     return `<a class="cam" href="#cameras/${esc(encodeURIComponent(this.camSlug(eid)))}" data-ha-cam="${esc(eid)}" data-state="${state}">
       <span class="cam-v">
+        <span class="cam-none">${ic("cam", 22)}</span>
         <img alt="" data-snap="${esc(url)}" src="${esc(src)}" onerror="this.dataset.broken='1'" onload="delete this.dataset.broken" />
         ${this.supportsRtc(eid) ? `<video muted playsinline autoplay hidden></video>` : ""}
       </span>

@@ -480,6 +480,7 @@ details.zone > :not(summary) { padding: 0 16px 16px; }
 .cam-v { position: relative; display: block; aspect-ratio: 16 / 9; }
 .cam-v img, .cam-v video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }
 .cam-v img[data-broken] { visibility: hidden; }
+.cam-none { position: absolute; inset: 0; display: grid; place-items: center; color: var(--ink4); }
 .cam[data-state="offline"] .cam-v { opacity: .4; filter: grayscale(1); }
 .cam-cap { position: absolute; inset: auto 0 0; display: flex; align-items: center; gap: 10px; padding: 28px 12px 10px; background: linear-gradient(to top, rgba(0, 0, 0, .74), transparent); pointer-events: none; }
 .cam-cap b { flex: 1; min-width: 0; font: 600 var(--t-md)/1.2 var(--f); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
