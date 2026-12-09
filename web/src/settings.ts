@@ -33,10 +33,11 @@ export class SettingsPage implements Page {
 
   mount(root: HTMLElement): void {
     this.root = root;
-    root.innerHTML = `<section class="set"><nav class="tabs" data-b="tabs" aria-label="Réglages"></nav><div class="set-body" data-b="body"></div></section>`;
+    root.innerHTML = `<section class="set"><h1 class="sr">Réglages</h1><nav class="tabs" data-b="tabs" aria-label="Réglages"></nav><div class="set-body" data-b="body"></div></section>`;
     root.addEventListener("click", this.onClick);
     root.addEventListener("change", this.onChange);
     root.addEventListener("input", this.onInput);
+    root.querySelector('[data-b="tabs"]')?.addEventListener("scroll", this.hintTabs, { passive: true });
     root.addEventListener("dragover", this.onDrag);
     root.addEventListener("dragleave", this.onDrag);
     root.addEventListener("drop", this.onDrag);
@@ -82,10 +83,17 @@ export class SettingsPage implements Page {
     if (el) el.innerHTML = html;
   }
 
+  /** On a narrow screen the tab row scrolls: its right edge fades while tabs hide past it. */
+  private hintTabs = () => {
+    const nav = this.root.querySelector<HTMLElement>('[data-b="tabs"]');
+    if (nav) nav.classList.toggle("more", nav.scrollLeft + nav.clientWidth < nav.scrollWidth - 2);
+  };
+
   private renderTab(): void {
     const ok = this.allowed();
     if (!ok.includes(this.tab)) this.tab = "maison";
     this.set("tabs", TABS.filter(([t]) => ok.includes(t)).map(([t, l]) => `<a href="#settings/${t}" aria-current="${t === this.tab ? "page" : "false"}">${l}</a>`).join(""));
+    this.hintTabs();
     this.home?.destroy();
     this.home = null;
     const body = this.root.querySelector<HTMLElement>('[data-b="body"]')!;

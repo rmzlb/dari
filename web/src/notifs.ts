@@ -46,7 +46,7 @@ export class NotifsPage implements Page {
     root.innerHTML = `<div class="page">
       <div class="dm-hd">
         <div>
-          <h1 class="dm-h1">Notifications · ${esc(h?.name ?? "Maison")}</h1>
+          <h1 class="dm-h1" data-b="title">Notifications · ${esc(h?.name ?? "Maison")}</h1>
           <p class="dm-lead" data-b="sub">Événements IA caméras, sécurité réseau et alertes isolés sur ${esc(h?.name ?? "cette maison")}.</p>
         </div>
         <div class="dm-hd-acts">
@@ -94,6 +94,8 @@ export class NotifsPage implements Page {
     this.renderOsBtn();
     const data = activeNotifs();
     const h = activeHome();
+    const title = this.root.querySelector('[data-b="title"]');
+    if (title && h) title.textContent = `Notifications · ${h.name}`;
     const sub = this.root.querySelector('[data-b="sub"]');
     const listEl = this.root.querySelector('[data-b="list"]');
     if (!listEl) return;

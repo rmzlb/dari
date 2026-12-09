@@ -291,9 +291,19 @@ export class CameraStudio {
     const box = this.el("timeline");
     if (!box) return;
     const start = Date.now() / 1000 - DAY_SEC;
-    const ticks = this.o.events().filter((e) => e.ts >= start).map((it) => {
-      const pct = Math.max(1, Math.min(99, ((it.ts - start) / DAY_SEC) * 100));
-      return `<button type="button" class="cs-tick${it.read ? "" : " is-new"}${this.replayItem?.id === it.id ? " on" : ""}" style="left:${pct.toFixed(2)}%" data-ev="${it.id}" aria-label="${esc(it.title)} à ${hm(it.ts)}"></button>`;
+    // Events closer than 12 px on the track share one tick, which opens the first of them.
+    const near = (12 / (box.clientWidth || 600)) * DAY_SEC;
+    const groups: NotificationItem[][] = [];
+    for (const it of this.o.events().filter((e) => e.ts >= start).sort((a, b) => a.ts - b.ts)) {
+      const g = groups[groups.length - 1];
+      if (g && it.ts - g[0].ts < near) g.push(it);
+      else groups.push([it]);
+    }
+    const ticks = groups.map((g) => {
+      const it = g[0], pct = Math.max(1, Math.min(99, ((it.ts - start) / DAY_SEC) * 100));
+      const label = g.length > 1 ? `${g.length} événements de ${hm(it.ts)} à ${hm(g[g.length - 1].ts)}` : `${it.title} à ${hm(it.ts)}`;
+      const cls = `${g.some((x) => !x.read) ? " is-new" : ""}${g.some((x) => x.id === this.replayItem?.id) ? " on" : ""}${g.length > 1 ? " multi" : ""}`;
+      return `<button type="button" class="cs-tick${cls}" style="left:${pct.toFixed(2)}%" data-ev="${it.id}" aria-label="${esc(label)}"></button>`;
     }).join("");
     box.innerHTML = `<div class="cs-tl-track">${ticks}</div><div class="cs-tl-axis"><span>Il y a 24 h</span><span>Maintenant</span></div>`;
   }

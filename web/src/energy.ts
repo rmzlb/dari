@@ -79,6 +79,7 @@ export class EnergyPage implements Page {
     this.primary = isPrimary();
     root.innerHTML = `
       <section class="en">
+        <h1 class="sr">Énergie</h1>
         <div class="en-top">
           <div class="en-hero">
             <div class="cap" data-b="hcap">Conso</div>

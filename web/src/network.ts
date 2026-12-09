@@ -33,6 +33,7 @@ export class NetworkPage implements Page {
     if (!isPrimary()) return this.mountSecondary();
     root.innerHTML = `
       <section class="nw">
+        <h1 class="sr">Réseau</h1>
         <div class="en-top">
           <div class="en-hero">
             <div class="cap" data-b="hcap">Réseau</div>
@@ -275,6 +276,7 @@ export class NetworkPage implements Page {
   private mountSecondary(): void {
     this.root.innerHTML = `
       <section class="nw">
+        <h1 class="sr">Réseau</h1>
         <div class="en-top">
           <div class="en-hero"><div class="cap" data-b="hcap">Présence</div><div class="hero" data-b="hero"><span class="na">—</span></div></div>
           <div class="en-twin" data-b="twin"></div>

@@ -244,6 +244,7 @@ export class CamerasPage implements Page {
     const admin = isPrimary() && canManagePrimary();
     root.innerHTML = `
       <section class="ca">
+        <h1 class="sr">Caméras</h1>
         <div class="ca-bar" data-b="bar"></div>
         <section class="zone ca-plan" data-b="plan" hidden>
           <div class="ca-twin" data-b="twin"></div>

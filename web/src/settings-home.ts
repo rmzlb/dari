@@ -3,7 +3,7 @@ import { homeApi, send } from "./api";
 import { area, centroid, sunPosition, type P2 } from "./geometry";
 import { activeHome, canManage, loadHa, loadHomes, loadWeather, S, switchHome } from "./store";
 import { GENERIC_HOUSE, modelFromHome, Twin, type TwinModel } from "./twin";
-import type { Building, HomePublic, ModelLookup } from "./types";
+import type { Building, HomeModel, HomePublic, ModelLookup } from "./types";
 import { esc, ic, nf, say, val } from "./ui";
 
 interface HaImportItem {
@@ -46,17 +46,25 @@ function describe(b: Building | null | undefined, generic: boolean): string {
   return [`${nf(b.area_m2)} m²`, b.levels ? `${b.levels} niveau${b.levels > 1 ? "x" : ""}` : "", `${nf(b.height_m, 1)} m`, b.usage].filter(Boolean).join(" · ");
 }
 
-function describeSaved(h: HomePublic): string {
-  const m = h.model;
-  return m ? describe({ ring: m.ring, height_m: m.height_m, levels: m.levels, usage: m.usage, area_m2: Math.abs(area(m.ring)), dist_m: 0 }, false) : describe(null, true);
+function savedBuilding(m: HomeModel): Building {
+  return { ring: m.ring, height_m: m.height_m, levels: m.levels, usage: m.usage, area_m2: Math.abs(area(m.ring)), dist_m: 0 };
 }
 
-function planSVG(lk: ModelLookup, sel: number | null): string {
+function describeSaved(h: HomePublic): string {
+  return h.model ? describe(savedBuilding(h.model), false) : describe(null, true);
+}
+
+/** The placed home among its saved neighbours, drawn like a lookup with the home picked. */
+function savedPlan(m: HomeModel): string {
+  return planSVG({ point: { label: "", city: "", lat: 0, lon: 0, score: 0 }, buildings: [savedBuilding(m), ...m.neighbors], suggested: null }, 0, false);
+}
+
+function planSVG(lk: ModelLookup, sel: number | null, pick = true): string {
   const pts = lk.buildings.flatMap((b) => b.ring).concat([[0, 0]]);
   const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]), pad = 4;
   const x0 = Math.min(...xs) - pad, x1 = Math.max(...xs) + pad, y0 = Math.min(...ys) - pad, y1 = Math.max(...ys) + pad;
-  const poly = (b: Building, i: number) => `<polygon data-i="${i}" class="${i === sel ? "sel" : ""}${i === lk.suggested ? " sug" : ""}" points="${b.ring.map(([x, y]) => `${x.toFixed(1)},${(-y).toFixed(1)}`).join(" ")}"><title>${esc(describe(b, false))}</title></polygon>`;
-  return `<svg class="plan-svg" viewBox="${x0.toFixed(1)} ${(-y1).toFixed(1)} ${(x1 - x0).toFixed(1)} ${(y1 - y0).toFixed(1)}" role="img" aria-label="Plan des bâtiments autour de l’adresse. Cliquer pour choisir.">
+  const poly = (b: Building, i: number) => `<polygon${pick ? ` data-i="${i}"` : ""} class="${i === sel ? "sel" : ""}${i === lk.suggested ? " sug" : ""}" points="${b.ring.map(([x, y]) => `${x.toFixed(1)},${(-y).toFixed(1)}`).join(" ")}"><title>${esc(describe(b, false))}</title></polygon>`;
+  return `<svg class="plan-svg${pick ? "" : " still"}" viewBox="${x0.toFixed(1)} ${(-y1).toFixed(1)} ${(x1 - x0).toFixed(1)} ${(y1 - y0).toFixed(1)}" role="img" aria-label="${pick ? "Plan des bâtiments autour de l’adresse. Cliquer pour choisir." : "Plan de la maison et des bâtiments voisins."}">
     ${lk.buildings.map(poly).join("")}
     <circle cx="0" cy="0" r="${((x1 - x0) / 90).toFixed(2)}" class="pt"/>
   </svg>`;
@@ -111,7 +119,7 @@ export class HomeSettings {
           ${edit ? `<div class="addr"><input data-f="address" value="${esc(h.address ?? "")}" placeholder="N° et rue, ville" autocomplete="street-address" aria-label="Adresse de la maison" />
             <button type="button" class="btn pri" data-act="lookup">${ic("search", 14)} Chercher</button></div>` : `<p class="s">${esc(h.address || "Adresse non renseignée")}</p>`}
           <div class="model-row">
-            <div class="plan" data-b="plan"><span class="empty">${edit ? "Entrez l’adresse : les bâtiments autour s’affichent ici, cliquez sur le vôtre." : ""}</span></div>
+            <div class="plan" data-b="plan">${h.model && h.model.ring.length >= 3 ? savedPlan(h.model) : `<span class="empty">${edit ? "Entrez l’adresse : les bâtiments autour s’affichent ici, cliquez sur le vôtre." : ""}</span>`}</div>
             <div class="preview" data-b="preview"></div>
           </div>
           <div class="pick"><span data-b="pick">${esc(describeSaved(h))}</span>
