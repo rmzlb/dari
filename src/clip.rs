@@ -1,8 +1,9 @@
 //! Archived event media hygiene: make every clip decodable by browsers and every thumbnail meaningful.
 //!
 //! Google Nest `CameraClipPreview` MP4s switch resolution mid-stream (128×96 → 640×360 → 1080p) behind a
-//! single `avcC` header, so Chrome aborts with `PIPELINE_ERROR_DECODE`. Re-encoding to one constant
-//! H.264 stream fixes them for good.
+//! single `avcC` header, so Chrome aborts with `PIPELINE_ERROR_DECODE`. Frigate wake clips of the Nest
+//! stream carry the same ramp-up whenever Frigate keeps the stream's first segment. Re-encoding to one
+//! constant H.264 stream fixes them for good.
 
 use std::path::Path;
 use std::process::Stdio;

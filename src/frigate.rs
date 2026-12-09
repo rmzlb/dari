@@ -675,6 +675,7 @@ pub async fn save_event_clip(
                                 let _ = std::fs::create_dir_all(parent);
                             }
                             if std::fs::write(dest, &bytes).is_ok() {
+                                crate::clip::normalize_h264(dest).await;
                                 return true;
                             }
                         }
@@ -878,6 +879,7 @@ pub async fn capture_wake_media<FImg, FVid>(
                                 std::fs::write(&mp4_dest, &bytes).is_ok()
                             };
                             if saved {
+                                crate::clip::normalize_h264(&mp4_dest).await;
                                 let kb = std::fs::metadata(&mp4_dest).map(|m| m.len() / 1024).unwrap_or(bytes.len() as u64 / 1024);
                                 info!("Archived Frigate wake +faststart MP4 clip for {camera} ({kb} KB)");
                                 on_video();
