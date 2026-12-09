@@ -628,8 +628,12 @@ export class CamerasPage implements Page {
     this.clearRetry(eid);
     this.retryTimers.set(eid, window.setTimeout(() => {
       this.retryTimers.delete(eid);
+      if (this.rtcSessions.has(eid)) return;
       const c = this.cam(eid);
-      if (!c || this.rtcSessions.has(eid)) return;
+      if (!c) {
+        if (eid === this.selectedCam) this.scheduleRetry(eid);
+        return;
+      }
       if (document.hidden) {
         if (eid === this.selectedCam) this.resumeStudio = true;
         return;
@@ -822,7 +826,8 @@ export class CamerasPage implements Page {
         : `<div class="zone empty-big">${ic("cam", 20)}<span>${hub?.configured && !hub.reachable ? "Caméras injoignables pour le moment" : "Aucune caméra"}</span></div>`;
       this.applyEventPosters();
     }
-    if (this.selectedCam && !this.cam(this.selectedCam)) this.closeStudio();
+    // Home Assistant out of reach for a moment is no reason to leave the camera being watched.
+    if (this.selectedCam && !this.cam(this.selectedCam) && !(hub?.configured && !hub.reachable)) this.closeStudio();
     if (!this.selectedCam && this.pendingRouteSlug) {
       const eid = this.findCamBySlug(this.pendingRouteSlug);
       if (eid) {
