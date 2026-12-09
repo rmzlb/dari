@@ -2,6 +2,7 @@ mod access;
 mod anomaly;
 mod api_insights;
 mod climate;
+mod clip;
 mod config;
 mod db;
 mod enphase;
@@ -421,8 +422,14 @@ async fn main() {
                                 if let (Some(did), Some(eid)) = (ndid.as_deref(), neid.as_deref()) {
                                     if ha::save_nest_event_clip(&st_img.http, &u, &t, did, eid, &mp4_dest).await {
                                         got_nest_mp4 = true;
+                                        clip::normalize_h264(&mp4_dest).await;
                                         let _ = st_img.db.set_notification_video(nid, &mp4_dest.to_string_lossy());
                                         info!("Archived native Nest CameraClipPreview MP4 #{nid} -> {}", mp4_dest.display());
+                                        if clip::is_flat_or_missing(&jpg_dest).await && clip::thumbnail_from_clip(&mp4_dest, &jpg_dest).await {
+                                            let _ = st_img.db.set_notification_image(nid, &jpg_dest.to_string_lossy());
+                                            emit_cam_event(&st_img, &home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_image": true }));
+                                            info!("Rebuilt flat Nest thumbnail #{nid} from its clip");
+                                        }
                                     }
                                 }
                                 let cfgs_m = st_img.db.list_all_camera_configs();
@@ -3547,8 +3554,19 @@ async fn sync_all_warm_blink(st: &AppState, ha_url: &str, ha_token: &str) {
     let cfgs = st.db.list_all_camera_configs();
     let assigns = st.db.list_entity_assignments();
     let def_home = st.db.list_all_home_integrations().first().map(|i| i.home_id.clone()).unwrap_or_else(|| "bulle".to_string());
+    // Home Assistant knows which Blink cameras run on battery: that wins over the stored mode. A battery
+    // camera kept warm drains its battery and holds the sync module's only live slot, starving the others.
+    let wired = ha::blink_wired_flags(&st.http, ha_url, ha_token).await.unwrap_or_default();
     let mut warm: Vec<String> = Vec::new();
     for c in &cfgs {
+        match wired.get(&c.entity_id) {
+            Some(false) => continue,
+            Some(true) => {
+                warm.push(c.entity_id.clone());
+                continue;
+            }
+            None => {}
+        }
         if c.power_mode == "always_on" && c.entity_id.starts_with("camera.") {
             // Skip cameras already owned by Frigate (e.g. Nest / RTSP)
             if frigate::resolve_frigate_name_for_entity(&st.http, &c.entity_id, c, &cfgs, &assigns, &def_home).await.is_none() {

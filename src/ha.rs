@@ -938,6 +938,56 @@ pub async fn proxy_camera_snapshot(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
+/// Blink camera entity id -> wired (`true`) or battery-powered (`false`), as `dari_blink_live` reports it.
+/// `None` when Home Assistant cannot be read, so callers keep their previous behaviour.
+pub async fn blink_wired_flags(client: &reqwest::Client, ha_url: &str, ha_token: &str) -> Option<HashMap<String, bool>> {
+    let base = clean_base(ha_url);
+    let tok = ha_token.trim();
+    if base.is_empty() || tok.is_empty() {
+        return None;
+    }
+    let status: Value = client
+        .get(format!("{base}/api/dari_blink_live/status"))
+        .bearer_auth(tok)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let wired_by_name: HashMap<String, bool> = status
+        .get("cameras")?
+        .as_array()?
+        .iter()
+        .filter_map(|c| {
+            let name = c.get("name")?.as_str()?.trim().to_lowercase();
+            Some((name, c.get("wired")?.as_bool()?))
+        })
+        .collect();
+    let states: Vec<Value> = client
+        .get(format!("{base}/api/states"))
+        .bearer_auth(tok)
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    Some(
+        states
+            .iter()
+            .filter_map(|s| {
+                let eid = s.get("entity_id")?.as_str()?;
+                let name = s.pointer("/attributes/friendly_name")?.as_str()?.trim().to_lowercase();
+                let wired = *wired_by_name.get(&name)?;
+                eid.starts_with("camera.").then(|| (eid.to_string(), wired))
+            })
+            .collect(),
+    )
+}
+
 /// Sync the set of wired `always_on` Blink cameras kept warm in `dari_blink_live` RAM for 0.2s live & AI.
 pub async fn sync_blink_warm(
     client: &reqwest::Client,
