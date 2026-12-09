@@ -638,6 +638,9 @@ input.sw:checked::after { transform: translateX(16px); background: #fff; }
 .sw:disabled { cursor: default; }
 .dm-add { display: grid; gap: 14px; padding: 16px; }
 .dm-add .dt-h { flex-wrap: wrap; gap: 10px; }
+.dm-add .row { flex-wrap: wrap; }
+.dm-add .row > .nm { flex: 1 1 240px; }
+.dm-add .row > .nm + span { margin-left: auto; }
 .dm-other { display: flex; gap: 6px; align-items: center; }
 .dm-other input { width: 190px; height: 30px; padding: 0 10px; font-size: var(--t-sm); }
 .dm-cat { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; }

@@ -63,6 +63,26 @@ interface FrigateOverview {
   cameras: FrigateCamRow[];
 }
 
+/** On/off wording per Home Assistant device class, for binary sensors. */
+const BINARY_WORDS: Record<string, [string, string]> = {
+  motion: ["Détecté", "Aucun"], occupancy: ["Détecté", "Aucun"], presence: ["Détecté", "Aucun"], moving: ["Détecté", "Aucun"],
+  door: ["Ouvert", "Fermé"], window: ["Ouvert", "Fermé"], opening: ["Ouvert", "Fermé"], garage_door: ["Ouvert", "Fermé"],
+  moisture: ["Fuite", "Sec"], smoke: ["Alerte", "OK"], gas: ["Alerte", "OK"], carbon_monoxide: ["Alerte", "OK"],
+  problem: ["Problème", "OK"], battery: ["Faible", "OK"], connectivity: ["Connecté", "Déconnecté"],
+};
+
+/** A sensor reading in plain French, or null when Home Assistant has nothing to report. */
+function sensorValue(s: HaEntity): string | null {
+  if (s.state === "unknown" || s.state === "") return null;
+  if (s.state === "unavailable") return "Hors ligne";
+  if (s.domain === "binary_sensor") {
+    const [on, off] = BINARY_WORDS[s.device_class ?? ""] ?? ["Oui", "Non"];
+    return s.state === "on" ? on : off;
+  }
+  const n = Number(s.state), unit = s.unit ? ` ${s.unit}` : "";
+  return Number.isFinite(n) ? `${nf(n, Number.isInteger(n) ? 0 : 1)}${unit}` : `${s.state}${unit}`;
+}
+
 export class DomotiquePage implements Page {
   private root!: HTMLElement;
   private flow!: HaFlow;
@@ -81,7 +101,7 @@ export class DomotiquePage implements Page {
     root.innerHTML = `<div class="page">
       <div class="dm-hd">
         <div>
-          <h1 class="dm-h1">Domotique · ${esc(h?.name ?? "Maison")}</h1>
+          <h1 class="dm-h1" data-b="title">Domotique · ${esc(h?.name ?? "Maison")}</h1>
           <p class="dm-lead" data-b="sub">Chargement du moteur Home Assistant…</p>
         </div>
         <div class="dm-hd-acts">
@@ -151,9 +171,16 @@ export class DomotiquePage implements Page {
     const modeLbl = ha.is_builtin_hub
       ? `Moteur intégré Home Assistant ${ha.version ?? ""} · isolé sur ${h?.name ?? "cette maison"}`
       : `Home Assistant externe (${ha.ha_url}) · ${ha.version ?? ""}`;
+    this.set("title", `Domotique · ${esc(h?.name ?? "Maison")}`);
     this.set("sub", ha.reachable ? `${modeLbl} · ${ha.total_entities} entité${ha.total_entities > 1 ? "s" : ""}` : (ha.error ?? "Moteur injoignable"));
 
-    const lights = ha.switches_lights, on = lights.filter((x) => x.state === "on").length;
+    // A Blink camera's motion detection is a camera setting, not a plug.
+    const cams = ha.cameras ?? [];
+    const camOf = (x: HaEntity) => (x.domain === "switch" && /detection_de_mouvement|motion_detection/.test(x.entity_id)
+      ? cams.find((c) => x.entity_id.startsWith(`switch.${c.entity_id.slice("camera.".length)}_`)) : undefined);
+    const camSwitches = ha.switches_lights.filter((x) => camOf(x));
+    const lights = ha.switches_lights.filter((x) => !camOf(x)), on = lights.filter((x) => x.state === "on").length;
+    const sensors = ha.sensors.flatMap((x) => { const v = sensorValue(x); return v == null ? [] : [{ x, v }]; });
     const climate = (c: HaEntity) => `<div class="dv">
       <div class="dv-top"><b>${esc(c.name)}</b><span class="tag${c.state !== "off" ? " on" : ""}">${esc(c.state)}</span>${pinButton("ha", c.entity_id, c.name)}</div>
       <div class="dv-val">${c.current_temp != null ? nf(c.current_temp, 1) : "—"}<small>°C${c.target_temp != null ? ` · cible ${nf(c.target_temp, 1)}°` : ""}</small></div>
@@ -170,16 +197,21 @@ export class DomotiquePage implements Page {
     </div>`;
 
     const sw = (x: HaEntity) => `<span class="sw-w"><button type="button" class="sw${x.state === "on" ? " on" : ""}" ${ctrl ? `data-toggle="${esc(x.domain)}|${esc(x.entity_id)}"` : "disabled"} aria-pressed="${x.state === "on"}">
-      ${ic(x.domain === "light" ? "bulb" : "plug", 15)}<span>${esc(x.name)}</span><small>${x.state === "on" ? (x.brightness_pct != null ? `${x.brightness_pct} %` : "on") : "off"}</small></button>${pinButton("ha", x.entity_id, x.name)}</span>`;
+      ${ic(x.domain === "light" ? "bulb" : "plug", 15)}<span>${esc(x.name)}</span>${x.state === "on" && x.brightness_pct != null ? `<small>${x.brightness_pct} %</small>` : ""}</button>${pinButton("ha", x.entity_id, x.name)}</span>`;
+
+    const camSw = (x: HaEntity) => `<button type="button" class="sw${x.state === "on" ? " on" : ""}" ${ctrl ? `data-toggle="switch|${esc(x.entity_id)}"` : "disabled"} aria-pressed="${x.state === "on"}">
+      ${ic("cam", 15)}<span>${esc(camName(camOf(x)?.name ?? x.name))}</span></button>`;
 
     const hasEntities = ha.climates.length + ha.locks.length + lights.length + ha.sensors.length > 0;
     const entitiesHtml = hasEntities ? `
       ${ha.climates.length || ha.locks.length ? `<div class="dv-grid">${ha.climates.map(climate).join("")}${ha.locks.map(lock).join("")}</div>` : ""}
       <div class="dm-grid">
-        <div class="zone"><div class="dt-h"><span class="cap">Lumières et prises</span><span class="cap">${on} / ${lights.length}</span></div>
-          <div class="sws">${lights.map(sw).join("") || `<span class="empty">Aucune</span>`}</div></div>
-        <div class="zone"><div class="dt-h"><span class="cap">Capteurs</span><span class="cap">${ha.sensors.length}</span></div>
-          <div class="rows">${ha.sensors.slice(0, 40).map((s) => `<div class="row"><span class="nm">${esc(s.name)}</span><b class="m">${esc(s.state)}${s.unit ? ` ${esc(s.unit)}` : ""}</b>${pinButton("ha", s.entity_id, s.name)}</div>`).join("") || `<span class="empty">Aucun</span>`}</div></div>
+        ${lights.length ? `<div class="zone"><div class="dt-h"><span class="cap">Lumières et prises</span><span class="cap">${on} / ${lights.length}</span></div>
+          <div class="sws">${lights.map((x) => sw(x)).join("")}</div></div>` : ""}
+        ${camSwitches.length ? `<div class="zone"><div class="dt-h"><span class="cap">Détection des caméras</span><span class="cap">${camSwitches.filter((x) => x.state === "on").length} / ${camSwitches.length}</span></div>
+          <div class="sws">${camSwitches.map(camSw).join("")}</div></div>` : ""}
+        ${sensors.length ? `<div class="zone"><div class="dt-h"><span class="cap">Capteurs</span><span class="cap">${sensors.length}</span></div>
+          <div class="rows">${sensors.slice(0, 40).map(({ x, v }) => `<div class="row"><span class="nm">${esc(x.name)}</span><b class="m">${esc(v)}</b>${pinButton("ha", x.entity_id, x.name)}</div>`).join("")}</div></div>` : ""}
       </div>` : ha.reachable && !(ha.integrations?.length || ha.cameras?.length) ? `<div class="lit dm-empty"><span class="cap">${ic("plug", 13)} Rien de connecté à ${esc(h?.name ?? "cette maison")}</span>
         <b>Le moteur Home Assistant est prêt : il attend vos appareils.</b>
         <span class="s">Ajoutez une marque ci-dessous : thermostats, températures, prises et serrures apparaîtront ici et sur la maquette, où vous pourrez les placer.</span></div>` : "";
