@@ -1,6 +1,6 @@
 /* Cameras: a video wall under the top bar, one studio per camera, one history.
-   Wired and cloud WebRTC cameras play on the wall; battery Blink cameras rest on their last picture and stream
-   only once opened, because the Blink sync module serves a single live view at a time.
+   Wired and cloud WebRTC cameras play on the wall. Battery Blink cameras join them for thirty seconds each time
+   the page opens, then rest on their last picture until one is opened.
    Streams run only while this page is shown and the tab is visible. */
 import { getJSON, homeApi, send } from "./api";
 import { camName, eventCamName, eventCardHtml, eventMedia, markEventSeen, STATE_LABEL, type TileState } from "./cam-ui";
@@ -15,6 +15,8 @@ import { dayShort, esc, hm, ic, say, val } from "./ui";
 const CAM_DRIVERS: [handler: string, name: string][] = [["blink", "Blink"], ["reolink", "Reolink"], ["tplink", "Tapo"]];
 const ACTIVITY = ["pointerdown", "pointermove", "keydown", "wheel", "touchstart"] as const;
 const IDLE_MS = 300_000;
+/** How long opening the page wakes the battery cameras. */
+const WAKE_MS = 30_000;
 
 type EvType = "all" | "person" | "animal" | "vehicle" | "motion";
 const EV_TYPES: [EvType, string, RegExp][] = [
@@ -214,6 +216,9 @@ export class CamerasPage implements Page {
   private resumeStudio = false;
   private lastActiveAt = Date.now();
   private slept = false;
+  private wakePending = true;
+  private wakeUntil = 0;
+  private wakeTimer: number | null = null;
   private timers: number[] = [];
   private drawn = "";
   private evItems: NotificationItem[] = [];
@@ -235,6 +240,7 @@ export class CamerasPage implements Page {
 
   mount(root: HTMLElement): void {
     this.root = root;
+    this.wakePending = true;
     const admin = isPrimary() && canManagePrimary();
     root.innerHTML = `
       <section class="ca">
@@ -301,12 +307,14 @@ export class CamerasPage implements Page {
   update(t: Topic): void {
     if (t === "cameras" || t === "ha" || t === "placements" || t === "homes") this.render();
     if (t === "notifs" || t === "home") void this.loadEvents();
-    if (t === "home") { this.frozenPosters.clear(); void this.loadCamConfigs(); this.connectCamSse(); }
+    if (t === "home") { this.frozenPosters.clear(); this.wakePending = true; void this.loadCamConfigs(); this.connectCamSse(); }
     if (t === "homes" || t === "home") this.pt?.refresh();
   }
 
   unmount(): void {
     if (this.hideTimer != null) { window.clearTimeout(this.hideTimer); this.hideTimer = null; }
+    if (this.wakeTimer != null) { window.clearTimeout(this.wakeTimer); this.wakeTimer = null; }
+    this.wakeUntil = 0;
     if (this.disarmAsk) window.clearTimeout(this.disarmAsk.timer);
     this.timers.forEach(clearInterval);
     this.timers = [];
@@ -467,7 +475,7 @@ export class CamerasPage implements Page {
 
   private wantsWall(c: HaEntity): boolean {
     if (!this.supportsRtc(c.entity_id)) return false;
-    return this.isWiredEntity(c.entity_id) || c.supports_webrtc !== false;
+    return this.isWiredEntity(c.entity_id) || c.supports_webrtc !== false || Date.now() < this.wakeUntil;
   }
 
   private lowBattery(c: HaEntity): boolean {
@@ -605,12 +613,31 @@ export class CamerasPage implements Page {
 
   private startWall(): void {
     if (document.hidden || this.selectedCam || this.slept) return;
+    if (this.wakePending && this.haCams().length) this.wakeBatteries();
     for (const c of this.haCams()) {
       if (this.wantsWall(c) && !this.rtcSessions.has(c.entity_id) && !this.retryTimers.has(c.entity_id)) this.startStream(c.entity_id);
     }
   }
 
-  /** The Blink sync module serves one battery camera live at a time. */
+  /** Opening the page wakes the battery cameras for thirty seconds; then each rests on its last frame. */
+  private wakeBatteries(): void {
+    this.wakePending = false;
+    this.wakeUntil = Date.now() + WAKE_MS;
+    if (this.wakeTimer != null) window.clearTimeout(this.wakeTimer);
+    this.wakeTimer = window.setTimeout(() => {
+      this.wakeTimer = null;
+      this.wakeUntil = 0;
+      for (const c of this.haCams()) {
+        const eid = c.entity_id;
+        if (eid === this.selectedCam || this.wantsWall(c) || !this.supportsRtc(eid)) continue;
+        this.clearRetry(eid);
+        if (this.rtcSessions.has(eid)) this.rest(eid);
+        else this.setTileState(eid, "standby");
+      }
+    }, WAKE_MS);
+  }
+
+  /** Opening one battery camera rests the other battery cameras, to spare their batteries. */
   private releaseBatterySiblings(eid: string): void {
     if (!this.isBlinkMse(eid) || this.isWiredEntity(eid)) return;
     for (const other of Array.from(this.rtcSessions.keys())) {
@@ -675,6 +702,7 @@ export class CamerasPage implements Page {
         if (!document.hidden) return;
         this.resumeStudio = Boolean(this.selectedCam && this.rtcSessions.has(this.selectedCam));
         this.slept = true;
+        this.wakePending = true;
         for (const eid of Array.from(this.rtcSessions.keys())) this.rest(eid);
       }, 30_000);
       return;
