@@ -1059,10 +1059,11 @@ export class CamerasPage implements Page {
       let d: { kind: string; id: number; entity_id?: string; title?: string; has_image?: boolean };
       try { d = JSON.parse((ev as MessageEvent).data); } catch { return; }
       this.mediaBust = Date.now();
-      void this.loadEvents();
+      const loaded = this.loadEvents();
       if (d.kind === "new" && d.entity_id) {
         this.pulseCamera(d.entity_id);
-        this.showToast(d);
+        // The server files an incident's later detections as read: only its first one pops up.
+        void loaded.then(() => { if (!this.evItems.find((x) => x.id === d.id)?.read) this.showToast(d); });
       }
     });
     this.evSource = es;

@@ -38,6 +38,9 @@ pub struct ImportedHourlyBucket {
     pub n: i64,
 }
 
+/// Camera detections closer than this belong to one incident.
+const INCIDENT_SEC: i64 = 120;
+
 pub struct Db {
     conn: Mutex<Connection>,
 }
@@ -510,6 +513,7 @@ impl Db {
         let _ = conn.execute("ALTER TABLE notifications ADD COLUMN image_path TEXT", []);
         let _ = conn.execute("ALTER TABLE notifications ADD COLUMN video_path TEXT", []);
         let _ = conn.execute("ALTER TABLE notifications ADD COLUMN meta_json TEXT", []);
+        let _ = conn.execute("ALTER TABLE notifications ADD COLUMN detection INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE homes ADD COLUMN ha_url TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE homes ADD COLUMN ha_token TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE homes ADD COLUMN address TEXT NOT NULL DEFAULT ''", []);
@@ -1891,6 +1895,35 @@ impl Db {
         detail: &str,
         entity_id: Option<&str>,
     ) -> rusqlite::Result<i64> {
+        self.insert_notification(home_id, category, severity, title, detail, entity_id, None)
+    }
+
+    /// Records what a camera detected on its own, or what an AI pass saw in its picture. Detections less than
+    /// two minutes apart on one camera are one incident and only its first one alerts: a later AI confirmation
+    /// adds nothing and is dropped (0), any other later detection keeps its clip in the history, filed as read.
+    pub fn add_detection(
+        &self,
+        home_id: &str,
+        severity: &str,
+        title: &str,
+        detail: &str,
+        entity_id: &str,
+        confirmation: bool,
+    ) -> rusqlite::Result<i64> {
+        self.insert_notification(home_id, "camera", severity, title, detail, Some(entity_id), Some(confirmation))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_notification(
+        &self,
+        home_id: &str,
+        category: &str,
+        severity: &str,
+        title: &str,
+        detail: &str,
+        entity_id: Option<&str>,
+        detection: Option<bool>,
+    ) -> rusqlite::Result<i64> {
         let c = self.conn.lock().unwrap();
         let now = Utc::now().timestamp();
         // Deduplicate identical unread/recent notification within 15 seconds
@@ -1904,10 +1937,26 @@ impl Db {
         if recent > 0 {
             return Ok(0);
         }
+        let mut read = false;
+        if let Some(confirmation) = detection {
+            let ongoing: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM notifications WHERE home_id = ?1 AND entity_id = ?2 AND detection = 1 AND ts >= ?3",
+                    params![home_id, entity_id, now - INCIDENT_SEC],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if ongoing > 0 {
+                if confirmation {
+                    return Ok(0);
+                }
+                read = true;
+            }
+        }
         c.execute(
-            "INSERT INTO notifications (ts, home_id, category, severity, title, detail, entity_id, read)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
-            params![now, home_id, category, severity, title, detail, entity_id],
+            "INSERT INTO notifications (ts, home_id, category, severity, title, detail, entity_id, read, detection)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![now, home_id, category, severity, title, detail, entity_id, read, detection.is_some()],
         )?;
         let id = c.last_insert_rowid();
         // Retain 90 days (3 months) of notifications & camera event history per home (cap 5000)
@@ -2206,4 +2255,50 @@ impl Db {
         .unwrap_or(0)
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> Db {
+        Db::open(Path::new(":memory:")).unwrap()
+    }
+
+    fn age(db: &Db, id: i64, secs: i64) {
+        db.conn.lock().unwrap().execute("UPDATE notifications SET ts = ts - ?2 WHERE id = ?1", params![id, secs]).unwrap();
+    }
+
+    fn is_read(db: &Db, id: i64) -> bool {
+        db.conn.lock().unwrap().query_row("SELECT read FROM notifications WHERE id = ?1", params![id], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn one_incident_alerts_once() {
+        let db = db();
+        let first = db.add_detection("h", "alert", "Personne détectée", "Zone 1", "camera.a", false).unwrap();
+        age(&db, first, 49);
+        assert_eq!(db.add_detection("h", "alert", "Personne détectée (IA)", "Frigate", "camera.a", true).unwrap(), 0);
+        let next = db.add_detection("h", "alert", "Personne détectée", "IA locale", "camera.a", false).unwrap();
+        assert!(next > 0 && is_read(&db, next) && !is_read(&db, first));
+        let elsewhere = db.add_detection("h", "alert", "Personne détectée", "IA locale", "camera.b", false).unwrap();
+        assert!(!is_read(&db, elsewhere));
+    }
+
+    #[test]
+    fn quiet_camera_starts_a_new_incident() {
+        let db = db();
+        let first = db.add_detection("h", "alert", "Personne détectée", "Zone 1", "camera.a", false).unwrap();
+        age(&db, first, INCIDENT_SEC + 1);
+        let ai = db.add_detection("h", "alert", "Personne détectée (IA)", "Frigate", "camera.a", true).unwrap();
+        assert!(ai > 0 && !is_read(&db, ai));
+    }
+
+    #[test]
+    fn user_saves_are_not_incidents() {
+        let db = db();
+        db.add_notification("h", "camera", "alert", "Photo · Personne détectée", "capture", Some("camera.a")).unwrap();
+        let id = db.add_detection("h", "alert", "Personne détectée", "Zone 1", "camera.a", false).unwrap();
+        assert!(!is_read(&db, id));
+    }
 }

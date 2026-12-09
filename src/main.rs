@@ -345,7 +345,12 @@ async fn main() {
                         return;
                     }
                 }
-                if let Ok(nid) = db_state.db.add_notification(&target_home, &hit.category, &hit.severity, &hit.title, &hit.detail, Some(&hit.entity_id)) {
+                let added = if hit.category == "camera" {
+                    db_state.db.add_detection(&target_home, &hit.severity, &hit.title, &hit.detail, &hit.entity_id, false)
+                } else {
+                    db_state.db.add_notification(&target_home, &hit.category, &hit.severity, &hit.title, &hit.detail, Some(&hit.entity_id))
+                };
+                if let Ok(nid) = added {
                     if nid > 0 {
                         info!("Notif #{nid} [{target_home}] {} — {}", hit.title, hit.name);
                         emit_cam_event(&db_state, &target_home, serde_json::json!({
@@ -672,7 +677,7 @@ async fn main() {
                             None
                         };
 
-                        if let Ok(nid) = sc_state.db.add_notification(&home_id, "camera", sev, &title, &detail, Some(&eid)) {
+                        if let Some(nid) = sc_state.db.add_detection(&home_id, sev, &title, &detail, &eid, false).ok().filter(|&n| n > 0) {
                             let _ = sc_state.db.set_notification_meta(nid, &meta_str);
                             let base_dir = sc_state.config_path.parent().unwrap_or(std::path::Path::new(".")).join("events").join(&home_id);
                             let _ = std::fs::create_dir_all(&base_dir);
@@ -807,7 +812,7 @@ async fn main() {
                 let pct = (hit.score * 100.0).round() as i64;
                 let nice_cam = hit.camera.replace('_', " ");
                 let detail = format!("IA locale Frigate · {pct} % · {nice_cam}");
-                if let Ok(nid) = db_state.db.add_notification(&target_home, "camera", severity, title, &detail, Some(&entity_id)) {
+                if let Ok(nid) = db_state.db.add_detection(&target_home, severity, title, &detail, &entity_id, true) {
                     if nid > 0 {
                         info!("Frigate Notif #{nid} [{target_home}] {title} — {detail}");
                         if !cam_cfg.webhook_url.trim().is_empty() || !cam_cfg.ha_action_entity.trim().is_empty() {
