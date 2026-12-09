@@ -129,6 +129,27 @@ def _chunk_has_keyframe(payload: bytes) -> bool:
     )
 
 
+def _psi_packets(payload: bytes) -> bytes:
+    """The PAT and PMT packets of an MPEG-TS chunk, without the audio and video around them.
+
+    A session's first chunks also hold the start of its first keyframe: replayed ahead of a later keyframe,
+    that cut-off frame makes hardware decoders (VideoToolbox on Mac and iPhone) stop the whole stream."""
+    out = bytearray()
+    for off in range(0, len(payload) - 187, 188):
+        if payload[off] != 0x47:
+            break
+        pid = ((payload[off + 1] & 0x1F) << 8) | payload[off + 2]
+        afc = (payload[off + 3] >> 4) & 0x03
+        start = off + 4 + (1 + payload[off + 4] if afc == 3 else 0)
+        if pid == 0:
+            out += payload[off:off + 188]
+        elif afc in (1, 3) and payload[off + 1] & 0x40 and start < off + 187:
+            table = start + 1 + payload[start]
+            if table < off + 188 and payload[table] == 0x02:
+                out += payload[off:off + 188]
+    return bytes(out)
+
+
 class BlinkCameraHub:
     """Shared single IMMIS session per camera with 18s RAM pre-roll ring, warm mode & auto-renew."""
 
@@ -229,11 +250,13 @@ class BlinkCameraHub:
         now = time.monotonic()
         self._last_chunk_ts = now
         sid = self._session_seq
-        if len(self._pat_pmt) < 4:
-            self._pat_pmt.append(payload)
         sp = self._session_pat_pmt.setdefault(sid, [])
-        if len(sp) < 4:
-            sp.append(payload)
+        if len(self._pat_pmt) < 4 or len(sp) < 4:
+            psi = _psi_packets(payload)
+            if psi and len(self._pat_pmt) < 4:
+                self._pat_pmt.append(psi)
+            if psi and len(sp) < 4:
+                sp.append(psi)
 
         # Fast-joiner ring (~260 KB -> ~2.5s -> instant go2rtc H.264 SPS/PPS lock!)
         self._fast_ring.append(payload)
