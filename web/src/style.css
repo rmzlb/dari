@@ -561,8 +561,6 @@ details.zone > :not(summary) { padding: 0 16px 16px; }
 .cs-vslot { position: absolute; inset: 0; }
 .cs-vslot video, .cs-vslot img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
 .cs-vslot .cl-day { filter: url(#dari-sharp-soft); }
-.cs-vslot .cl-night { filter: url(#dari-sharp-soft) contrast(1.24) brightness(1.06); }
-.cs-vslot .cl-max { filter: url(#dari-sharp-max) contrast(1.36) brightness(1.08); }
 .cs-zlayer { position: absolute; inset: 0; pointer-events: none; }
 .cs-zone { position: absolute; border: 2px solid var(--zc); border-radius: 6px; background: color-mix(in srgb, var(--zc) 12%, transparent); }
 .cs-zone span { position: absolute; top: 6px; left: 6px; padding: 3px 6px; border-radius: 6px; background: rgba(0, 0, 0, .6); color: #fff; font: 600 var(--t-xs)/1 var(--fm); }

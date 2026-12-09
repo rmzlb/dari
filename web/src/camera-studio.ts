@@ -214,7 +214,6 @@ export class CameraStudio {
           </div>
           <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
             <filter id="dari-sharp-soft"><feConvolveMatrix order="3" kernelMatrix="0 -0.35 0 -0.35 2.4 -0.35 0 -0.35 0" preserveAlpha="true"/></filter>
-            <filter id="dari-sharp-max"><feConvolveMatrix order="3" kernelMatrix="0 -0.7 0 -0.7 3.8 -0.7 0 -0.7 0" preserveAlpha="true"/></filter>
           </defs></svg>
         </div>
         <div class="cs-zonebar" data-st="zonebar" hidden></div>
@@ -676,7 +675,7 @@ export class CameraStudio {
     this.draggingPan = false;
   };
 
-  /* ── Night picture: sharpen infrared and dark scenes automatically ── */
+  /* ── Zoomed picture: sharpen colour scenes; infrared stays untouched, as sharpening turns its greys black ── */
 
   private applyClarity(): void {
     const v = this.o.getVideo();
@@ -697,14 +696,9 @@ export class CameraStudio {
         }
       } catch { /* frame not readable */ }
     }
-    const doc = document as Document & { webkitFullscreenElement?: Element };
-    const big = this.zoom >= 1.75 || Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
-    const mode = this.isNightIr ? (big ? "max" : "night") : this.zoom >= 2.25 ? "day" : "off";
+    const sharpen = !this.isNightIr && this.zoom >= 2.25;
     for (const m of [v, this.host.querySelector<HTMLImageElement>('[data-st="snap"]')]) {
-      if (!m) continue;
-      m.classList.toggle("cl-day", mode === "day");
-      m.classList.toggle("cl-night", mode === "night");
-      m.classList.toggle("cl-max", mode === "max");
+      m?.classList.toggle("cl-day", sharpen);
     }
   }
 }
