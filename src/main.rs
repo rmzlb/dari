@@ -3323,6 +3323,7 @@ async fn api_home_camera_config_put(
     if !matches!(cfg.power_mode.as_str(), "battery_pir" | "always_on" | "manual") {
         cfg.power_mode = "battery_pir".to_string();
     }
+    enforce_ha_power_mode(&st, &url, &tok, &mut cfg).await;
     cfg.frigate_name = cfg.frigate_name.trim().to_string();
     cfg.wake_sensor_entity = cfg.wake_sensor_entity.trim().to_string();
     st.db.upsert_camera_config(&cfg).map_err(|e| {
@@ -3557,6 +3558,23 @@ async fn sync_all_warm_blink(st: &AppState, ha_url: &str, ha_token: &str) {
     // Home Assistant knows which Blink cameras run on battery: that wins over the stored mode. A battery
     // camera kept warm drains its battery and holds the sync module's only live slot, starving the others.
     let wired = ha::blink_wired_flags(&st.http, ha_url, ha_token).await.unwrap_or_default();
+    for c in &cfgs {
+        let Some(&w) = wired.get(&c.entity_id) else { continue };
+        let want = power_mode_for_wired(w);
+        if c.power_mode == want {
+            continue;
+        }
+        // Read again just before writing: a config saved while Home Assistant was answering stays intact.
+        let mut fresh = st.db.get_camera_config(&c.home_id, &c.entity_id);
+        if fresh.power_mode == want {
+            continue;
+        }
+        fresh.power_mode = want.to_string();
+        match st.db.upsert_camera_config(&fresh) {
+            Ok(()) => info!("Camera {} power mode aligned on Home Assistant: {want}", c.entity_id),
+            Err(e) => warn!("Camera {} power mode alignment failed: {e}", c.entity_id),
+        }
+    }
     let mut warm: Vec<String> = Vec::new();
     for c in &cfgs {
         match wired.get(&c.entity_id) {
@@ -3575,6 +3593,17 @@ async fn sync_all_warm_blink(st: &AppState, ha_url: &str, ha_token: &str) {
         }
     }
     ha::sync_blink_warm(&st.http, ha_url, ha_token, &warm).await;
+}
+
+fn power_mode_for_wired(wired: bool) -> &'static str {
+    if wired { "always_on" } else { "battery_pir" }
+}
+
+/// A camera whose power source Home Assistant reports keeps the matching mode, whatever the client asked.
+async fn enforce_ha_power_mode(st: &AppState, ha_url: &str, ha_token: &str, cfg: &mut db::CameraConfigRecord) {
+    if let Some(&w) = ha::blink_wired_flags(&st.http, ha_url, ha_token).await.as_ref().and_then(|m| m.get(&cfg.entity_id)) {
+        cfg.power_mode = power_mode_for_wired(w).to_string();
+    }
 }
 
 /// Strictly per-home real-time SSE stream (`event: cam_event`, <50 ms delivery, zero cross-home leak).
@@ -3679,6 +3708,7 @@ async fn api_home_ha_camera_toggle_ai(
             cfg.power_mode = pm;
         }
     }
+    enforce_ha_power_mode(&st, &url, &tok, &mut cfg).await;
     let power_mode_changed = cfg.power_mode != prev_pm;
     st.db.upsert_camera_config(&cfg).map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")})))
