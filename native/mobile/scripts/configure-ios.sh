@@ -45,6 +45,7 @@ EXTRA_SWIFT_FILES=(
   "NativeSettingsSheet.swift"
   "DemoHomeView.swift"
 )
+cp "$ROOT/ios-template/App.swift" "$APP_DIR/App.swift"
 cp "$ROOT/ios-template/CapacitorView.swift" "$APP_DIR/CapacitorView.swift"
 cp "$ROOT/ios-template/AppDelegate.swift" "$APP_DIR/AppDelegate.swift"
 cp "$ROOT/ios-template/PrivacyInfo.xcprivacy" "$APP_DIR/PrivacyInfo.xcprivacy"

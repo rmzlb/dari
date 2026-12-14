@@ -30,7 +30,7 @@ struct OnboardingView: View {
                             .foregroundColor(DariTheme.muted)
                             .multilineTextAlignment(.center)
                     }
-                    .padding(.top, 52)
+                    .padding(.top, 20)
 
                     // Saved servers quick-connect list (shown first when returning)
                     if !store.servers.isEmpty {

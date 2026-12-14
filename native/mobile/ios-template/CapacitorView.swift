@@ -28,14 +28,15 @@ public struct CapacitorView: View {
 
             case .live(let server):
                 ZStack {
-                    DariLiveWebRepresentable(server: server)
-                        .id("\(server.id)-\(store.webReloadNonce)")
-                        .ignoresSafeArea(edges: store.authBanner == .none ? .all : .bottom)
-                        .safeAreaInset(edge: .top, spacing: 0) {
-                            if store.authBanner != .none {
-                                authAssistBar(server: server, banner: store.authBanner)
-                            }
+                    VStack(spacing: 0) {
+                        if store.authBanner != .none {
+                            authAssistBar(server: server, banner: store.authBanner)
                         }
+                        DariLiveWebRepresentable(server: server)
+                            .id("\(server.id)-\(store.webReloadNonce)")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .ignoresSafeArea(edges: store.authBanner == .none ? .all : .bottom)
+                    }
 
                     if let err = store.webLoadError {
                         offlineRecoveryOverlay(server: server, message: err)
@@ -81,53 +82,56 @@ public struct CapacitorView: View {
     }
 
     private func authAssistBar(server: DariServer, banner: AuthPageBanner) -> some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 12) {
-                Button {
-                    DariHaptic.impact(.light)
-                    store.showOnboarding()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 13, weight: .semibold))
-                        Text("Serveurs")
-                            .font(.subheadline.weight(.medium))
-                    }
-                    .foregroundColor(DariTheme.ink)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(DariTheme.surfaceRaised)
-                    .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                VStack(spacing: 1) {
+        VStack(spacing: 10) {
+            ZStack {
+                VStack(spacing: 2) {
                     Text(server.name)
-                        .font(.caption.weight(.semibold))
+                        .font(.subheadline.weight(.semibold))
                         .foregroundColor(DariTheme.ink)
                         .lineLimit(1)
                     Text("Connexion sécurisée")
                         .font(.caption2)
                         .foregroundColor(DariTheme.muted)
+                        .lineLimit(1)
                 }
+                .padding(.horizontal, 108)
 
-                Spacer()
-
-                Button {
-                    DariHaptic.impact(.light)
-                    Task { await store.manualResetAuthAndReload(for: server) }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 14, weight: .semibold))
+                HStack {
+                    Button {
+                        DariHaptic.impact(.light)
+                        store.showOnboarding()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text("Serveurs")
+                                .font(.subheadline.weight(.medium))
+                                .lineLimit(1)
+                        }
                         .foregroundColor(DariTheme.ink)
-                        .frame(width: 32, height: 32)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 36)
                         .background(DariTheme.surfaceRaised)
-                        .clipShape(Circle())
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Button {
+                        DariHaptic.impact(.light)
+                        Task { await store.manualResetAuthAndReload(for: server) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(DariTheme.ink)
+                            .frame(width: 36, height: 36)
+                            .background(DariTheme.surfaceRaised)
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Réinitialiser la connexion")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Réinitialiser la connexion")
             }
 
             switch banner {
