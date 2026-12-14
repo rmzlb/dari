@@ -937,11 +937,23 @@ html.drw-open, html.drw-open body {
   overscroll-behavior: contain;
 }
 .bar {
-  min-height: 58px;
+  min-height: calc(58px + env(safe-area-inset-top));
+  padding-top: env(safe-area-inset-top);
   background: color-mix(in srgb, var(--bg) 84%, transparent);
   backdrop-filter: blur(22px) saturate(140%);
   -webkit-backdrop-filter: blur(22px) saturate(140%);
   border-bottom: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+}
+.nf-push-msg {
+  margin: -4px 0 12px;
+  font: 500 var(--t-xs)/1.4 var(--fm);
+  color: var(--ink2);
+}
+html.is-ios-native, html.is-ios-native body {
+  -webkit-tap-highlight-color: transparent;
+}
+html.is-ios-native input, html.is-ios-native select, html.is-ios-native textarea {
+  font-size: max(16px, 1em);
 }
 .burger-btn {
   display: inline-grid;

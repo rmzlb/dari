@@ -8,5 +8,10 @@ config.json
 *.db-wal
 .venv
 .env
+.env.local
+/native/mobile/.env.local
+/native/mobile/node_modules
+/native/mobile/ios
+/native/mobile/build
 /server.py
 /index.html

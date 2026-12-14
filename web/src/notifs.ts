@@ -2,6 +2,9 @@
    LAN security alerts, energy events, plus optional native browser/OS push alerts. */
 import { homeApi, send } from "./api";
 import { eventCamName } from "./cam-ui";
+import {
+  fetchPushStatus, getIosPermission, isIosNative, notifyIosLocal, openIosSettings, requestIosPermission, syncIosPushRegistration, triggerPushTest, type NativePerm, type PushStatus,
+} from "./native-bridge";
 import { activeHa, activeHome, activeNotifs, loadNotifs, S, type Page, type Topic } from "./store";
 import type { NotificationItem } from "./types";
 import { esc, ic } from "./ui";
@@ -39,6 +42,9 @@ function catHref(cat: string): string {
 export class NotifsPage implements Page {
   private root!: HTMLElement;
   private cat: Cat = "all";
+  private iosPerm: NativePerm | null = null;
+  private pushStatus: PushStatus | null = null;
+  private pushMsg = "";
 
   mount(root: HTMLElement): void {
     this.root = root;
@@ -51,10 +57,13 @@ export class NotifsPage implements Page {
         </div>
         <div class="dm-hd-acts">
           <button type="button" class="btn sm" data-act="os-push" data-b="os-btn"></button>
+          <button type="button" class="btn sm" data-act="push-test" data-b="test-btn" hidden>Tester une notif</button>
+          <button type="button" class="btn sm" data-act="ios-settings" data-b="ios-set-btn" hidden>Réglages iOS</button>
           <button type="button" class="btn sm" data-act="read-all">Tout marquer lu</button>
           <button type="button" class="btn sm" data-act="refresh">${ic("refresh", 13)} Actualiser</button>
         </div>
       </div>
+      <p class="nf-push-msg" data-b="push-msg" hidden></p>
       <div class="dm-pills" data-b="pills">
         ${CATS.map(([k, lbl]) => `<button type="button" class="dm-pill${this.cat === k ? " on" : ""}" data-ncat="${k}">${lbl}</button>`).join("")}
       </div>
@@ -67,7 +76,17 @@ export class NotifsPage implements Page {
     </div>`;
     root.addEventListener("click", this.onClick);
     void loadNotifs();
+    void this.refreshNativeState();
     this.render();
+  }
+
+  private async refreshNativeState(): Promise<void> {
+    if (isIosNative()) {
+      this.iosPerm = await getIosPermission();
+      if (this.iosPerm === "granted") await syncIosPushRegistration(false);
+    }
+    this.pushStatus = await fetchPushStatus();
+    this.renderOsBtn();
   }
 
   update(t: Topic): void {
@@ -80,11 +99,45 @@ export class NotifsPage implements Page {
 
   private renderOsBtn(): void {
     const btn = this.root.querySelector<HTMLButtonElement>('[data-b="os-btn"]');
+    const testBtn = this.root.querySelector<HTMLButtonElement>('[data-b="test-btn"]');
+    const setBtn = this.root.querySelector<HTMLButtonElement>('[data-b="ios-set-btn"]');
+    const msgEl = this.root.querySelector<HTMLElement>('[data-b="push-msg"]');
+    if (msgEl) {
+      msgEl.hidden = !this.pushMsg;
+      msgEl.textContent = this.pushMsg;
+    }
     if (!btn) return;
+    if (isIosNative()) {
+      btn.hidden = false;
+      const perm = this.iosPerm ?? "prompt";
+      if (perm === "granted") {
+        const apnsLive = Boolean(this.pushStatus?.configured && (this.pushStatus?.devices_count ?? 0) > 0);
+        btn.classList.add("pri");
+        btn.innerHTML = `${ic("bell", 13)} ${apnsLive ? "Push iPhone APNs actif" : "Alertes iPhone actives"}`;
+        if (testBtn) testBtn.hidden = false;
+        if (setBtn) setBtn.hidden = false;
+      } else if (perm === "denied") {
+        btn.classList.remove("pri");
+        btn.innerHTML = `${ic("bell", 13)} Alertes iPhone coupées`;
+        if (testBtn) testBtn.hidden = true;
+        if (setBtn) setBtn.hidden = false;
+      } else {
+        btn.classList.add("pri");
+        btn.innerHTML = `${ic("bell", 13)} Activer alertes iPhone`;
+        if (testBtn) testBtn.hidden = true;
+        if (setBtn) setBtn.hidden = true;
+      }
+      return;
+    }
+    if (setBtn) setBtn.hidden = true;
+    if (testBtn) {
+      testBtn.hidden = !(this.pushStatus?.configured && (this.pushStatus?.devices_count ?? 0) > 0);
+    }
     if (typeof Notification === "undefined") {
       btn.hidden = true;
       return;
     }
+    btn.hidden = false;
     const enabled = localStorage.getItem("dari_browser_notifs") === "1" && Notification.permission === "granted";
     btn.classList.toggle("pri", enabled);
     btn.innerHTML = `${ic("bell", 13)} ${enabled ? "Alertes navigateur actives" : "Activer alertes navigateur"}`;
@@ -188,18 +241,68 @@ export class NotifsPage implements Page {
     } else if (act === "read-all") {
       await send("POST", homeApi(S.homeId, "/notifications/read"), {});
       void loadNotifs();
-    } else if (act === "os-push" && typeof Notification !== "undefined") {
-      const enabled = localStorage.getItem("dari_browser_notifs") === "1" && Notification.permission === "granted";
-      if (enabled) {
-        localStorage.setItem("dari_browser_notifs", "0");
+    } else if (act === "ios-settings") {
+      openIosSettings();
+    } else if (act === "push-test") {
+      this.pushMsg = "Envoi d’une notification de test…";
+      this.renderOsBtn();
+      const res = await triggerPushTest(S.homeId);
+      if (res?.ok) {
+        this.pushMsg = `Push APNs envoyé sur ${res.sent ?? 1} appareil${(res.sent ?? 1) > 1 ? "s" : ""} ✓`;
+      } else if (isIosNative()) {
+        notifyIosLocal({
+          title: "Test Dari · Alertes iPhone",
+          subtitle: activeHome()?.name ?? "Maison",
+          body: res?.configured
+            ? (res.detail || "Bannière locale OK — vérifiez la connexion APNs.")
+            : "Bannière iPhone OK · ajoutez votre clé APNs (.p8) sur le serveur pour les alertes app fermée.",
+          url: "#notifs",
+          homeId: S.homeId,
+        });
+        this.pushMsg = res?.configured
+          ? (res.detail || "Bannière locale affichée (token APNs en attente).")
+          : "Bannière iPhone affichée ✓ — ajoutez votre clé .p8 sur le serveur pour le push écran verrouillé.";
       } else {
-        const perm = await Notification.requestPermission();
-        if (perm === "granted") {
-          localStorage.setItem("dari_browser_notifs", "1");
-          new Notification("Dari · Alertes activées", { body: `Vous recevrez les alertes IA en direct pour ${activeHome()?.name ?? "votre maison"}.` });
-        }
+        this.pushMsg = res?.detail || "Échec d’envoi du test push.";
       }
       this.renderOsBtn();
+    } else if (act === "os-push") {
+      if (isIosNative()) {
+        if (this.iosPerm === "denied") {
+          openIosSettings();
+          return;
+        }
+        this.iosPerm = await requestIosPermission();
+        if (this.iosPerm === "granted") {
+          await syncIosPushRegistration(true);
+          this.pushStatus = await fetchPushStatus();
+          notifyIosLocal({
+            title: "Alertes Dari activées",
+            subtitle: activeHome()?.name ?? "Maison",
+            body: "Vous recevrez les détections caméras et alertes réseau sur cet iPhone.",
+            url: "#cameras",
+            homeId: S.homeId,
+          });
+          this.pushMsg = "Alertes iPhone activées ✓";
+        } else {
+          this.pushMsg = "Autorisation refusée — réactivez dans Réglages iOS.";
+        }
+        this.renderOsBtn();
+        return;
+      }
+      if (typeof Notification !== "undefined") {
+        const enabled = localStorage.getItem("dari_browser_notifs") === "1" && Notification.permission === "granted";
+        if (enabled) {
+          localStorage.setItem("dari_browser_notifs", "0");
+        } else {
+          const perm = await Notification.requestPermission();
+          if (perm === "granted") {
+            localStorage.setItem("dari_browser_notifs", "1");
+            new Notification("Dari · Alertes activées", { body: `Vous recevrez les alertes IA en direct pour ${activeHome()?.name ?? "votre maison"}.` });
+          }
+        }
+        this.renderOsBtn();
+      }
     }
   };
 }

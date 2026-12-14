@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Dari</title>
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: #0c0c0d;
+      color: #f3f2ee;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif;
+      display: grid;
+      place-items: center;
+      text-align: center;
+    }
+    .wrap { display: grid; gap: 16px; justify-items: center; padding: 24px; }
+    .mark { width: 72px; height: 72px; border-radius: 18px; }
+    h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -.02em; }
+    p { margin: 0; font-size: 14px; color: #9c9b97; max-width: 260px; line-height: 1.45; }
+    button {
+      margin-top: 6px;
+      padding: 11px 20px;
+      border-radius: 999px;
+      border: 0;
+      background: #f3f2ee;
+      color: #0c0c0d;
+      font-size: 14px;
+      font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <svg class="mark" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+      <rect width="64" height="64" rx="15" fill="#f3f2ee"/>
+      <path d="M19.5 64V42.43A20.5 20.5 0 0 1 32 14A20.5 20.5 0 0 1 44.5 42.43V64Z" fill="#0c0c0d"/>
+      <path d="M32 26.9L33.52 28.43L35.68 28.43L35.68 30.58L37.2 32.1L35.68 33.63L35.68 35.78L33.52 35.78L32 37.3L30.48 35.78L28.32 35.78L28.32 33.63L26.8 32.1L28.32 30.58L28.32 28.43L30.48 28.43Z" fill="#e8b53e"/>
+    </svg>
+    <h1>Dari</h1>
+    <p>Connexion à votre serveur Dari impossible. Vérifiez votre réseau puis réessayez.</p>
+    <button type="button" onclick="location.reload()">Réessayer</button>
+  </div>
+</body>
+</html>

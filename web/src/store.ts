@@ -1,5 +1,6 @@
 /* App state shared by the shell and the pages, with a tiny topic bus. */
 import { getJSON, homeApi } from "./api";
+import { isIosNative, notifyIosLocal, syncNativeBadge } from "./native-bridge";
 import type {
   AccessEmailsResponse, CamerasOverview, CreTariffCatalog, HaOverview, HomeMember, HomePublic, NotificationsResponse, Placement, TelemetrySnapshot, WeatherData,
 } from "./types";
@@ -148,10 +149,19 @@ export async function loadNotifs(id = S.homeId): Promise<void> {
   const top = r.items[0];
   if (top) {
     if (prevMax != null && top.id > prevMax && !top.read) {
-      if (typeof Notification !== "undefined" && Notification.permission === "granted" && localStorage.getItem("dari_browser_notifs") === "1") {
-        const hName = S.homes.find((h) => h.id === id)?.name ?? id;
+      const hName = S.homes.find((h) => h.id === id)?.name ?? id;
+      const targetUrl = top.category === "camera" ? `#cameras?event=${top.id}` : "#notifs";
+      if (isIosNative()) {
+        notifyIosLocal({
+          title: top.title,
+          subtitle: hName,
+          body: top.detail || "Nouvel événement",
+          url: targetUrl,
+          homeId: id,
+        });
+      } else if (typeof Notification !== "undefined" && Notification.permission === "granted" && localStorage.getItem("dari_browser_notifs") === "1") {
         const n = new Notification(`Dari · ${hName} — ${top.title}`, { body: top.detail });
-        n.onclick = () => { window.focus(); location.hash = top.category === "camera" ? `#cameras?event=${top.id}` : "#notifs"; };
+        n.onclick = () => { window.focus(); location.hash = targetUrl; };
       }
     }
     S.lastNotifId[id] = top.id;
@@ -159,6 +169,7 @@ export async function loadNotifs(id = S.homeId): Promise<void> {
     S.lastNotifId[id] = 0;
   }
   S.notifs[id] = r;
+  if (id === S.homeId) syncNativeBadge(r.unread_count ?? 0);
   emit("notifs");
 }
 

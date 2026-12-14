@@ -26,6 +26,22 @@ pub struct SecretConfig {
     pub ha_internal_url: String,
     #[serde(default)]
     pub ha_internal_token: String,
+    #[serde(default)]
+    pub apns_key_path: String,
+    #[serde(default)]
+    pub apns_key_id: String,
+    #[serde(default)]
+    pub apns_team_id: String,
+    #[serde(default)]
+    pub apns_bundle_id: String,
+    #[serde(default)]
+    pub public_base_url: String,
+    #[serde(default)]
+    pub push_media_secret: String,
+    #[serde(default)]
+    pub owner_email: String,
+    #[serde(default)]
+    pub envoy_mac: String,
 }
 
 fn default_envoy_ip() -> String {
@@ -50,6 +66,14 @@ impl Default for SecretConfig {
             cf_access_policy_id: String::new(),
             ha_internal_url: String::new(),
             ha_internal_token: String::new(),
+            apns_key_path: String::new(),
+            apns_key_id: String::new(),
+            apns_team_id: String::new(),
+            apns_bundle_id: String::new(),
+            public_base_url: String::new(),
+            push_media_secret: String::new(),
+            owner_email: String::new(),
+            envoy_mac: String::new(),
         }
     }
 }

@@ -376,8 +376,8 @@ impl FreeboxClient {
                 let is_priv = mac.len() >= 2 && u8::from_str_radix(&mac[0..2], 16).map(|b| (b & 2) == 2).unwrap_or(false);
                 let name = h.get("primary_name").and_then(|s| s.as_str()).filter(|s| !s.is_empty()).unwrap_or("(Sans nom)").to_string();
                 let vendor = h.get("vendor_name").and_then(|s| s.as_str()).unwrap_or("").to_string();
-                let note = if ipv4 == "192.168.1.2" || name.to_lowercase().contains("deco") {
-                    "NAT 192.168.x.x".to_string()
+                let note = if name.to_lowercase().contains("deco") {
+                    "NAT mesh".to_string()
                 } else {
                     String::new()
                 };
@@ -552,7 +552,7 @@ pub fn compute_security_audit(fbx: &mut FreeboxData) {
         label: "Sous-réseau mesh TP-Link Deco".into(),
         status: if double_nat { "warn".into() } else { "ok".into() },
         detail: if double_nat {
-            "192.168.1.2 masque les clients IoT derrière NAT 192.168.x.x".into()
+            "Routeur mesh détecté en double NAT derrière la box".into()
         } else {
             "Aucun double NAT actif".into()
         },

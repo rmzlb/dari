@@ -6,12 +6,13 @@ import { getJSON } from "./api";
 import { CamerasPage } from "./cameras";
 import { DomotiquePage } from "./domotique";
 import { EnergyPage } from "./energy";
+import { initNativeBridge } from "./native-bridge";
 import { NetworkPage } from "./network";
 import { NotifsPage } from "./notifs";
 import { SettingsPage } from "./settings";
 import { Shell } from "./shell";
 import {
-  emit, hasPrimaryAccess, isPrimary, loadCameras, loadHa, loadHomes, loadMembers, loadNotifs, loadPlacements, loadTariffs, loadWeather, S, SECTIONS, subscribe, type Page, type Section,
+  emit, hasPrimaryAccess, isPrimary, loadCameras, loadHa, loadHomes, loadMembers, loadNotifs, loadPlacements, loadTariffs, loadWeather, S, SECTIONS, subscribe, switchHome, type Page, type Section,
 } from "./store";
 import type { TelemetrySnapshot } from "./types";
 
@@ -132,7 +133,14 @@ async function start(): Promise<void> {
   }
   // Register routing IMMEDIATELY so links and refresh NEVER deadlock on slow API calls
   window.addEventListener("hashchange", route);
-window.addEventListener("popstate", route);
+  window.addEventListener("popstate", route);
+  initNativeBridge((homeId, hash) => {
+    if (homeId && homeId !== S.homeId) switchHome(homeId);
+    if (hash) {
+      location.hash = hash.startsWith("#") ? hash : `#${hash}`;
+      route();
+    }
+  });
   route();
 
   await loadHomes();

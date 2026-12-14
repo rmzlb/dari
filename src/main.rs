@@ -18,6 +18,7 @@ mod habits;
 mod homes;
 mod linky;
 mod loads;
+mod push;
 mod tariffs;
 mod weather;
 
@@ -117,6 +118,7 @@ struct AppState {
     ai_stats: RwLock<std::collections::HashMap<String, CamAiTelemetry>>,
     /// Home Assistant's wired flag per Blink camera, refreshed by the warm sync so saves never wait on it.
     blink_wired: RwLock<std::collections::HashMap<String, bool>>,
+    push_client: push::PushClient,
 }
 
 #[derive(Deserialize)]
@@ -161,9 +163,12 @@ async fn main() {
     let config_path = ddir.join("config.json");
     let db_path = ddir.join("telemetry.db");
 
-    let secrets = SecretConfig::load(&config_path);
+    let mut secrets = SecretConfig::load(&config_path);
+    if push::ensure_media_secret(&mut secrets) {
+        let _ = secrets.save(&config_path);
+    }
     let db = Db::open(&db_path).expect("failed to open sqlite telemetry.db");
-    db.seed_default_home(&secrets.envoy_ip, &secrets.freebox_host);
+    db.seed_default_home(&secrets.envoy_ip, &secrets.freebox_host, &secrets.owner_email);
     let settings = db.load_settings();
     let cached_cre: tariffs::CreTariffCatalog = db.get_kv("cre_trv_cache").and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_else(tariffs::default_catalog);
 
@@ -240,6 +245,7 @@ async fn main() {
         ha_import_staging: RwLock::new(std::collections::HashMap::new()),
         ai_stats: RwLock::new(std::collections::HashMap::new()),
         blink_wired: RwLock::new(std::collections::HashMap::new()),
+        push_client: push::PushClient::new(),
     });
 
     // Spawn real-time Home Assistant AI camera event listener (Nest Pub/Sub, Blink, Reolink...)
@@ -426,6 +432,7 @@ async fn main() {
                                     emit_cam_event(&st_img, &home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_image": true }));
                                     info!("Archived native HA event image #{nid} -> {}", jpg_dest.display());
                                 }
+                                dispatch_push_for_notification(&st_img, &home_dir, nid).await;
                                 let mut got_nest_mp4 = false;
                                 if let (Some(did), Some(eid)) = (ndid.as_deref(), neid.as_deref()) {
                                     if ha::save_nest_event_clip(&st_img.http, &u, &t, did, eid, &mp4_dest).await {
@@ -499,6 +506,12 @@ async fn main() {
                                         }
                                     }
                                 }
+                            });
+                        } else {
+                            let st_p = db_state.clone();
+                            let h_p = target_home.clone();
+                            tokio::spawn(async move {
+                                dispatch_push_for_notification(&st_p, &h_p, nid).await;
                             });
                         }
                     }
@@ -702,6 +715,13 @@ async fn main() {
                                 "meta": meta_val,
                                 "ts": now_s,
                             }));
+                            {
+                                let st_p = sc_state.clone();
+                                let h_p = home_id.clone();
+                                tokio::spawn(async move {
+                                    dispatch_push_for_notification(&st_p, &h_p, nid).await;
+                                });
+                            }
                             info!(
                                 "Continuous YOLOX AI #{nid} [{home_id}] {eid} -> {title} ({summary}, bbox_mot={:?}%, frame_mot={:?}%, {} ms)",
                                 top.motion_pct, yres.frame_motion_pct, yres.ms
@@ -839,6 +859,7 @@ async fn main() {
                                     let _ = st_img.db.set_notification_image(nid, &dest.to_string_lossy());
                                     info!("Archived Frigate bbox snapshot #{nid} -> {}", dest.display());
                                 }
+                                dispatch_push_for_notification(&st_img, &home_dir, nid).await;
                                 let mp4_dest = base_dir.join(format!("{nid}.mp4"));
                                 if frigate::save_event_clip(&st_img.http, &feid, &fcam, now_s, &mp4_dest).await {
                                     let _ = st_img.db.set_notification_video(nid, &mp4_dest.to_string_lossy());
@@ -858,6 +879,12 @@ async fn main() {
                                         }
                                     }
                                 }
+                            });
+                        } else {
+                            let st_p = db_state.clone();
+                            let h_p = target_home.clone();
+                            tokio::spawn(async move {
+                                dispatch_push_for_notification(&st_p, &h_p, nid).await;
                             });
                         }
                     }
@@ -943,6 +970,10 @@ async fn main() {
         .route("/api/homes/{id}/notifications/{nid}", delete(api_home_notification_delete))
         .route("/api/homes/{id}/notifications/{nid}/image", get(api_home_notification_image))
         .route("/api/homes/{id}/notifications/{nid}/video", get(api_home_notification_video))
+        .route("/api/push/status", get(api_push_status))
+        .route("/api/push/register", post(api_push_register).delete(api_push_unregister))
+        .route("/api/push/test", post(api_push_test))
+        .route("/api/push-media/{token}", get(api_push_media))
         .route("/api/homes/{id}/events", get(api_home_events_sse))
         .route("/api/homes/{id}/camera-configs", get(api_home_camera_configs_list))
         .route("/api/homes/{id}/camera-ai-stats", get(api_home_camera_ai_stats))
@@ -1057,19 +1088,29 @@ async fn collector_loop(state: Arc<AppState>) {
             if !fbx.hosts.is_empty() {
                 newly_untrusted = state.db.sync_lan_devices(&mut fbx.hosts, now_ts);
                 for dev in &newly_untrusted {
-                    let _ = state.db.add_notification(
+                    if let Ok(nid) = state.db.add_notification(
                         "bulle",
                         "network",
                         "alert",
                         &format!("Nouvel appareil sur le Wi-Fi : {}", dev.name),
                         &format!("IP {} · MAC {} ({})", dev.ip, dev.mac, dev.vendor),
                         Some(&dev.mac),
-                    );
+                    ) {
+                        if nid > 0 {
+                            let st_p = state.clone();
+                            tokio::spawn(async move {
+                                dispatch_push_for_notification(&st_p, "bulle", nid).await;
+                            });
+                        }
+                    }
                 }
                 freebox::compute_security_audit(&mut fbx);
                 // Auto-discover Envoy IP if DHCP assigned a new address
                 if let Some(ev) = fbx.hosts.iter().find(|h| {
-                    h.active && !h.ip.is_empty() && (h.mac.eq_ignore_ascii_case("00:00:00:00:00:00") || h.name.eq_ignore_ascii_case("envoy"))
+                    h.active
+                        && !h.ip.is_empty()
+                        && ((!sec.envoy_mac.is_empty() && h.mac.eq_ignore_ascii_case(&sec.envoy_mac))
+                            || h.name.eq_ignore_ascii_case("envoy"))
                 }) {
                     if ev.ip != sec.envoy_ip {
                         warn!("Enphase Envoy moved IP {} -> {}, auto-updating", sec.envoy_ip, ev.ip);
@@ -1573,7 +1614,15 @@ async fn api_create_home(
     st.db.upsert_home(&rec).map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")})))
     })?;
-    let creator = current_user_email(&headers).unwrap_or_else(|| "owner@example.com".into());
+    let fallback_owner = {
+        let sec = st.secrets.read().await;
+        if sec.owner_email.trim().is_empty() {
+            "owner@dari.local".to_string()
+        } else {
+            sec.owner_email.trim().to_lowercase()
+        }
+    };
+    let creator = current_user_email(&headers).unwrap_or(fallback_owner);
     let _ = st.db.upsert_home_member(&id, &creator, "owner");
 
     let ha_configured = !rec.ha_url.trim().is_empty() && !rec.ha_token.trim().is_empty();
@@ -2661,7 +2710,13 @@ async fn api_create_invite(
     let sec = st.secrets.read().await.clone();
     let _ = access::add_email(&st.http, &sec, &email, cur.clone()).await;
 
-    let inviter_email = cur.unwrap_or_else(|| "owner@example.com".into());
+    let inviter_email = cur.unwrap_or_else(|| {
+        if sec.owner_email.trim().is_empty() {
+            "owner@dari.local".to_string()
+        } else {
+            sec.owner_email.trim().to_lowercase()
+        }
+    });
     let inviter_name = homes::inviter_display_name(&inviter_email);
     let token = gen_invite_token(&id, &email);
     let inv = homes::HomeInvite {
@@ -2680,10 +2735,16 @@ async fn api_create_invite(
         (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("SQLite: {e}")})))
     })?;
 
+    let default_host = sec
+        .public_base_url
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
     let host = headers
         .get("host")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("dari.example.com");
+        .unwrap_or(if default_host.is_empty() { "localhost" } else { default_host });
     let scheme = if host.starts_with("127.") || host.starts_with("100.") { "http" } else { "https" };
     let invite_url = format!("{scheme}://{host}/?invite={token}");
     let share_text = format!(
@@ -3109,11 +3170,264 @@ async fn api_home_notifications_read(
     let nid = body.and_then(|Json(b)| b.id);
     let _ = st.db.mark_notifications_read(&id, nid);
     let (items, unread_count) = st.db.list_notifications(&id, 100);
+    {
+        let st_p = st.clone();
+        let h_p = id.clone();
+        tokio::spawn(async move {
+            sync_push_badges_for_home(&st_p, &h_p).await;
+        });
+    }
     Ok(Json(serde_json::json!({
         "ok": true,
         "items": items,
         "unread_count": unread_count,
     })))
+}
+
+async fn dispatch_push_for_notification(st: &Arc<AppState>, home_id: &str, nid: i64) {
+    let Some(notif) = st.db.get_notification_by_id(home_id, nid) else {
+        return;
+    };
+    if notif.read {
+        return;
+    }
+    let sec = st.secrets.read().await.clone();
+    let cfg_dir = st.config_path.parent().unwrap_or(std::path::Path::new("."));
+    let Some(apns_cfg) = push::ApnsConfig::from_secrets(&sec, cfg_dir) else {
+        return;
+    };
+    let devices = st.db.list_push_devices_for_home(home_id);
+    if devices.is_empty() {
+        return;
+    }
+    let home_name = st.db.get_home(home_id).map(|h| h.name).unwrap_or_else(|| home_id.to_string());
+    let subtitle = if let Some(ref eid) = notif.entity_id {
+        if eid.starts_with("camera.") {
+            format!("{home_name} · {}", clean_cam_label(eid))
+        } else {
+            home_name.clone()
+        }
+    } else {
+        home_name.clone()
+    };
+    let alert = push::PushAlert {
+        home_id: home_id.to_string(),
+        home_name,
+        notification_id: notif.id,
+        category: notif.category,
+        severity: notif.severity,
+        title: notif.title,
+        subtitle,
+        body: if notif.detail.is_empty() { "Nouvel événement".into() } else { notif.detail },
+        entity_id: notif.entity_id,
+        has_image: notif.has_image,
+    };
+    let (_rep, stale) = st.push_client.send_alert(&apns_cfg, &sec.push_media_secret, &devices, &alert).await;
+    for tok in stale {
+        let _ = st.db.delete_push_device(&tok);
+    }
+}
+
+async fn sync_push_badges_for_home(st: &Arc<AppState>, home_id: &str) {
+    let sec = st.secrets.read().await.clone();
+    let cfg_dir = st.config_path.parent().unwrap_or(std::path::Path::new("."));
+    let Some(apns_cfg) = push::ApnsConfig::from_secrets(&sec, cfg_dir) else {
+        return;
+    };
+    let devices = st.db.list_push_devices_for_home(home_id);
+    let stale = st.push_client.sync_badge(&apns_cfg, &devices).await;
+    for tok in stale {
+        let _ = st.db.delete_push_device(&tok);
+    }
+}
+
+fn clean_cam_label(entity_id: &str) -> String {
+    let raw = entity_id.trim_start_matches("camera.").replace('_', " ");
+    let mut chars = raw.chars();
+    match chars.next() {
+        Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
+        None => raw,
+    }
+}
+
+fn resolve_push_user_email(st: &AppState, headers: &HeaderMap) -> Option<String> {
+    if let Some(e) = current_user_email(headers) {
+        return Some(e);
+    }
+    // Localhost dev fallback (no Cloudflare Access header): use primary home owner if present
+    st.db
+        .list_home_members("bulle")
+        .into_iter()
+        .find(|m| m.role == "owner")
+        .map(|m| m.email)
+}
+
+async fn api_push_status(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let email = resolve_push_user_email(&st, &headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    let sec = st.secrets.read().await.clone();
+    let cfg_dir = st.config_path.parent().unwrap_or(std::path::Path::new("."));
+    let apns = push::ApnsConfig::from_secrets(&sec, cfg_dir);
+    let devices = st.db.list_push_devices_for_user(&email);
+    let unread = st.db.count_unread_for_user(&email);
+    Ok(Json(serde_json::json!({
+        "configured": apns.is_some(),
+        "devices_count": devices.len(),
+        "unread_total": unread,
+        "bundle_id": apns.map(|a| a.bundle_id).unwrap_or_default(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct PushRegisterReq {
+    token: String,
+    #[serde(default = "default_ios_platform")]
+    platform: String,
+    #[serde(default = "default_prod_env")]
+    apns_env: String,
+    #[serde(default)]
+    device_name: String,
+}
+
+fn default_ios_platform() -> String { "ios".to_string() }
+fn default_prod_env() -> String { "production".to_string() }
+
+async fn api_push_register(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PushRegisterReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let email = resolve_push_user_email(&st, &headers).ok_or((
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({ "error": "Authentification requise" })),
+    ))?;
+    let Some(token) = push::normalize_device_token(&req.token) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Token APNs invalide" })),
+        ));
+    };
+    let platform = if req.platform == "android" { "android" } else { "ios" };
+    let apns_env = if req.apns_env == "sandbox" { "sandbox" } else { "production" };
+    st.db
+        .upsert_push_device(&token, &email, platform, apns_env, &req.device_name)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("SQLite: {e}") })),
+            )
+        })?;
+    let devices = st.db.list_push_devices_for_user(&email);
+    info!("Registered push device ({platform}/{apns_env}) for {email} (total={})", devices.len());
+    Ok(Json(serde_json::json!({ "ok": true, "devices_count": devices.len() })))
+}
+
+#[derive(Deserialize)]
+struct PushUnregisterReq {
+    token: String,
+}
+
+async fn api_push_unregister(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PushUnregisterReq>,
+) -> Result<StatusCode, StatusCode> {
+    let email = resolve_push_user_email(&st, &headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    let Some(token) = push::normalize_device_token(&req.token) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let _ = st.db.delete_push_device_for_user(&token, &email);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize, Default)]
+struct PushTestReq {
+    home_id: Option<String>,
+}
+
+async fn api_push_test(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Option<Json<PushTestReq>>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let email = resolve_push_user_email(&st, &headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    let sec = st.secrets.read().await.clone();
+    let cfg_dir = st.config_path.parent().unwrap_or(std::path::Path::new("."));
+    let Some(apns_cfg) = push::ApnsConfig::from_secrets(&sec, cfg_dir) else {
+        return Ok(Json(serde_json::json!({
+            "ok": false,
+            "configured": false,
+            "detail": "Clé APNs (.p8) non configurée sur le serveur (voir apns_key_id / apns_team_id / apns_bundle_id).",
+        })));
+    };
+    let home_id = body
+        .and_then(|Json(b)| b.home_id)
+        .filter(|h| st.db.get_member_role(h, Some(&email)).is_some())
+        .unwrap_or_else(|| "bulle".to_string());
+    let home_name = st.db.get_home(&home_id).map(|h| h.name).unwrap_or_else(|| home_id.clone());
+    let unread = st.db.count_unread_for_user(&email);
+    let devices: Vec<(db::PushDevice, usize)> = st
+        .db
+        .list_push_devices_for_user(&email)
+        .into_iter()
+        .map(|d| (d, unread))
+        .collect();
+    if devices.is_empty() {
+        return Ok(Json(serde_json::json!({
+            "ok": false,
+            "configured": true,
+            "attempted": 0,
+            "detail": "Aucun iPhone enregistré pour ce compte — ouvrez l’app Dari sur votre iPhone et autorisez les notifications.",
+        })));
+    }
+    let sample_nid = st.db.latest_image_notification_for_home(&home_id).unwrap_or(0);
+    let alert = push::PushAlert {
+        home_id: home_id.clone(),
+        home_name: home_name.clone(),
+        notification_id: sample_nid,
+        category: "camera".to_string(),
+        severity: "alert".to_string(),
+        title: "Test notification Dari".to_string(),
+        subtitle: format!("{home_name} · Push APNs actif"),
+        body: "Les alertes instantanées et photos caméras fonctionnent sur cet iPhone.".to_string(),
+        entity_id: None,
+        has_image: sample_nid > 0,
+    };
+    let (rep, stale) = st.push_client.send_alert(&apns_cfg, &sec.push_media_secret, &devices, &alert).await;
+    for tok in stale {
+        let _ = st.db.delete_push_device(&tok);
+    }
+    Ok(Json(serde_json::json!({
+        "ok": rep.sent > 0,
+        "configured": true,
+        "attempted": rep.attempted,
+        "sent": rep.sent,
+        "failed": rep.failed,
+        "stale_removed": rep.stale_removed,
+        "errors": rep.errors,
+    })))
+}
+
+/// HMAC-SHA256 signed short-lived notification thumbnail endpoint for iOS UNNotificationServiceExtension.
+/// Protected cryptographically (constant-time HMAC + 10 min TTL) so it can be served behind a scoped bypass.
+async fn api_push_media(
+    State(st): State<Arc<AppState>>,
+    Path(token): Path<String>,
+) -> Result<Response, StatusCode> {
+    let secret = st.secrets.read().await.push_media_secret.clone();
+    let now = Utc::now().timestamp();
+    let (home_id, nid) = push::verify_media_token(&secret, &token, now).ok_or(StatusCode::UNAUTHORIZED)?;
+    let path = st.db.get_notification_image(&home_id, nid).ok_or(StatusCode::NOT_FOUND)?;
+    let bytes = tokio::fs::read(&path).await.map_err(|_| StatusCode::NOT_FOUND)?;
+    let ctype = if bytes.starts_with(b"\x89PNG") { "image/png" } else { "image/jpeg" };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, ctype)
+        .header(axum::http::header::CACHE_CONTROL, "private, no-store")
+        .body(axum::body::Body::from(bytes))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn api_home_notification_delete(

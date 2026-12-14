@@ -1,0 +1,26 @@
+{
+  "name": "dari-mobile",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Dari native iOS shell (Capacitor 9, remote server.url + native APNs Rich Push)",
+  "iosRelease": {
+    "version": "1.0",
+    "build": 1
+  },
+  "scripts": {
+    "sync": "cap sync ios",
+    "capacitor:sync:after": "bash scripts/configure-ios.sh",
+    "ios:open": "cap open ios",
+    "ios:build": "bash scripts/build-ios.sh",
+    "ios:install": "bash scripts/build-ios.sh --install",
+    "ios:archive": "bash scripts/build-ios.sh --archive"
+  },
+  "dependencies": {
+    "@capacitor/core": "^9.2.0",
+    "@capacitor/ios": "^9.2.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^9.2.0",
+    "typescript": "^5.9.3"
+  }
+}

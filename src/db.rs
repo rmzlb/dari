@@ -234,6 +234,16 @@ impl CameraConfigRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushDevice {
+    pub token: String,
+    pub user_email: String,
+    pub platform: String,
+    pub apns_env: String,
+    pub device_name: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotificationRecord {
     pub id: i64,
     pub ts: i64,
@@ -469,6 +479,15 @@ impl Db {
                 read INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_notifications_home_ts ON notifications(home_id, ts DESC);
+            CREATE TABLE IF NOT EXISTS push_devices (
+                token TEXT PRIMARY KEY,
+                user_email TEXT NOT NULL,
+                platform TEXT NOT NULL DEFAULT 'ios',
+                apns_env TEXT NOT NULL DEFAULT 'production',
+                device_name TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_push_devices_email ON push_devices(lower(user_email));
             CREATE TABLE IF NOT EXISTS camera_configs (
                 entity_id TEXT PRIMARY KEY,
                 home_id TEXT NOT NULL,
@@ -1460,7 +1479,7 @@ impl Db {
         Ok(())
     }
 
-    pub fn seed_default_home(&self, envoy_ip: &str, freebox_host: &str) {
+    pub fn seed_default_home(&self, envoy_ip: &str, freebox_host: &str, owner_email: &str) {
         let c = self.conn.lock().unwrap();
         let count: i64 = c.query_row("SELECT COUNT(*) FROM homes", [], |r| r.get(0)).unwrap_or(0);
         if count > 0 {
@@ -1469,21 +1488,14 @@ impl Db {
         let now = Utc::now().timestamp();
         let _ = c.execute(
             "INSERT OR IGNORE INTO homes (id, name, city, lat, lon, tariff_provider, power_kva, enphase_ip, freebox_host, created_at)
-             VALUES ('bulle', 'Bulle', 'Grenoble', 45.1885, 5.7245, 'trv_greenalp', 6, ?1, ?2, ?3)",
+             VALUES ('bulle', 'Ma Maison', '', 0.0, 0.0, 'trv_edf', 6, ?1, ?2, ?3)",
             params![envoy_ip, freebox_host, now],
         );
-        let seed_members = [
-            ("owner@example.com", "owner"),
-            ("member1@example.com", "admin"),
-            ("owner@example.com", "admin"),
-            ("member4@example.com", "member"),
-            ("member2@example.com", "member"),
-            ("member3@example.com", "member"),
-        ];
-        for (email, role) in seed_members {
+        let owner = owner_email.trim().to_lowercase();
+        if !owner.is_empty() {
             let _ = c.execute(
-                "INSERT OR IGNORE INTO home_members (home_id, email, role, added_at) VALUES ('bulle', ?1, ?2, ?3)",
-                params![email, role, now],
+                "INSERT OR IGNORE INTO home_members (home_id, email, role, added_at) VALUES ('bulle', ?1, 'owner', ?2)",
+                params![owner, now],
             );
         }
     }
@@ -2255,6 +2267,174 @@ impl Db {
         .unwrap_or(0)
     }
 
+    pub fn get_notification_by_id(&self, home_id: &str, nid: i64) -> Option<NotificationRecord> {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT id, ts, home_id, category, severity, title, detail, entity_id, image_path, video_path, read, meta_json
+             FROM notifications WHERE home_id = ?1 AND id = ?2",
+            params![home_id, nid],
+            |r| {
+                let img: Option<String> = r.get(8)?;
+                let vid: Option<String> = r.get(9)?;
+                let meta_raw: Option<String> = r.get(11)?;
+                Ok(NotificationRecord {
+                    id: r.get(0)?,
+                    ts: r.get(1)?,
+                    home_id: r.get(2)?,
+                    category: r.get(3)?,
+                    severity: r.get(4)?,
+                    title: r.get(5)?,
+                    detail: r.get(6)?,
+                    entity_id: r.get(7)?,
+                    has_image: img.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+                    has_video: vid.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+                    read: r.get::<_, i64>(10)? != 0,
+                    meta: meta_raw.and_then(|s| serde_json::from_str(&s).ok()),
+                })
+            },
+        )
+        .ok()
+    }
+
+    pub fn upsert_push_device(
+        &self,
+        token: &str,
+        user_email: &str,
+        platform: &str,
+        apns_env: &str,
+        device_name: &str,
+    ) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        let now = Utc::now().timestamp();
+        c.execute(
+            "INSERT INTO push_devices (token, user_email, platform, apns_env, device_name, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(token) DO UPDATE SET
+               user_email = excluded.user_email,
+               platform = excluded.platform,
+               apns_env = excluded.apns_env,
+               device_name = excluded.device_name,
+               updated_at = excluded.updated_at",
+            params![
+                token,
+                user_email.trim().to_lowercase(),
+                platform,
+                apns_env,
+                device_name.trim(),
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_push_device(&self, token: &str) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute("DELETE FROM push_devices WHERE token = ?1", params![token])?;
+        Ok(())
+    }
+
+    pub fn delete_push_device_for_user(&self, token: &str, user_email: &str) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "DELETE FROM push_devices WHERE token = ?1 AND lower(user_email) = ?2",
+            params![token, user_email.trim().to_lowercase()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_push_devices_for_user(&self, user_email: &str) -> Vec<PushDevice> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = match c.prepare(
+            "SELECT token, user_email, platform, apns_env, device_name, updated_at
+             FROM push_devices WHERE lower(user_email) = ?1 ORDER BY updated_at DESC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map(params![user_email.trim().to_lowercase()], |r| {
+            Ok(PushDevice {
+                token: r.get(0)?,
+                user_email: r.get(1)?,
+                platform: r.get(2)?,
+                apns_env: r.get(3)?,
+                device_name: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
+        })
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    /// Strict multi-home isolation: returns only push devices belonging to members of `home_id`,
+    /// paired with each user's total unread notification count across all their homes.
+    pub fn list_push_devices_for_home(&self, home_id: &str) -> Vec<(PushDevice, usize)> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = match c.prepare(
+            "SELECT d.token, d.user_email, d.platform, d.apns_env, d.device_name, d.updated_at
+             FROM push_devices d
+             INNER JOIN home_members m ON lower(m.email) = lower(d.user_email)
+             WHERE m.home_id = ?1
+             ORDER BY d.updated_at DESC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let devices: Vec<PushDevice> = stmt
+            .query_map(params![home_id], |r| {
+                Ok(PushDevice {
+                    token: r.get(0)?,
+                    user_email: r.get(1)?,
+                    platform: r.get(2)?,
+                    apns_env: r.get(3)?,
+                    device_name: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })
+            .ok()
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default();
+
+        devices
+            .into_iter()
+            .map(|d| {
+                let unread: i64 = c
+                    .query_row(
+                        "SELECT COUNT(*) FROM notifications n
+                         INNER JOIN home_members m ON m.home_id = n.home_id
+                         WHERE lower(m.email) = lower(?1) AND n.read = 0",
+                        params![d.user_email],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                (d, unread.max(0) as usize)
+            })
+            .collect()
+    }
+
+    pub fn count_unread_for_user(&self, user_email: &str) -> usize {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT COUNT(*) FROM notifications n
+             INNER JOIN home_members m ON m.home_id = n.home_id
+             WHERE lower(m.email) = lower(?1) AND n.read = 0",
+            params![user_email.trim().to_lowercase()],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize
+    }
+
+    pub fn latest_image_notification_for_home(&self, home_id: &str) -> Option<i64> {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT id FROM notifications WHERE home_id = ?1 AND image_path IS NOT NULL AND image_path != '' ORDER BY ts DESC, id DESC LIMIT 1",
+            params![home_id],
+            |r| r.get(0),
+        )
+        .ok()
+    }
+
 }
 
 #[cfg(test)]
@@ -2300,5 +2480,25 @@ mod tests {
         db.add_notification("h", "camera", "alert", "Photo · Personne détectée", "capture", Some("camera.a")).unwrap();
         let id = db.add_detection("h", "alert", "Personne détectée", "Zone 1", "camera.a", false).unwrap();
         assert!(!is_read(&db, id));
+    }
+
+    #[test]
+    fn push_devices_strictly_isolated_per_home() {
+        let db = db();
+        db.upsert_home_member("bulle", "alice@example.com", "owner").unwrap();
+        db.upsert_home_member("hut", "bob@example.com", "owner").unwrap();
+        let tok_a = "a".repeat(64);
+        let tok_b = "b".repeat(64);
+        db.upsert_push_device(&tok_a, "alice@example.com", "ios", "production", "iPhone Alice").unwrap();
+        db.upsert_push_device(&tok_b, "bob@example.com", "ios", "sandbox", "iPhone Bob").unwrap();
+        db.add_notification("bulle", "camera", "alert", "Personne", "Façade", Some("camera.facade")).unwrap();
+        let bulle_devs = db.list_push_devices_for_home("bulle");
+        assert_eq!(bulle_devs.len(), 1);
+        assert_eq!(bulle_devs[0].0.token, tok_a);
+        assert_eq!(bulle_devs[0].1, 1);
+        let hut_devs = db.list_push_devices_for_home("hut");
+        assert_eq!(hut_devs.len(), 1);
+        assert_eq!(hut_devs[0].0.token, tok_b);
+        assert_eq!(hut_devs[0].1, 0);
     }
 }
