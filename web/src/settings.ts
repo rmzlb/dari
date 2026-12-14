@@ -1,6 +1,7 @@
 /* Settings: tabs routed as #settings/<tab>. Bulle-only tabs (telemetry, LAN) appear for its owners and admins. */
 import { getJSON, homeApi, send } from "./api";
 import { camName } from "./cam-ui";
+import { isIosNative, openIosNativeAppSettings } from "./native-bridge";
 import { activeHa, activeHome, canManage, canManagePrimary, emit, isPrimary, loadAccess, loadHomes, loadMembers, S, type Page, type Topic } from "./store";
 import { HomeSettings } from "./settings-home";
 import type { AccessEmailsResponse, AppSettings, HomeMember, ImportSummaryCsv, ImportSummaryLinky, TelemetrySnapshot } from "./types";
@@ -92,7 +93,11 @@ export class SettingsPage implements Page {
   private renderTab(): void {
     const ok = this.allowed();
     if (!ok.includes(this.tab)) this.tab = "maison";
-    this.set("tabs", TABS.filter(([t]) => ok.includes(t)).map(([t, l]) => `<a href="#settings/${t}" aria-current="${t === this.tab ? "page" : "false"}">${l}</a>`).join(""));
+    this.set(
+      "tabs",
+      TABS.filter(([t]) => ok.includes(t)).map(([t, l]) => `<a href="#settings/${t}" aria-current="${t === this.tab ? "page" : "false"}">${l}</a>`).join("")
+        + (isIosNative() ? `<button type="button" class="btn sm" data-act="ios-app-settings" style="margin-left:auto">App iOS · Serveur &amp; Face ID</button>` : ""),
+    );
     this.hintTabs();
     this.home?.destroy();
     this.home = null;
@@ -352,6 +357,10 @@ export class SettingsPage implements Page {
     const t = e.target as HTMLElement;
     const btn = t.closest<HTMLButtonElement>("[data-act]"), act = btn?.dataset.act;
     const h = activeHome();
+    if (act === "ios-app-settings") {
+      openIosNativeAppSettings();
+      return;
+    }
     if (act === "copy-inv-url" && this.lastInvite && btn) {
       await navigator.clipboard.writeText(this.lastInvite.url).catch(() => {});
       btn.textContent = "Copié ✓";

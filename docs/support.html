@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Dari — Support &amp; Aide</title>
+  <meta name="color-scheme" content="dark" />
+  <style>
+    :root { --bg:#0c0c0d; --card:#151517; --line:rgba(255,255,255,.1); --ink:#f3f2ee; --muted:#9a9aa0; --amber:#e8b53e; }
+    * { box-sizing:border-box; }
+    body { margin:0; font:15px/1.65 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",sans-serif; background:var(--bg); color:var(--ink); padding:40px 20px 72px; }
+    main { max-width:740px; margin:0 auto; }
+    header { display:flex; align-items:center; gap:14px; margin-bottom:28px; }
+    .mark { width:44px; height:44px; flex:none; }
+    h1 { font-size:26px; margin:0; letter-spacing:-.02em; }
+    .sub { color:var(--muted); margin:4px 0 0; font-size:13px; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:22px 24px; margin:16px 0; }
+    h2 { font-size:17px; margin:0 0 10px; }
+    p, li { color:#d6d5d0; margin:8px 0; }
+    ul { padding-left:20px; }
+    code { background:#202024; padding:2px 6px; border-radius:6px; font-size:13px; }
+    a { color:var(--amber); text-decoration:none; }
+    a:hover { text-decoration:underline; }
+    nav { margin-top:28px; display:flex; gap:16px; font-size:13px; color:var(--muted); }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <svg class="mark" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <rect width="64" height="64" rx="15" fill="#f3f2ee"/>
+        <path d="M19.5 64V42.43A20.5 20.5 0 0 1 32 14A20.5 20.5 0 0 1 44.5 42.43V64Z" fill="#0c0c0d"/>
+        <path d="M32 26.9L33.52 28.43L35.68 28.43L35.68 30.58L37.2 32.1L35.68 33.63L35.68 35.78L33.52 35.78L32 37.3L30.48 35.78L28.32 35.78L28.32 33.63L26.8 32.1L28.32 30.58L28.32 28.43L30.48 28.43Z" fill="#e8b53e"/>
+      </svg>
+      <div>
+        <h1>Support &amp; Aide · Dari</h1>
+        <p class="sub">Documentation, dépannage et signalement de bugs</p>
+      </div>
+    </header>
+
+    <section class="card">
+      <h2>Démarrage rapide / Quick Start</h2>
+      <ul>
+        <li><strong>Essayer sans serveur</strong> : touchez <em>Explorer en mode démo</em> sur l'écran d'accueil pour découvrir l'énergie solaire, les caméras IA et la domotique hors-ligne.</li>
+        <li><strong>Auto-héberger Dari</strong> : lancez le serveur Rust open source en 1 commande Docker depuis <a href="https://github.com/rmzlb/dari">github.com/rmzlb/dari</a>, puis saisissez l'URL HTTPS (ou utilisez le scan Wi-Fi local Bonjour) dans l'app iOS.</li>
+        <li><strong>Notifications Push (APNs)</strong> : autorisez les alertes dans l'onglet <em>Notifications</em> de Dari et configurez votre clé Apple <code>.p8</code> dans le fichier <code>config.json</code> de votre serveur.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>Besoin d'aide ? / Contact &amp; Bug Reports</h2>
+      <p>Pour toute question, demande de fonctionnalité ou signalement de bug :</p>
+      <ul>
+        <li>Ouvrez un ticket sur <a href="https://github.com/rmzlb/dari/issues">GitHub Issues (rmzlb/dari)</a>.</li>
+        <li>Consultez la documentation d'installation iOS dans <a href="https://github.com/rmzlb/dari/blob/main/native/mobile/README.md">native/mobile/README.md</a>.</li>
+      </ul>
+    </section>
+
+    <nav>
+      <a href="./index.html">Accueil</a>
+      <span>·</span>
+      <a href="./privacy.html">Politique de confidentialité</a>
+      <span>·</span>
+      <a href="https://github.com/rmzlb/dari">GitHub Open Source</a>
+    </nav>
+  </main>
+</body>
+</html>

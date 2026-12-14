@@ -4,15 +4,128 @@ import WebKit
 import UserNotifications
 import Capacitor
 
-/// SwiftUI root wrapper required by Capacitor 9 (`App.swift`).
-public struct CapacitorView: UIViewControllerRepresentable {
+/// Root SwiftUI view mounted by Capacitor 9 (`App.swift`).
+/// Coordinates First-Launch Onboarding, Interactive Offline Demo Mode, Biometric Lock,
+/// and Dynamic Self-Hosted Server Capacitor WebView sessions.
+public struct CapacitorView: View {
+    @ObservedObject private var store = DariServerStore.shared
+    @Environment(\.scenePhase) private var scenePhase
+
     public init() {}
 
-    public func makeUIViewController(context: Context) -> CAPBridgeViewController {
-        DariBridgeViewController()
+    public var body: some View {
+        ZStack {
+            DariTheme.bg.ignoresSafeArea()
+
+            switch store.mode {
+            case .onboarding:
+                OnboardingView(store: store)
+                    .transition(.opacity)
+
+            case .demo:
+                DemoHomeView(store: store)
+                    .transition(.opacity)
+
+            case .live(let server):
+                ZStack {
+                    DariLiveWebRepresentable(server: server)
+                        .id("\(server.id)-\(store.webReloadNonce)")
+                        .ignoresSafeArea()
+
+                    if let err = store.webLoadError {
+                        offlineRecoveryOverlay(server: server, message: err)
+                    }
+
+                    if store.biometricLockEnabled && !store.isUnlocked {
+                        BiometricLockOverlay(store: store)
+                            .transition(.opacity)
+                    }
+                }
+                .sheet(isPresented: $store.isPresentingNativeSettings) {
+                    NativeSettingsSheet(store: store, showCloseButton: true)
+                }
+                .transition(.opacity)
+            }
+        }
+        .preferredColorScheme(.dark)
+        .onChange(of: scenePhase) { phase in
+            if phase == .background {
+                store.lockIfEnabled()
+            }
+        }
     }
 
-    public func updateUIViewController(_ vc: CAPBridgeViewController, context: Context) {}
+    private func offlineRecoveryOverlay(server: DariServer, message: String) -> some View {
+        ZStack {
+            DariTheme.bg.opacity(0.96).ignoresSafeArea()
+            VStack(spacing: 18) {
+                DariArchMark(size: 56)
+                Text("Serveur injoignable")
+                    .font(.title3.weight(.semibold))
+                    .foregroundColor(DariTheme.ink)
+                Text(server.urlString)
+                    .font(.caption.monospaced())
+                    .foregroundColor(DariTheme.muted)
+                Text(message)
+                    .font(.subheadline)
+                    .foregroundColor(DariTheme.muted)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+
+                VStack(spacing: 10) {
+                    Button {
+                        DariHaptic.impact(.light)
+                        store.reloadActiveWebView()
+                    } label: {
+                        Text("Réessayer")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(DariTheme.bg)
+                            .frame(maxWidth: 280)
+                            .padding(.vertical, 13)
+                            .background(DariTheme.ink)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+
+                    Button {
+                        DariHaptic.impact(.light)
+                        store.isPresentingNativeSettings = true
+                    } label: {
+                        Text("Changer de serveur")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(DariTheme.ink)
+                            .frame(maxWidth: 280)
+                            .padding(.vertical, 12)
+                            .background(DariTheme.surface)
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(DariTheme.hairline, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+
+                    Button {
+                        DariHaptic.impact(.light)
+                        store.enterDemoMode()
+                    } label: {
+                        Text("Explorer en mode démo hors-ligne")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(DariTheme.amber)
+                            .padding(.top, 4)
+                    }
+                }
+                .padding(.top, 6)
+            }
+            .padding(24)
+        }
+    }
+}
+
+/// UIViewControllerRepresentable bridging a dynamically configured `DariBridgeViewController`.
+private struct DariLiveWebRepresentable: UIViewControllerRepresentable {
+    let server: DariServer
+
+    func makeUIViewController(context: Context) -> CAPBridgeViewController {
+        DariBridgeViewController(server: server)
+    }
+
+    func updateUIViewController(_ vc: CAPBridgeViewController, context: Context) {}
 }
 
 /// Shared bridge state between AppDelegate (APNs callbacks / cold launch taps) and DariBridgeViewController.
@@ -82,18 +195,48 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
-/// Custom CAPBridgeViewController injecting origin-locked native iOS notifications & APNs bridge.
+/// Custom CAPBridgeViewController pointing dynamically at the user's selected Dari server
+/// and injecting an origin-locked native iOS notifications, APNs & settings bridge.
 final class DariBridgeViewController: CAPBridgeViewController, WKScriptMessageHandler {
     private static let handlerName = "dariIos"
 
-    private lazy var allowedHost: String = {
-        (Bundle.main.object(forInfoDictionaryKey: "DariServerHost") as? String ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-    }()
+    private let server: DariServer
+    private let allowedHost: String
+    private let allowPlainHttpLocal: Bool
+
+    init(server: DariServer) {
+        self.server = server
+        self.allowedHost = server.host.lowercased()
+        self.allowPlainHttpLocal = (server.url?.scheme?.lowercased() == "http") && DariServerStore.isPrivateHost(self.allowedHost)
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        self.server = DariServer(id: "fallback", name: "Dari", urlString: "", addedAt: Date())
+        self.allowedHost = ""
+        self.allowPlainHttpLocal = false
+        super.init(coder: coder)
+    }
 
     override var preferredStatusBarStyle: UIStatusBarStyle {
         return .lightContent
+    }
+
+    /// Dynamically binds Capacitor 9 to the user's selected self-hosted server URL.
+    override func instanceDescriptor() -> InstanceDescriptor {
+        let descriptor = super.instanceDescriptor()
+        if !server.urlString.isEmpty {
+            descriptor.serverURL = server.urlString
+            var navHosts = descriptor.allowedNavigationHostnames
+            if !allowedHost.isEmpty && !navHosts.contains(allowedHost) {
+                navHosts.append(allowedHost)
+            }
+            if !navHosts.contains("*.cloudflareaccess.com") {
+                navHosts.append("*.cloudflareaccess.com")
+            }
+            descriptor.allowedNavigationHostnames = navHosts
+        }
+        return descriptor
     }
 
     override func viewDidLoad() {
@@ -105,6 +248,19 @@ final class DariBridgeViewController: CAPBridgeViewController, WKScriptMessageHa
         webView?.scrollView.backgroundColor = bg
         webView?.allowsBackForwardNavigationGestures = true
         DariPushStore.shared.activeViewController = self
+
+        // Non-blocking reachability check so an unreachable self-hosted server shows native recovery UI
+        if let url = server.url {
+            Task { @MainActor [weak self] in
+                guard self != nil else { return }
+                let probe = await DariServerStore.shared.probeServer(url)
+                if !probe.reachable {
+                    DariServerStore.shared.webLoadError = probe.message
+                } else {
+                    DariServerStore.shared.webLoadError = nil
+                }
+            }
+        }
     }
 
     override func capacitorDidLoad() {
@@ -115,10 +271,12 @@ final class DariBridgeViewController: CAPBridgeViewController, WKScriptMessageHa
         ucc.add(WeakScriptMessageHandler(self), name: Self.handlerName)
 
         let escapedHost = allowedHost.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
+        let allowHttpJs = allowPlainHttpLocal ? "true" : "false"
         let js = """
         (function() {
           if (window.top !== window) return;
-          if (location.protocol !== 'https:') return;
+          var protoOk = location.protocol === 'https:' || (\(allowHttpJs) && location.protocol === 'http:');
+          if (!protoOk) return;
           var expected = '\(escapedHost)';
           if (expected && location.hostname.toLowerCase() !== expected) return;
           if (window.__DARI_IOS__) return;
@@ -158,6 +316,7 @@ final class DariBridgeViewController: CAPBridgeViewController, WKScriptMessageHa
             notify: function(p) { return call('notify', p); },
             setBadge: function(count) { return call('setBadge', { count: Number(count) || 0 }); },
             openSettings: function() { return call('openSettings'); },
+            openNativeSettings: function() { return call('openNativeSettings'); },
             haptic: function(style) { void call('haptic', { style: style || 'light' }); }
           });
 
@@ -173,12 +332,13 @@ final class DariBridgeViewController: CAPBridgeViewController, WKScriptMessageHa
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: Self.handlerName)
     }
 
-    // MARK: - WKScriptMessageHandler (strict origin + main-frame check)
+    // MARK: - WKScriptMessageHandler (strict active-server origin + main-frame check)
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == Self.handlerName else { return }
         guard message.frameInfo.isMainFrame,
               let frameUrl = message.frameInfo.request.url,
-              frameUrl.scheme?.lowercased() == "https",
+              let scheme = frameUrl.scheme?.lowercased(),
+              (scheme == "https" || (allowPlainHttpLocal && scheme == "http")),
               let host = frameUrl.host?.lowercased(),
               !allowedHost.isEmpty,
               host == allowedHost
@@ -284,6 +444,12 @@ final class DariBridgeViewController: CAPBridgeViewController, WKScriptMessageHa
                 if let url = URL(string: target) {
                     UIApplication.shared.open(url)
                 }
+            }
+            resolveJs(id: id, ok: true, value: true)
+
+        case "openNativeSettings":
+            Task { @MainActor in
+                DariServerStore.shared.isPresentingNativeSettings = true
             }
             resolveJs(id: id, ok: true, value: true)
 

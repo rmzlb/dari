@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Dari — Politique de confidentialité / Privacy Policy</title>
+  <meta name="color-scheme" content="dark" />
+  <style>
+    :root { --bg:#0c0c0d; --card:#151517; --line:rgba(255,255,255,.1); --ink:#f3f2ee; --muted:#9a9aa0; --amber:#e8b53e; --green:#22c55e; }
+    * { box-sizing:border-box; }
+    body { margin:0; font:15px/1.65 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",sans-serif; background:var(--bg); color:var(--ink); padding:40px 20px 72px; }
+    main { max-width:740px; margin:0 auto; }
+    header { display:flex; align-items:center; gap:14px; margin-bottom:28px; }
+    .mark { width:44px; height:44px; flex:none; }
+    h1 { font-size:26px; margin:0; letter-spacing:-.02em; }
+    .sub { color:var(--muted); margin:4px 0 0; font-size:13px; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:22px 24px; margin:16px 0; }
+    h2 { font-size:17px; margin:0 0 10px; color:var(--ink); }
+    p, li { color:#d6d5d0; margin:8px 0; }
+    ul { padding-left:20px; }
+    .badge { display:inline-block; background:rgba(34,197,94,.14); color:var(--green); border:1px solid rgba(34,197,94,.3); padding:3px 10px; border-radius:999px; font-size:12px; font-weight:600; margin-bottom:14px; }
+    a { color:var(--amber); text-decoration:none; }
+    a:hover { text-decoration:underline; }
+    nav { margin-top:28px; display:flex; gap:16px; font-size:13px; color:var(--muted); }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <svg class="mark" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <rect width="64" height="64" rx="15" fill="#f3f2ee"/>
+        <path d="M19.5 64V42.43A20.5 20.5 0 0 1 32 14A20.5 20.5 0 0 1 44.5 42.43V64Z" fill="#0c0c0d"/>
+        <path d="M32 26.9L33.52 28.43L35.68 28.43L35.68 30.58L37.2 32.1L35.68 33.63L35.68 35.78L33.52 35.78L32 37.3L30.48 35.78L28.32 35.78L28.32 33.63L26.8 32.1L28.32 30.58L28.32 28.43L30.48 28.43Z" fill="#e8b53e"/>
+      </svg>
+      <div>
+        <h1>Politique de confidentialité · Privacy Policy</h1>
+        <p class="sub">Dari (iOS &amp; Self-Hosted) · Dernière mise à jour : 14 décembre 2026</p>
+      </div>
+    </header>
+
+    <span class="badge">Zéro collecte · Zero Data Collected · 100 % Self-Hosted</span>
+
+    <section class="card">
+      <h2>Français — Aucune donnée collectée par le développeur</h2>
+      <p><strong>Dari</strong> est une application open source et auto-hébergée de pilotage domestique (énergie, caméras locales, domotique). Le développeur de Dari ne collecte, ne vend, ne partage et ne stocke <strong>aucune donnée personnelle</strong> sur des serveurs tiers.</p>
+      <ul>
+        <li><strong>Mode Démo hors-ligne</strong> : fonctionne intégralement sur votre appareil avec des données fictives. Aucune connexion réseau n'est effectuée.</li>
+        <li><strong>Connexion à votre serveur Dari</strong> : lorsque vous saisissez l'adresse de votre propre serveur Dari, l'application communique <em>directement</em> entre votre appareil iOS et votre serveur.</li>
+        <li><strong>Réseau local (Bonjour / mDNS)</strong> : utilisé uniquement à votre demande pour détecter votre instance Dari sur votre Wi-Fi local.</li>
+        <li><strong>Face ID / Touch ID</strong> : utilisé localement via Apple <code>LocalAuthentication</code> pour verrouiller l'accès à l'app. Aucune donnée biométrique ne quitte votre iPhone.</li>
+        <li><strong>Notifications Push (APNs)</strong> : si vous activez les alertes, votre jeton APNs est enregistré uniquement sur <em>votre propre serveur Dari</em> afin de vous envoyer des alertes via Apple Push Notification service.</li>
+        <li><strong>Suppression des données locales</strong> : vous pouvez effacer à tout moment vos serveurs enregistrés, cookies et caches locaux via <em>Réglages &rarr; Application Dari &rarr; Déconnecter et effacer les données locales</em>.</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>English — No Data Collected by the Developer</h2>
+      <p><strong>Dari</strong> is an open-source, self-hosted smart-home companion app (energy telemetry, local cameras, home automation). The developer of Dari does <strong>not</strong> collect, track, sell, or store any personal data, analytics, or advertising identifiers.</p>
+      <ul>
+        <li><strong>Offline Demo Mode</strong>: runs 100% locally on your iOS device with simulated sample data and zero network transmission.</li>
+        <li><strong>Self-Hosted Server Connection</strong>: all energy metrics, camera streams, and controls flow directly between your iPhone/iPad and the Dari server you own and operate.</li>
+        <li><strong>Local Network (Bonjour / mDNS)</strong>: used only when you tap Scan to discover a Dari server on your local Wi-Fi network.</li>
+        <li><strong>Biometric Lock (Face ID / Touch ID)</strong>: processed strictly on-device by iOS. No biometric data is ever read or transmitted by Dari.</li>
+        <li><strong>Push Notifications (APNs)</strong>: when enabled, your Apple Push device token is sent exclusively to your own self-hosted Dari server to deliver alerts through Apple APNs.</li>
+        <li><strong>Deleting Local Data</strong>: you may clear all saved server addresses, session cookies, and local caches at any time inside the app under <em>Settings &rarr; Application Dari &rarr; Disconnect and Erase Local Data</em>.</li>
+      </ul>
+    </section>
+
+    <nav>
+      <a href="./index.html">Accueil</a>
+      <span>·</span>
+      <a href="./support.html">Support</a>
+      <span>·</span>
+      <a href="https://github.com/rmzlb/dari">GitHub Open Source</a>
+    </nav>
+  </main>
+</body>
+</html>

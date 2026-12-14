@@ -25,21 +25,31 @@ fi
 
 DARI_APP_ID="${DARI_APP_ID:-org.dari.app}"
 DARI_APP_NAME="${DARI_APP_NAME:-Dari}"
-DARI_SERVER_URL="${DARI_SERVER_URL:-https://dari.example.com}"
 DEVELOPMENT_TEAM="${DEVELOPMENT_TEAM:-}"
-DARI_ENABLE_APNS_ENTITLEMENT="${DARI_ENABLE_APNS_ENTITLEMENT:-1}"
+DARI_ENABLE_APNS_ENTITLEMENT="${DARI_ENABLE_APNS_ENTITLEMENT:-0}"
 DARI_ENABLE_NSE="${DARI_ENABLE_NSE:-1}"
 
-SERVER_HOST="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.urlparse(sys.argv[1]).hostname or "")' "$DARI_SERVER_URL")"
 IOS_VERSION="$(python3 -c "import json; print(json.load(open('$ROOT/package.json')).get('iosRelease',{}).get('version','1.0'))")"
 IOS_BUILD="$(python3 -c "import json; print(json.load(open('$ROOT/package.json')).get('iosRelease',{}).get('build',1))")"
 
-echo "[configure-ios] App=$DARI_APP_NAME ($DARI_APP_ID) host=$SERVER_HOST v$IOS_VERSION ($IOS_BUILD) team=${DEVELOPMENT_TEAM:-none} apns=$DARI_ENABLE_APNS_ENTITLEMENT nse=$DARI_ENABLE_NSE"
+echo "[configure-ios] App=$DARI_APP_NAME ($DARI_APP_ID) v$IOS_VERSION ($IOS_BUILD) team=${DEVELOPMENT_TEAM:-none} apns=$DARI_ENABLE_APNS_ENTITLEMENT nse=$DARI_ENABLE_NSE"
 
-# 1. Copy tracked Swift & Privacy templates (Capacitor 9 SwiftUI lifecycle)
+# 1. Copy all tracked Swift & Privacy templates (Capacitor 9 SwiftUI lifecycle)
+EXTRA_SWIFT_FILES=(
+  "DariTheme.swift"
+  "DariServerStore.swift"
+  "LocalDiscovery.swift"
+  "AppLockManager.swift"
+  "OnboardingView.swift"
+  "NativeSettingsSheet.swift"
+  "DemoHomeView.swift"
+)
 cp "$ROOT/ios-template/CapacitorView.swift" "$APP_DIR/CapacitorView.swift"
 cp "$ROOT/ios-template/AppDelegate.swift" "$APP_DIR/AppDelegate.swift"
 cp "$ROOT/ios-template/PrivacyInfo.xcprivacy" "$APP_DIR/PrivacyInfo.xcprivacy"
+for f in "${EXTRA_SWIFT_FILES[@]}"; do
+  cp "$ROOT/ios-template/$f" "$APP_DIR/$f"
+done
 
 # 2. Install 1024px AppIcon and dark obsidian Splash screen
 ICON_SRC="$ROOT/assets/icon-1024.png"
@@ -56,18 +66,30 @@ if [ -f "$SPLASH_SRC" ] && [ -d "$SPLASH_DIR" ]; then
   cp "$SPLASH_SRC" "$SPLASH_DIR/splash-2732x2732-2.png"
 fi
 
-# 3. Configure Info.plist
-PLIST="$APP_DIR/Info.plist"
-pb() { /usr/libexec/PlistBuddy -c "$1" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "$2" "$PLIST"; }
-pb "Set :DariServerHost $SERVER_HOST" "Add :DariServerHost string $SERVER_HOST"
-pb "Set :CFBundleDisplayName $DARI_APP_NAME" "Add :CFBundleDisplayName string $DARI_APP_NAME"
-pb "Set :UIStatusBarStyle UIStatusBarStyleLightContent" "Add :UIStatusBarStyle string UIStatusBarStyleLightContent"
-pb "Set :UIViewControllerBasedStatusBarAppearance false" "Add :UIViewControllerBasedStatusBarAppearance bool false"
-pb "Set :ITSAppUsesNonExemptEncryption false" "Add :ITSAppUsesNonExemptEncryption bool false"
-if ! /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" "$PLIST" >/dev/null 2>&1; then
-  /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$PLIST"
-  /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string remote-notification" "$PLIST"
-fi
+# 3. Configure Info.plist cleanly via plistlib (2026 App Store Review Guidelines compliant)
+python3 - "$APP_DIR/Info.plist" "$DARI_APP_NAME" << 'PY'
+import plistlib, pathlib, sys
+
+plist_path = pathlib.Path(sys.argv[1])
+app_name = sys.argv[2]
+with plist_path.open("rb") as f:
+    data = plistlib.load(f)
+
+data.pop("DariServerHost", None)
+data["CFBundleDisplayName"] = app_name
+data["UIStatusBarStyle"] = "UIStatusBarStyleLightContent"
+data["UIViewControllerBasedStatusBarAppearance"] = False
+data["ITSAppUsesNonExemptEncryption"] = False
+data["NSFaceIDUsageDescription"] = "Verrouille l’accès à vos caméras et aux commandes de votre maison avec Face ID."
+data["NSLocalNetworkUsageDescription"] = "Détecte automatiquement votre serveur Dari sur votre réseau Wi-Fi local."
+data["NSBonjourServices"] = ["_dari._tcp", "_http._tcp"]
+data["NSAppTransportSecurity"] = {"NSAllowsLocalNetworking": True}
+data["CFBundleLocalizations"] = ["fr", "en"]
+data["UIBackgroundModes"] = ["remote-notification"]
+
+with plist_path.open("wb") as f:
+    plistlib.dump(data, f, fmt=plistlib.FMT_XML, sort_keys=False)
+PY
 
 # 4. Dark background (#0c0c0d) in LaunchScreen.storyboard so there is zero white flash
 python3 - "$APP_DIR/Base.lproj/LaunchScreen.storyboard" << 'PY'
@@ -106,6 +128,7 @@ NSE_DIR="$IOS_APP/DariNotificationService"
 if [ "$DARI_ENABLE_NSE" = "1" ]; then
   mkdir -p "$NSE_DIR"
   cp "$ROOT/ios-template/NotificationService.swift" "$NSE_DIR/NotificationService.swift"
+  cp "$ROOT/ios-template/PrivacyInfo.xcprivacy" "$NSE_DIR/PrivacyInfo.xcprivacy"
   cat > "$NSE_DIR/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -149,11 +172,46 @@ pbx_path = pathlib.Path(sys.argv[1])
 app_id, team, version, build, enable_apns, enable_nse = sys.argv[2:8]
 txt = pbx_path.read_text()
 
+# Register additional native SwiftUI source files into App target
+extra_swift = [
+    ("DariTheme.swift",           "DA1100030000000000000001", "DA1100030000000000000002"),
+    ("DariServerStore.swift",     "DA1100030000000000000003", "DA1100030000000000000004"),
+    ("LocalDiscovery.swift",      "DA1100030000000000000005", "DA1100030000000000000006"),
+    ("AppLockManager.swift",      "DA1100030000000000000007", "DA1100030000000000000008"),
+    ("OnboardingView.swift",      "DA1100030000000000000009", "DA110003000000000000000A"),
+    ("NativeSettingsSheet.swift", "DA110003000000000000000B", "DA110003000000000000000C"),
+    ("DemoHomeView.swift",        "DA110003000000000000000D", "DA110003000000000000000E"),
+]
+for fname, ref_id, build_id in extra_swift:
+    if ref_id not in txt:
+        txt = txt.replace(
+            "/* Begin PBXBuildFile section */\n",
+            f"/* Begin PBXBuildFile section */\n\t\t{build_id} /* {fname} in Sources */ = {{isa = PBXBuildFile; fileRef = {ref_id} /* {fname} */; }};\n",
+            1,
+        )
+        txt = txt.replace(
+            "/* Begin PBXFileReference section */\n",
+            f"/* Begin PBXFileReference section */\n\t\t{ref_id} /* {fname} */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = {fname}; sourceTree = \"<group>\"; }};\n",
+            1,
+        )
+        txt = re.sub(
+            r'(\/\* CapacitorView\.swift \*\/,\n)',
+            rf'\1\t\t\t\t{ref_id} /* {fname} */,\n',
+            txt,
+            count=1,
+        )
+        txt = re.sub(
+            r'(\/\* CapacitorView\.swift in Sources \*\/,\n)',
+            rf'\1\t\t\t\t{build_id} /* {fname} in Sources */,\n',
+            txt,
+            count=1,
+        )
+
 PRIV_REF_ID   = "DA1100010000000000000003"
 PRIV_BUILD_ID = "DA1100010000000000000004"
 
 # Ensure PrivacyInfo.xcprivacy is wired into App target
-if "PrivacyInfo.xcprivacy" not in txt:
+if PRIV_REF_ID not in txt:
     txt = txt.replace(
         "/* Begin PBXBuildFile section */\n",
         f"/* Begin PBXBuildFile section */\n\t\t{PRIV_BUILD_ID} /* PrivacyInfo.xcprivacy in Resources */ = {{isa = PBXBuildFile; fileRef = {PRIV_REF_ID} /* PrivacyInfo.xcprivacy */; }};\n",
@@ -194,30 +252,31 @@ NSE_DEBUG_CFG        = "DA110002000000000000000D"
 NSE_RELEASE_CFG      = "DA110002000000000000000E"
 NSE_PROXY            = "DA110002000000000000000F"
 NSE_DEP              = "DA1100020000000000000010"
+NSE_PRIV_REF         = "DA1100020000000000000011"
+NSE_PRIV_BUILD       = "DA1100020000000000000012"
 
 nse_bundle_id = f"{app_id}.NotificationService"
 
 if enable_nse == "1" and NSE_TARGET not in txt:
-    # 1. PBXBuildFile
     txt = txt.replace(
         "/* Begin PBXBuildFile section */\n",
         "/* Begin PBXBuildFile section */\n"
         f"\t\t{NSE_SWIFT_BUILD} /* NotificationService.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {NSE_SWIFT_REF} /* NotificationService.swift */; }};\n"
+        f"\t\t{NSE_PRIV_BUILD} /* PrivacyInfo.xcprivacy in Resources */ = {{isa = PBXBuildFile; fileRef = {NSE_PRIV_REF} /* PrivacyInfo.xcprivacy */; }};\n"
         f"\t\t{NSE_EMBED_BUILD} /* DariNotificationService.appex in Embed Foundation Extensions */ = {{isa = PBXBuildFile; fileRef = {NSE_PROD_REF} /* DariNotificationService.appex */; settings = {{ATTRIBUTES = (RemoveHeadersOnCopy, ); }}; }};\n",
         1,
     )
 
-    # 2. PBXFileReference
     txt = txt.replace(
         "/* Begin PBXFileReference section */\n",
         "/* Begin PBXFileReference section */\n"
         f"\t\t{NSE_SWIFT_REF} /* NotificationService.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = \"<group>\"; }};\n"
         f"\t\t{NSE_PLIST_REF} /* Info.plist */ = {{isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = \"<group>\"; }};\n"
+        f"\t\t{NSE_PRIV_REF} /* PrivacyInfo.xcprivacy */ = {{isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = \"<group>\"; }};\n"
         f"\t\t{NSE_PROD_REF} /* DariNotificationService.appex */ = {{isa = PBXFileReference; explicitFileType = \"wrapper.app-extension\"; includeInIndex = 0; path = DariNotificationService.appex; sourceTree = BUILT_PRODUCTS_DIR; }};\n",
         1,
     )
 
-    # 3. PBXContainerItemProxy section (insert before PBXFrameworksBuildPhase)
     proxy_section = (
         "/* Begin PBXContainerItemProxy section */\n"
         f"\t\t{NSE_PROXY} /* PBXContainerItemProxy */ = {{\n"
@@ -248,7 +307,6 @@ if enable_nse == "1" and NSE_TARGET not in txt:
         1,
     )
 
-    # 4. PBXFrameworksBuildPhase for NSE
     txt = txt.replace(
         "/* End PBXFrameworksBuildPhase section */\n",
         f"\t\t{NSE_FRAMEWORKS_PHASE} /* Frameworks */ = {{\n"
@@ -262,7 +320,6 @@ if enable_nse == "1" and NSE_TARGET not in txt:
         1,
     )
 
-    # 5. PBXGroup: add DariNotificationService group, register in mainGroup & Products
     txt = txt.replace(
         "504EC3061FED79650016851F /* App */,\n",
         f"504EC3061FED79650016851F /* App */,\n\t\t\t\t{NSE_GROUP} /* DariNotificationService */,\n",
@@ -280,6 +337,7 @@ if enable_nse == "1" and NSE_TARGET not in txt:
         "\t\t\tchildren = (\n"
         f"\t\t\t\t{NSE_SWIFT_REF} /* NotificationService.swift */,\n"
         f"\t\t\t\t{NSE_PLIST_REF} /* Info.plist */,\n"
+        f"\t\t\t\t{NSE_PRIV_REF} /* PrivacyInfo.xcprivacy */,\n"
         "\t\t\t);\n"
         "\t\t\tpath = DariNotificationService;\n"
         "\t\t\tsourceTree = \"<group>\";\n"
@@ -288,7 +346,6 @@ if enable_nse == "1" and NSE_TARGET not in txt:
         1,
     )
 
-    # 6. PBXNativeTarget: add embed phase & dependency to App, add NSE target
     txt = txt.replace(
         "504EC3021FED79650016851F /* Resources */,\n",
         f"504EC3021FED79650016851F /* Resources */,\n\t\t\t\t{NSE_EMBED_PHASE} /* Embed Foundation Extensions */,\n",
@@ -322,7 +379,6 @@ if enable_nse == "1" and NSE_TARGET not in txt:
         1,
     )
 
-    # 7. PBXProject: TargetAttributes + targets list
     txt = txt.replace(
         "\t\t\t\tTargetAttributes = {\n",
         "\t\t\t\tTargetAttributes = {\n"
@@ -338,13 +394,13 @@ if enable_nse == "1" and NSE_TARGET not in txt:
         1,
     )
 
-    # 8. PBXResourcesBuildPhase + PBXSourcesBuildPhase for NSE
     txt = txt.replace(
         "/* End PBXResourcesBuildPhase section */\n",
         f"\t\t{NSE_RESOURCES_PHASE} /* Resources */ = {{\n"
         "\t\t\tisa = PBXResourcesBuildPhase;\n"
         "\t\t\tbuildActionMask = 2147483647;\n"
         "\t\t\tfiles = (\n"
+        f"\t\t\t\t{NSE_PRIV_BUILD} /* PrivacyInfo.xcprivacy in Resources */,\n"
         "\t\t\t);\n"
         "\t\t\trunOnlyForDeploymentPostprocessing = 0;\n"
         "\t\t};\n"
@@ -365,7 +421,6 @@ if enable_nse == "1" and NSE_TARGET not in txt:
         1,
     )
 
-    # 9. PBXTargetDependency section (insert before PBXVariantGroup)
     dep_section = (
         "/* Begin PBXTargetDependency section */\n"
         f"\t\t{NSE_DEP} /* PBXTargetDependency */ = {{\n"
@@ -381,7 +436,6 @@ if enable_nse == "1" and NSE_TARGET not in txt:
         1,
     )
 
-    # 10. XCBuildConfiguration for NSE Debug & Release
     team_line = f"\t\t\t\tDEVELOPMENT_TEAM = {team};\n" if team else ""
     def make_nse_cfg(cfg_id: str, name: str, is_debug: bool) -> str:
         swift_cond = "DEBUG" if is_debug else '""'
@@ -421,7 +475,6 @@ if enable_nse == "1" and NSE_TARGET not in txt:
         1,
     )
 
-    # 11. XCConfigurationList for NSE
     txt = txt.replace(
         "/* End XCConfigurationList section */\n",
         f"\t\t{NSE_CONFIG_LIST} /* Build configuration list for PBXNativeTarget \"DariNotificationService\" */ = {{\n"
@@ -437,7 +490,6 @@ if enable_nse == "1" and NSE_TARGET not in txt:
         1,
     )
 
-# Per-configuration settings updater (safe when both App and NSE exist)
 def patch_cfg_block(src: str, cfg_id: str, settings: dict[str, str | None]) -> str:
     pat = re.compile(rf'(\t\t{re.escape(cfg_id)} /\* [^*]+ \*/ = \{{\n\t\t\tisa = XCBuildConfiguration;\n\t\t\tbuildSettings = \{{\n)(.*?)(\t\t\t\}};\n)', re.S)
     def repl(m):

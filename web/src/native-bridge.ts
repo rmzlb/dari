@@ -12,6 +12,7 @@ export interface DariIosBridge {
   notify: (payload: { title: string; subtitle?: string; body?: string; url?: string; homeId?: string }) => Promise<boolean>;
   setBadge: (count: number) => Promise<void>;
   openSettings: () => Promise<void>;
+  openNativeSettings?: () => Promise<void>;
   haptic?: (style?: "light" | "medium" | "heavy") => void;
 }
 
@@ -116,6 +117,13 @@ export function openIosSettings(): void {
   if (!window.__DARI_IOS__) return;
   try {
     void window.__DARI_IOS__.openSettings();
+  } catch { /* noop */ }
+}
+
+export function openIosNativeAppSettings(): void {
+  if (!window.__DARI_IOS__?.openNativeSettings) return;
+  try {
+    void window.__DARI_IOS__.openNativeSettings();
   } catch { /* noop */ }
 }
 

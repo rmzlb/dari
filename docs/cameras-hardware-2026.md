@@ -7,7 +7,7 @@ _Mise à jour vérifiée : décembre 2026 · Écosystème retenu : **Reolink** (
 
 ---
 
-## 🎯 Duo recommandé pour Bulle
+## 🎯 Duo recommandé pour une maison
 
 | Emplacement | Modèle retenu | Note | Budget approx. |
 |---|---|---|---|
@@ -44,7 +44,7 @@ _Mise à jour vérifiée : décembre 2026 · Écosystème retenu : **Reolink** (
 ## ☀️ Caméras 100 % sans fil solaire (passent l’hiver gris en mode PIR)
 
 > [!IMPORTANT]
-> **Règle physique hiver (Grenoble / Bulle)** :
+> **Règle physique hiver (climat tempéré / montagne)** :
 > - **Mode événements PIR + réveil Dari 45 s** (~4–8 Wh/j) → **100 % autonome toute l’année** avec `20 000 mAh` (72 Wh) + panneau **12 W** orienté plein Sud (même 30 jours gris d’affilée).
 > - **Streaming RTSP 24h/24 continu** (~100–145 Wh/j) → impossible avec un petit panneau 6–12 W en hiver (utiliser du filaire/PoE).
 > - **Sous 0 °C** : les caméras lithium continuent de filmer mais mettent la recharge en pause jusqu’au retour au-dessus de 0 °C.
