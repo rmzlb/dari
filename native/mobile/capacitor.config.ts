@@ -32,7 +32,7 @@ const config: CapacitorConfig = {
   webDir: "www",
   backgroundColor: "#0c0c0d",
   server: {
-    allowNavigation: ["*.cloudflareaccess.com"],
+    allowNavigation: ["*.cloudflareaccess.com", "challenges.cloudflare.com", "*.cloudflare.com"],
   },
   ios: {
     contentInset: "never",

@@ -40,6 +40,7 @@ EXTRA_SWIFT_FILES=(
   "DariServerStore.swift"
   "LocalDiscovery.swift"
   "AppLockManager.swift"
+  "QRScannerSheet.swift"
   "OnboardingView.swift"
   "NativeSettingsSheet.swift"
   "DemoHomeView.swift"
@@ -67,11 +68,12 @@ if [ -f "$SPLASH_SRC" ] && [ -d "$SPLASH_DIR" ]; then
 fi
 
 # 3. Configure Info.plist cleanly via plistlib (2026 App Store Review Guidelines compliant)
-python3 - "$APP_DIR/Info.plist" "$DARI_APP_NAME" << 'PY'
+python3 - "$APP_DIR/Info.plist" "$DARI_APP_NAME" "$DARI_APP_ID" << 'PY'
 import plistlib, pathlib, sys
 
 plist_path = pathlib.Path(sys.argv[1])
 app_name = sys.argv[2]
+app_id = sys.argv[3]
 with plist_path.open("rb") as f:
     data = plistlib.load(f)
 
@@ -81,11 +83,19 @@ data["UIStatusBarStyle"] = "UIStatusBarStyleLightContent"
 data["UIViewControllerBasedStatusBarAppearance"] = False
 data["ITSAppUsesNonExemptEncryption"] = False
 data["NSFaceIDUsageDescription"] = "Verrouille l’accès à vos caméras et aux commandes de votre maison avec Face ID."
+data["NSCameraUsageDescription"] = "Scanne le QR code affiché dans votre interface web Dari pour connecter votre serveur."
 data["NSLocalNetworkUsageDescription"] = "Détecte automatiquement votre serveur Dari sur votre réseau Wi-Fi local."
 data["NSBonjourServices"] = ["_dari._tcp", "_http._tcp"]
 data["NSAppTransportSecurity"] = {"NSAllowsLocalNetworking": True}
 data["CFBundleLocalizations"] = ["fr", "en"]
 data["UIBackgroundModes"] = ["remote-notification"]
+data["CFBundleURLTypes"] = [
+    {
+        "CFBundleTypeRole": "Editor",
+        "CFBundleURLName": app_id,
+        "CFBundleURLSchemes": ["dari"],
+    }
+]
 
 with plist_path.open("wb") as f:
     plistlib.dump(data, f, fmt=plistlib.FMT_XML, sort_keys=False)
@@ -178,6 +188,7 @@ extra_swift = [
     ("DariServerStore.swift",     "DA1100030000000000000003", "DA1100030000000000000004"),
     ("LocalDiscovery.swift",      "DA1100030000000000000005", "DA1100030000000000000006"),
     ("AppLockManager.swift",      "DA1100030000000000000007", "DA1100030000000000000008"),
+    ("QRScannerSheet.swift",      "DA110003000000000000000F", "DA1100030000000000000010"),
     ("OnboardingView.swift",      "DA1100030000000000000009", "DA110003000000000000000A"),
     ("NativeSettingsSheet.swift", "DA110003000000000000000B", "DA110003000000000000000C"),
     ("DemoHomeView.swift",        "DA110003000000000000000D", "DA110003000000000000000E"),

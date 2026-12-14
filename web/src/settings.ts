@@ -1,6 +1,8 @@
 /* Settings: tabs routed as #settings/<tab>. Bulle-only tabs (telemetry, LAN) appear for its owners and admins. */
+import QRCode from "qrcode";
 import { getJSON, homeApi, send } from "./api";
 import { camName } from "./cam-ui";
+import { isIosNative } from "./native-bridge";
 import { activeHa, activeHome, canManage, canManagePrimary, emit, isPrimary, loadAccess, loadHomes, loadMembers, S, type Page, type Topic } from "./store";
 import { HomeSettings } from "./settings-home";
 import type { AccessEmailsResponse, AppSettings, HomeMember, ImportSummaryCsv, ImportSummaryLinky, TelemetrySnapshot } from "./types";
@@ -102,7 +104,10 @@ export class SettingsPage implements Page {
       return;
     }
     const snap = S.snap;
-    if (this.tab === "acces") body.innerHTML = this.access();
+    if (this.tab === "acces") {
+      body.innerHTML = this.access();
+      this.renderPairQr();
+    }
     else if (!snap) body.innerHTML = `<span class="empty">Connexion…</span>`;
     else if (this.tab === "tarifs") body.innerHTML = this.tariffs(snap);
     else if (this.tab === "historique") body.innerHTML = this.imports(snap);
@@ -118,12 +123,49 @@ export class SettingsPage implements Page {
     }
   }
 
+  private pairLink(): { origin: string; deepLink: string; homeName: string } {
+    const origin = location.origin.replace(/\/+$/, "");
+    const homeName = activeHome()?.name?.trim() || "Dari";
+    const deepLink = `dari://connect?url=${encodeURIComponent(origin)}&name=${encodeURIComponent(homeName)}`;
+    return { origin, deepLink, homeName };
+  }
+
+  private renderPairQr(): void {
+    const box = this.root.querySelector<HTMLElement>('[data-b="pair-qr"]');
+    if (!box) return;
+    const { deepLink } = this.pairLink();
+    void QRCode.toString(deepLink, {
+      type: "svg",
+      margin: 1,
+      width: 152,
+      color: { dark: "#111213", light: "#ffffff" },
+    })
+      .then((svg) => { box.innerHTML = svg; })
+      .catch(() => { box.textContent = deepLink; });
+  }
+
   /* ── Accès ─────────────────────────────────────────────────────── */
   private access(): string {
     const h = activeHome(), edit = canManage(), me = (S.access?.current_user || S.userEmail || "").toLowerCase();
     const members: HomeMember[] = S.members;
     const cf = S.access, memberEmails = new Set(members.map((m) => m.email.toLowerCase()));
+    const pair = this.pairLink();
     return `<div class="set-grid one">
+      <div class="zone">
+        <div class="dt-h"><span class="cap">${ic("qr", 14)} App iPhone · Connexion rapide</span><span class="tag">${esc(pair.homeName)}</span></div>
+        <div class="pair-box">
+          <div class="pair-qr" data-b="pair-qr" aria-label="QR code de connexion Dari iOS"></div>
+          <div class="pair-info">
+            <p class="pair-lead">Scannez ce QR code depuis l’app <b>Dari</b> sur iPhone (ou directement avec l’appareil photo iOS) pour rejoindre ce serveur sans rien saisir.</p>
+            <code class="inv-url">${esc(pair.origin)}</code>
+            <div class="inv-card-acts">
+              <button type="button" class="btn sm pri" data-act="copy-server-url">Copier l’adresse</button>
+              ${!isIosNative() ? `<a class="btn sm" href="${esc(pair.deepLink)}">Ouvrir dans Dari ↗</a>` : ""}
+            </div>
+            <p class="pair-tip">Avec Cloudflare Access : saisissez les <b>6 chiffres</b> reçus par email directement dans l’app (ne cliquez pas sur le lien dans le mail).</p>
+          </div>
+        </div>
+      </div>
       <div class="zone">
         <div class="dt-h"><span class="cap">${ic("users", 14)} Membres · ${esc(h?.name ?? "")}</span><span class="cap">${members.length}</span></div>
         ${edit ? `<div class="addr"><input data-f="email" type="email" placeholder="prenom@domaine.fr" autocomplete="off" aria-label="Email à inviter" />
@@ -352,6 +394,12 @@ export class SettingsPage implements Page {
     const t = e.target as HTMLElement;
     const btn = t.closest<HTMLButtonElement>("[data-act]"), act = btn?.dataset.act;
     const h = activeHome();
+    if (act === "copy-server-url" && btn) {
+      await navigator.clipboard.writeText(this.pairLink().origin).catch(() => {});
+      btn.textContent = "Adresse copiée ✓";
+      setTimeout(() => { btn.textContent = "Copier l’adresse"; }, 1600);
+      return;
+    }
     if (act === "copy-inv-url" && this.lastInvite && btn) {
       await navigator.clipboard.writeText(this.lastInvite.url).catch(() => {});
       btn.textContent = "Copié ✓";

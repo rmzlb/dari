@@ -18,6 +18,19 @@ enum DariAppMode: Equatable {
     case live(DariServer)
 }
 
+enum AuthPageBanner: Equatable {
+    case none
+    case cloudflareOtp(host: String)
+    case externalAuth(host: String)
+    case invalidSession(host: String)
+}
+
+struct PendingIncomingServer: Identifiable, Equatable {
+    let id = UUID()
+    let url: URL
+    let name: String
+}
+
 struct ServerProbeResult {
     let reachable: Bool
     let authRequired: Bool
@@ -51,6 +64,9 @@ final class DariServerStore: ObservableObject {
     @Published var webLoadError: String?
     @Published var webReloadNonce: Int = 0
     @Published var demoInitialTab: Int = 0
+    @Published var authBanner: AuthPageBanner = .none
+    @Published var pendingIncomingServer: PendingIncomingServer?
+    var autoRecoveryAttempts: Int = 0
 
     private init() {
         loadPersistedState()
@@ -170,6 +186,73 @@ final class DariServerStore: ObservableObject {
         return false
     }
 
+    /// Parses either a `dari://connect?url=...&name=...` pairing URI or a direct `https://` / `http://` server URL.
+    static func parsePairingPayload(_ raw: String) -> (url: URL, name: String?)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let comps = URLComponents(string: trimmed), comps.scheme?.lowercased() == "dari" {
+            let items = comps.queryItems ?? []
+            guard let rawTarget = items.first(where: { $0.name == "url" })?.value,
+                  let normalized = normalizeURL(rawTarget)
+            else {
+                return nil
+            }
+            let name = items.first(where: { $0.name == "name" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (normalized, (name?.isEmpty == false) ? name : nil)
+        }
+        guard let normalized = normalizeURL(trimmed) else { return nil }
+        return (normalized, nil)
+    }
+
+    /// Handles incoming `dari://connect?url=...&name=...` deep links (e.g. scanned from iOS Camera).
+    func handleIncomingURL(_ url: URL) {
+        guard let parsed = Self.parsePairingPayload(url.absoluteString) else { return }
+        let label = parsed.name ?? parsed.url.host ?? "Mon serveur Dari"
+        let cleaned = parsed.url.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+
+        // Connect immediately from onboarding/demo, or when reopening an already-trusted server.
+        if case .live(let current) = mode,
+           current.urlString.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased() != cleaned {
+            pendingIncomingServer = PendingIncomingServer(url: parsed.url, name: label)
+            return
+        }
+        connect(name: label, url: parsed.url)
+    }
+
+    func confirmPendingIncomingServer() {
+        guard let pending = pendingIncomingServer else { return }
+        pendingIncomingServer = nil
+        connect(name: pending.name, url: pending.url)
+    }
+
+    /// Clears stale Cloudflare Access / proxy session cookies for a server and reloads cleanly.
+    func clearAuthCookiesAndReload(for server: DariServer) async {
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        let targetHost = server.host.lowercased()
+        let cookies: [HTTPCookie] = await withCheckedContinuation { cont in
+            store.getAllCookies { list in
+                cont.resume(returning: list)
+            }
+        }
+        for cookie in cookies {
+            let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            let isServerCookie = !targetHost.isEmpty && (domain == targetHost || targetHost.hasSuffix(".\(domain)"))
+            let isCfCookie = domain.hasSuffix("cloudflareaccess.com") || cookie.name.hasPrefix("CF_")
+            if isServerCookie || isCfCookie {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    store.delete(cookie) { cont.resume() }
+                }
+            }
+        }
+        authBanner = .none
+        reloadActiveWebView()
+    }
+
+    func manualResetAuthAndReload(for server: DariServer) async {
+        autoRecoveryAttempts = 0
+        await clearAuthCookiesAndReload(for: server)
+    }
+
     /// Verifies server reachability via `/api/health` (accepting Cloudflare Access / reverse proxy redirects gracefully).
     func probeServer(_ url: URL) async -> ServerProbeResult {
         var healthUrl = url
@@ -239,6 +322,8 @@ final class DariServerStore: ObservableObject {
 
         activeServerId = server.id
         webLoadError = nil
+        authBanner = .none
+        autoRecoveryAttempts = 0
         persistServers()
         mode = .live(server)
         isPresentingNativeSettings = false
@@ -247,6 +332,8 @@ final class DariServerStore: ObservableObject {
     func selectServer(_ server: DariServer) {
         activeServerId = server.id
         webLoadError = nil
+        authBanner = .none
+        autoRecoveryAttempts = 0
         persistServers()
         mode = .live(server)
         isPresentingNativeSettings = false
@@ -267,12 +354,14 @@ final class DariServerStore: ObservableObject {
 
     func enterDemoMode() {
         webLoadError = nil
+        authBanner = .none
         isPresentingNativeSettings = false
         mode = .demo
     }
 
     func showOnboarding() {
         webLoadError = nil
+        authBanner = .none
         isPresentingNativeSettings = false
         mode = .onboarding
     }
@@ -301,6 +390,8 @@ final class DariServerStore: ObservableObject {
         biometricLockEnabled = false
         isUnlocked = true
         webLoadError = nil
+        authBanner = .none
+        pendingIncomingServer = nil
         isPresentingNativeSettings = false
         let ud = UserDefaults.standard
         ud.removeObject(forKey: serversKey)

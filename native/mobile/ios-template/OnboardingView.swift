@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Native SwiftUI first-launch onboarding & multi-server connection screen.
-/// Complies with App Store Guidelines 2.1 (immediate offline Demo Mode) & 4.2 (Bonjour LAN discovery + multi-server management).
+/// Complies with App Store Guidelines 2.1 (immediate offline Demo Mode) & 4.2 (QR pairing, Bonjour LAN discovery, multi-server).
 struct OnboardingView: View {
     @ObservedObject var store: DariServerStore
     @StateObject private var discovery = LocalDiscovery()
@@ -11,63 +11,32 @@ struct OnboardingView: View {
     @State private var probing = false
     @State private var probeStatus: ServerProbeResult?
     @State private var errorMessage: String?
+    @State private var showQrScanner = false
 
     var body: some View {
         ZStack {
             DariTheme.bg.ignoresSafeArea()
 
             ScrollView(showsIndicators: false) {
-                VStack(spacing: 22) {
+                VStack(spacing: 20) {
                     // Header brand mark
                     VStack(spacing: 12) {
-                        DariArchMark(size: 68)
+                        DariArchMark(size: 64)
                         Text("Dari")
-                            .font(.system(size: 32, weight: .bold))
+                            .font(.system(size: 30, weight: .bold))
                             .foregroundColor(DariTheme.ink)
                         Text("Votre maison, 100 % locale et souveraine.\nÉnergie solaire, caméras IA et domotique.")
                             .font(.subheadline)
                             .foregroundColor(DariTheme.muted)
                             .multilineTextAlignment(.center)
                     }
-                    .padding(.top, 64)
+                    .padding(.top, 52)
 
-                    // Primary 1-tap Demo Mode CTA (zero friction for App Store reviewers & newcomers)
-                    Button {
-                        DariHaptic.impact(.medium)
-                        store.enterDemoMode()
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "sparkles")
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundColor(DariTheme.amber)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Explorer en mode démo")
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundColor(DariTheme.ink)
-                                Text("Tableau interactif complet · 100 % hors-ligne, sans compte")
-                                    .font(.caption)
-                                    .foregroundColor(DariTheme.muted)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(DariTheme.muted)
-                        }
-                        .padding(16)
-                        .background(DariTheme.surface)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .stroke(DariTheme.amber.opacity(0.42), lineWidth: 1)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-
-                    // Saved servers quick-connect list (when returning to onboarding)
+                    // Saved servers quick-connect list (shown first when returning)
                     if !store.servers.isEmpty {
                         DariCard {
                             VStack(alignment: .leading, spacing: 12) {
-                                Text("SERVEURS ENREGISTRÉS")
+                                Text("MES SERVEURS")
                                     .font(.caption.weight(.semibold))
                                     .foregroundColor(DariTheme.muted)
                                     .tracking(0.8)
@@ -95,8 +64,8 @@ struct OnboardingView: View {
                                                 Text("Ouvrir")
                                                     .font(.caption.weight(.semibold))
                                                     .foregroundColor(DariTheme.bg)
-                                                    .padding(.horizontal, 10)
-                                                    .padding(.vertical, 5)
+                                                    .padding(.horizontal, 12)
+                                                    .padding(.vertical, 6)
                                                     .background(DariTheme.ink)
                                                     .clipShape(Capsule())
                                             }
@@ -111,11 +80,11 @@ struct OnboardingView: View {
                         }
                     }
 
-                    // Self-hosted server connection card
+                    // Primary hero card: Join your Dari server (QR code, URL, or Wi-Fi Bonjour)
                     DariCard {
-                        VStack(alignment: .leading, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 16) {
                             HStack {
-                                Text("CONNECTER VOTRE SERVEUR DARI")
+                                Text("REJOINDRE VOTRE SERVEUR")
                                     .font(.caption.weight(.semibold))
                                     .foregroundColor(DariTheme.muted)
                                     .tracking(0.8)
@@ -125,6 +94,50 @@ struct OnboardingView: View {
                                     .foregroundColor(DariTheme.muted)
                             }
 
+                            // 1-tap QR code pairing button (fastest way from Dari web)
+                            Button {
+                                DariHaptic.impact(.medium)
+                                showQrScanner = true
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "qrcode.viewfinder")
+                                        .font(.system(size: 20, weight: .semibold))
+                                        .foregroundColor(DariTheme.bg)
+                                        .frame(width: 36, height: 36)
+                                        .background(DariTheme.ink)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Scanner le QR code")
+                                            .font(.system(size: 16, weight: .semibold))
+                                            .foregroundColor(DariTheme.ink)
+                                        Text("Dari web → Réglages · Accès")
+                                            .font(.caption)
+                                            .foregroundColor(DariTheme.muted)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundColor(DariTheme.muted)
+                                }
+                                .padding(12)
+                                .background(DariTheme.surfaceRaised)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .stroke(DariTheme.hairline, lineWidth: 1)
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+
+                            // Clean divider
+                            HStack(spacing: 10) {
+                                Rectangle().fill(DariTheme.hairline).frame(height: 1)
+                                Text("ou saisir l'adresse")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundColor(DariTheme.muted)
+                                Rectangle().fill(DariTheme.hairline).frame(height: 1)
+                            }
+
                             VStack(alignment: .leading, spacing: 8) {
                                 Text("Adresse du serveur")
                                     .font(.caption)
@@ -132,11 +145,17 @@ struct OnboardingView: View {
                                 TextField(
                                     "",
                                     text: $urlInput,
-                                    prompt: Text(verbatim: "https://maison.votre-domaine.fr").foregroundColor(DariTheme.muted)
+                                    prompt: Text(verbatim: "dari.mon-domaine.fr").foregroundColor(DariTheme.muted)
                                 )
                                     .keyboardType(.URL)
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
+                                    .submitLabel(.go)
+                                    .onSubmit {
+                                        if !probing && !urlInput.trimmingCharacters(in: .whitespaces).isEmpty {
+                                            Task { await verifyAndConnect(connectImmediately: true) }
+                                        }
+                                    }
                                     .font(.system(size: 16, design: .monospaced))
                                     .foregroundColor(DariTheme.ink)
                                     .padding(12)
@@ -179,106 +198,133 @@ struct OnboardingView: View {
                                     .foregroundColor(DariTheme.red)
                             }
 
-                            HStack(spacing: 10) {
-                                Button {
-                                    Task { await verifyAndConnect(connectImmediately: true) }
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        if probing {
-                                            ProgressView().tint(DariTheme.bg)
-                                        }
-                                        Text(probing ? "Vérification…" : "Se connecter")
-                                            .font(.system(size: 15, weight: .semibold))
-                                    }
-                                    .foregroundColor(urlInput.trimmingCharacters(in: .whitespaces).isEmpty ? DariTheme.muted : DariTheme.bg)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 13)
-                                    .background(urlInput.trimmingCharacters(in: .whitespaces).isEmpty ? DariTheme.surfaceRaised : DariTheme.ink)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .stroke(DariTheme.hairline, lineWidth: urlInput.trimmingCharacters(in: .whitespaces).isEmpty ? 1 : 0)
-                                    )
-                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                }
-                                .disabled(probing || urlInput.trimmingCharacters(in: .whitespaces).isEmpty)
-                            }
-                        }
-                    }
-
-                    // Native Bonjour / mDNS Local Network discovery card
-                    DariCard {
-                        VStack(alignment: .leading, spacing: 12) {
-                            HStack {
-                                Label("Découverte réseau local (Wi-Fi)", systemImage: "dot.radiowaves.left.and.right")
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundColor(DariTheme.ink)
-                                Spacer()
-                                Button {
-                                    DariHaptic.impact(.light)
-                                    if discovery.isScanning {
-                                        discovery.stopScan()
-                                    } else {
-                                        discovery.startScan()
-                                    }
-                                } label: {
-                                    Text(discovery.isScanning ? "Arrêter" : "Scanner")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundColor(DariTheme.ink)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 6)
-                                        .background(DariTheme.surfaceRaised)
-                                        .overlay(Capsule().stroke(DariTheme.hairline, lineWidth: 1))
-                                        .clipShape(Capsule())
-                                }
-                            }
-
-                            if discovery.isScanning {
+                            Button {
+                                Task { await verifyAndConnect(connectImmediately: true) }
+                            } label: {
                                 HStack(spacing: 8) {
-                                    ProgressView().tint(DariTheme.amber)
-                                    Text("Recherche Bonjour / mDNS en cours…")
+                                    if probing {
+                                        ProgressView().tint(DariTheme.bg)
+                                    }
+                                    Text(probing ? "Connexion…" : "Se connecter")
+                                        .font(.system(size: 15, weight: .semibold))
+                                }
+                                .foregroundColor(urlInput.trimmingCharacters(in: .whitespaces).isEmpty ? DariTheme.muted : DariTheme.bg)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 13)
+                                .background(urlInput.trimmingCharacters(in: .whitespaces).isEmpty ? DariTheme.surfaceRaised : DariTheme.ink)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .stroke(DariTheme.hairline, lineWidth: urlInput.trimmingCharacters(in: .whitespaces).isEmpty ? 1 : 0)
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .disabled(probing || urlInput.trimmingCharacters(in: .whitespaces).isEmpty)
+
+                            Divider().background(DariTheme.hairline)
+
+                            // Compact inline Bonjour / mDNS local network discovery
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack {
+                                    Label("Détecter sur ce Wi-Fi", systemImage: "dot.radiowaves.left.and.right")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundColor(DariTheme.muted)
+                                    Spacer()
+                                    Button {
+                                        DariHaptic.impact(.light)
+                                        if discovery.isScanning {
+                                            discovery.stopScan()
+                                        } else {
+                                            discovery.startScan()
+                                        }
+                                    } label: {
+                                        Text(discovery.isScanning ? "Arrêter" : "Scanner")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundColor(DariTheme.ink)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 6)
+                                            .background(DariTheme.surfaceRaised)
+                                            .overlay(Capsule().stroke(DariTheme.hairline, lineWidth: 1))
+                                            .clipShape(Capsule())
+                                    }
+                                }
+
+                                if discovery.isScanning {
+                                    HStack(spacing: 8) {
+                                        ProgressView().tint(DariTheme.amber)
+                                        Text("Recherche Bonjour / mDNS sur le réseau local…")
+                                            .font(.caption)
+                                            .foregroundColor(DariTheme.muted)
+                                    }
+                                } else if let note = discovery.statusNote {
+                                    Text(note)
                                         .font(.caption)
                                         .foregroundColor(DariTheme.muted)
                                 }
-                            } else if let note = discovery.statusNote {
-                                Text(note)
-                                    .font(.caption)
-                                    .foregroundColor(DariTheme.muted)
-                            } else {
-                                Text("Détectez automatiquement une instance Dari auto-hébergée sur votre réseau local.")
-                                    .font(.caption)
-                                    .foregroundColor(DariTheme.muted)
-                            }
 
-                            ForEach(discovery.discovered) { item in
-                                Button {
-                                    DariHaptic.impact(.light)
-                                    urlInput = item.suggestedURLString
-                                    nameInput = item.name
-                                } label: {
-                                    HStack {
-                                        Image(systemName: "wifi")
-                                            .foregroundColor(DariTheme.green)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(item.name)
-                                                .font(.subheadline.weight(.medium))
-                                                .foregroundColor(DariTheme.ink)
-                                            Text(item.suggestedURLString)
-                                                .font(.caption.monospaced())
-                                                .foregroundColor(DariTheme.muted)
+                                ForEach(discovery.discovered) { item in
+                                    Button {
+                                        DariHaptic.impact(.light)
+                                        urlInput = item.suggestedURLString
+                                        nameInput = item.name
+                                        Task { await verifyAndConnect(connectImmediately: true) }
+                                    } label: {
+                                        HStack {
+                                            Image(systemName: "wifi")
+                                                .foregroundColor(DariTheme.green)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(item.name)
+                                                    .font(.subheadline.weight(.medium))
+                                                    .foregroundColor(DariTheme.ink)
+                                                Text(item.suggestedURLString)
+                                                    .font(.caption.monospaced())
+                                                    .foregroundColor(DariTheme.muted)
+                                            }
+                                            Spacer()
+                                            Text("Rejoindre")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundColor(DariTheme.amber)
                                         }
-                                        Spacer()
-                                        Text("Utiliser")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundColor(DariTheme.amber)
+                                        .padding(10)
+                                        .background(DariTheme.surfaceRaised)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                     }
-                                    .padding(10)
-                                    .background(DariTheme.surfaceRaised)
-                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                     }
+
+                    // 1-tap Offline Demo Mode CTA (zero friction for newcomers & App Store review)
+                    Button {
+                        DariHaptic.impact(.medium)
+                        store.enterDemoMode()
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundColor(DariTheme.amber)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Explorer en mode démo")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundColor(DariTheme.ink)
+                                Text("Tableau interactif complet · 100 % hors-ligne, sans serveur")
+                                    .font(.caption)
+                                    .foregroundColor(DariTheme.muted)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(DariTheme.muted)
+                        }
+                        .padding(16)
+                        .background(DariTheme.surface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .stroke(DariTheme.amber.opacity(0.42), lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
 
                     // Legal & open-source footer
                     HStack(spacing: 18) {
@@ -299,6 +345,13 @@ struct OnboardingView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $showQrScanner) {
+            QRScannerSheet { url, name in
+                urlInput = url.absoluteString
+                if let name, !name.isEmpty { nameInput = name }
+                Task { await verifyAndConnect(connectImmediately: true) }
+            }
+        }
         .onDisappear {
             discovery.stopScan()
         }
@@ -309,7 +362,7 @@ struct OnboardingView: View {
         probeStatus = nil
 
         guard let url = DariServerStore.normalizeURL(urlInput) else {
-            errorMessage = "Adresse invalide. Exemple : https://maison.exemple.fr"
+            errorMessage = "Adresse invalide. Exemple : dari.exemple.fr"
             DariHaptic.notify(.error)
             return
         }

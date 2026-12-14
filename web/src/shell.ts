@@ -44,7 +44,7 @@ export class Shell {
         <div class="drw-hd">
           <a href="#energy" class="drw-brand" data-drw-close>
             <span class="mk">${DARI_MARK}</span>
-            <span><b>Dari</b><small>داري · Ma Maison</small></span>
+            <span><b>Dari</b><small>Ma Maison</small></span>
           </a>
           <button type="button" class="ibtn drw-x" data-act="drawer-close" aria-label="Fermer le menu">${ic("x", 17)}</button>
         </div>

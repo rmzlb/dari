@@ -30,7 +30,12 @@ public struct CapacitorView: View {
                 ZStack {
                     DariLiveWebRepresentable(server: server)
                         .id("\(server.id)-\(store.webReloadNonce)")
-                        .ignoresSafeArea()
+                        .ignoresSafeArea(edges: store.authBanner == .none ? .all : .bottom)
+                        .safeAreaInset(edge: .top, spacing: 0) {
+                            if store.authBanner != .none {
+                                authAssistBar(server: server, banner: store.authBanner)
+                            }
+                        }
 
                     if let err = store.webLoadError {
                         offlineRecoveryOverlay(server: server, message: err)
@@ -48,10 +53,146 @@ public struct CapacitorView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .onOpenURL { url in
+            store.handleIncomingURL(url)
+        }
+        .alert(
+            "Changer de serveur Dari ?",
+            isPresented: Binding(
+                get: { store.pendingIncomingServer != nil },
+                set: { if !$0 { store.pendingIncomingServer = nil } }
+            ),
+            presenting: store.pendingIncomingServer
+        ) { pending in
+            Button("Se connecter à \(pending.name)") {
+                store.confirmPendingIncomingServer()
+            }
+            Button("Annuler", role: .cancel) {
+                store.pendingIncomingServer = nil
+            }
+        } message: { pending in
+            Text("Voulez-vous ouvrir \(pending.url.absoluteString) dans Dari ?")
+        }
         .onChange(of: scenePhase) { phase in
             if phase == .background {
                 store.lockIfEnabled()
             }
+        }
+    }
+
+    private func authAssistBar(server: DariServer, banner: AuthPageBanner) -> some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 12) {
+                Button {
+                    DariHaptic.impact(.light)
+                    store.showOnboarding()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("Serveurs")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .foregroundColor(DariTheme.ink)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(DariTheme.surfaceRaised)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                VStack(spacing: 1) {
+                    Text(server.name)
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(DariTheme.ink)
+                        .lineLimit(1)
+                    Text("Connexion sécurisée")
+                        .font(.caption2)
+                        .foregroundColor(DariTheme.muted)
+                }
+
+                Spacer()
+
+                Button {
+                    DariHaptic.impact(.light)
+                    Task { await store.manualResetAuthAndReload(for: server) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(DariTheme.ink)
+                        .frame(width: 32, height: 32)
+                        .background(DariTheme.surfaceRaised)
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Réinitialiser la connexion")
+            }
+
+            switch banner {
+            case .cloudflareOtp:
+                HStack(spacing: 8) {
+                    Image(systemName: "envelope.badge")
+                        .font(.caption)
+                        .foregroundColor(DariTheme.amber)
+                    Text("Saisissez le code à 6 chiffres reçu par email ici — n'ouvrez pas le lien dans le mail.")
+                        .font(.caption)
+                        .foregroundColor(DariTheme.ink.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(DariTheme.amber.opacity(0.14))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(DariTheme.amber.opacity(0.35), lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            case .invalidSession:
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundColor(DariTheme.amber)
+                    Text("Session expirée.")
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(DariTheme.ink)
+                    Spacer()
+                    Button {
+                        DariHaptic.impact(.medium)
+                        Task { await store.manualResetAuthAndReload(for: server) }
+                    } label: {
+                        Text("Recommencer")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(DariTheme.bg)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(DariTheme.ink)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(DariTheme.surfaceRaised)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(DariTheme.amber.opacity(0.45), lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            case .externalAuth, .none:
+                EmptyView()
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
+        .background(DariTheme.bg.opacity(0.96))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(DariTheme.hairline).frame(height: 1)
         }
     }
 
@@ -195,6 +336,80 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
+/// Forwarding WKUIDelegate that keeps in-app auth/server `target="_blank"` navigations inside the same WKWebView
+/// (preventing Cloudflare Access from popping out to Chrome/Safari and breaking `CF_AppSession`),
+/// while delegating alerts/confirms/prompts and third-party external links to Capacitor's original delegate.
+private final class DariWebUIDelegateProxy: NSObject, WKUIDelegate {
+    weak var fallback: WKUIDelegate?
+    let allowedHost: String
+
+    init(fallback: WKUIDelegate?, allowedHost: String) {
+        self.fallback = fallback
+        self.allowedHost = allowedHost.lowercased()
+    }
+
+    private func shouldKeepInWebView(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        if !allowedHost.isEmpty && host == allowedHost { return true }
+        if host.hasSuffix(".cloudflareaccess.com") || host == "challenges.cloudflare.com" || host.hasSuffix(".cloudflare.com") {
+            return true
+        }
+        return false
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url, shouldKeepInWebView(url) {
+            webView.load(navigationAction.request)
+            return nil
+        }
+        return fallback?.webView?(webView, createWebViewWith: configuration, for: navigationAction, windowFeatures: windowFeatures)
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        if let fb = fallback, fb.responds(to: #selector(WKUIDelegate.webView(_:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))) {
+            fb.webView?(webView, runJavaScriptAlertPanelWithMessage: message, initiatedByFrame: frame, completionHandler: completionHandler)
+        } else {
+            completionHandler()
+        }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        if let fb = fallback, fb.responds(to: #selector(WKUIDelegate.webView(_:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))) {
+            fb.webView?(webView, runJavaScriptConfirmPanelWithMessage: message, initiatedByFrame: frame, completionHandler: completionHandler)
+        } else {
+            completionHandler(false)
+        }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
+        if let fb = fallback, fb.responds(to: #selector(WKUIDelegate.webView(_:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))) {
+            fb.webView?(webView, runJavaScriptTextInputPanelWithPrompt: prompt, defaultText: defaultText, initiatedByFrame: frame, completionHandler: completionHandler)
+        } else {
+            completionHandler(nil)
+        }
+    }
+
+    @available(iOS 15.0, *)
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        if let fb = fallback, fb.responds(to: #selector(WKUIDelegate.webView(_:requestMediaCapturePermissionFor:initiatedByFrame:type:decisionHandler:))) {
+            fb.webView?(webView, requestMediaCapturePermissionFor: origin, initiatedByFrame: frame, type: type, decisionHandler: decisionHandler)
+        } else {
+            decisionHandler(.prompt)
+        }
+    }
+}
+
 /// Custom CAPBridgeViewController pointing dynamically at the user's selected Dari server
 /// and injecting an origin-locked native iOS notifications, APNs & settings bridge.
 final class DariBridgeViewController: CAPBridgeViewController, WKScriptMessageHandler {
@@ -203,6 +418,9 @@ final class DariBridgeViewController: CAPBridgeViewController, WKScriptMessageHa
     private let server: DariServer
     private let allowedHost: String
     private let allowPlainHttpLocal: Bool
+    private var uiDelegateProxy: DariWebUIDelegateProxy?
+    private var urlObservation: NSKeyValueObservation?
+    private var loadingObservation: NSKeyValueObservation?
 
     init(server: DariServer) {
         self.server = server
@@ -231,8 +449,8 @@ final class DariBridgeViewController: CAPBridgeViewController, WKScriptMessageHa
             if !allowedHost.isEmpty && !navHosts.contains(allowedHost) {
                 navHosts.append(allowedHost)
             }
-            if !navHosts.contains("*.cloudflareaccess.com") {
-                navHosts.append("*.cloudflareaccess.com")
+            for extra in ["*.cloudflareaccess.com", "challenges.cloudflare.com", "*.cloudflare.com"] where !navHosts.contains(extra) {
+                navHosts.append(extra)
             }
             descriptor.allowedNavigationHostnames = navHosts
         }
@@ -252,6 +470,22 @@ final class DariBridgeViewController: CAPBridgeViewController, WKScriptMessageHa
         webView?.scrollView.keyboardDismissMode = .interactive
         webView?.allowsBackForwardNavigationGestures = true
         DariPushStore.shared.activeViewController = self
+
+        // Wrap Capacitor's WKUIDelegate so auth/server target="_blank" links stay in-app instead of breaking cookies in Chrome.
+        if let wv = webView {
+            let proxy = DariWebUIDelegateProxy(fallback: wv.uiDelegate, allowedHost: allowedHost)
+            self.uiDelegateProxy = proxy
+            wv.uiDelegate = proxy
+
+            self.urlObservation = wv.observe(\.url, options: [.new]) { [weak self] view, _ in
+                self?.handleWebURLChange(view.url)
+            }
+            self.loadingObservation = wv.observe(\.isLoading, options: [.new]) { [weak self] view, _ in
+                if !view.isLoading {
+                    self?.inspectLoadedAuthPage(view)
+                }
+            }
+        }
 
         // Non-blocking reachability check so an unreachable self-hosted server shows native recovery UI
         if let url = server.url {
@@ -333,7 +567,57 @@ final class DariBridgeViewController: CAPBridgeViewController, WKScriptMessageHa
     }
 
     deinit {
+        urlObservation?.invalidate()
+        loadingObservation?.invalidate()
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: Self.handlerName)
+    }
+
+    private func handleWebURLChange(_ url: URL?) {
+        guard let url, let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return }
+        let host = url.host?.lowercased() ?? ""
+        let path = url.path.lowercased()
+        let nextBanner: AuthPageBanner
+        if host.hasSuffix(".cloudflareaccess.com") || path.hasPrefix("/cdn-cgi/access") {
+            nextBanner = .cloudflareOtp(host: host)
+        } else if !allowedHost.isEmpty && !host.isEmpty && host != allowedHost {
+            nextBanner = .externalAuth(host: host)
+        } else {
+            nextBanner = .none
+        }
+        Task { @MainActor in
+            if case .invalidSession = DariServerStore.shared.authBanner, nextBanner != .none {
+                return
+            }
+            DariServerStore.shared.authBanner = nextBanner
+        }
+    }
+
+    private func inspectLoadedAuthPage(_ webView: WKWebView) {
+        guard let url = webView.url else { return }
+        let host = url.host?.lowercased() ?? ""
+        let path = url.path.lowercased()
+        let isAuthLike = host.hasSuffix(".cloudflareaccess.com") || path.hasPrefix("/cdn-cgi/access") || (!allowedHost.isEmpty && host != allowedHost)
+        guard isAuthLike else {
+            Task { @MainActor in
+                DariServerStore.shared.authBanner = .none
+                DariServerStore.shared.autoRecoveryAttempts = 0
+            }
+            return
+        }
+        webView.evaluateJavaScript("(document.body && document.body.innerText || '').slice(0, 600)") { [weak self] res, _ in
+            guard let self, let text = res as? String else { return }
+            let lower = text.lowercased()
+            if lower.contains("invalid login session") || lower.contains("url of your application") {
+                Task { @MainActor in
+                    if DariServerStore.shared.autoRecoveryAttempts < 1 {
+                        DariServerStore.shared.autoRecoveryAttempts += 1
+                        await DariServerStore.shared.clearAuthCookiesAndReload(for: self.server)
+                    } else {
+                        DariServerStore.shared.authBanner = .invalidSession(host: host)
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - WKScriptMessageHandler (strict active-server origin + main-frame check)
