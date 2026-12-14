@@ -2,7 +2,7 @@
   <img src="./assets/dari-banner.svg" alt="Dari — Ma Maison" width="280" />
 </p>
 
-# Dari (داري — *Ma Maison*)
+# Dari — *Ma Maison*
 
 Self-hosted, ultra-lightweight multi-home energy, network security, local camera & domotics platform — built in **100% Rust (`Axum` + `SQLite WAL` + SSE)** + **Bun / Vite / TypeScript / ECharts**, with a **Braun ET66 × Linear × Ora-ïto** design language and an emblem inspired by 15th-century Nasrid/Alhambra geometric proportion (*Rub el Hizb* courtyard geometry).
 
