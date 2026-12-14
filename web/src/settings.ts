@@ -2,7 +2,7 @@
 import QRCode from "qrcode";
 import { getJSON, homeApi, send } from "./api";
 import { camName } from "./cam-ui";
-import { isIosNative } from "./native-bridge";
+import { isIosNative, logoutIosSession, openIosNativeAppSettings } from "./native-bridge";
 import { activeHa, activeHome, canManage, canManagePrimary, emit, isPrimary, loadAccess, loadHomes, loadMembers, S, type Page, type Topic } from "./store";
 import { HomeSettings } from "./settings-home";
 import type { AccessEmailsResponse, AppSettings, HomeMember, ImportSummaryCsv, ImportSummaryLinky, TelemetrySnapshot } from "./types";
@@ -151,6 +151,13 @@ export class SettingsPage implements Page {
     const cf = S.access, memberEmails = new Set(members.map((m) => m.email.toLowerCase()));
     const pair = this.pairLink();
     return `<div class="set-grid one">
+      ${isIosNative() ? `<div class="zone">
+        <div class="dt-h"><span class="cap">${ic("sliders", 14)} Application iOS</span><span class="tag">${esc(location.host)}</span></div>
+        <div class="ios-quick">
+          <button type="button" class="btn sm pri" data-act="ios-native-settings">Serveurs · Face ID · Notifications</button>
+          <button type="button" class="btn sm" data-act="session-logout">Se déconnecter</button>
+        </div>
+      </div>` : ""}
       <div class="zone">
         <div class="dt-h"><span class="cap">${ic("qr", 14)} App iPhone · Connexion rapide</span><span class="tag">${esc(pair.homeName)}</span></div>
         <div class="pair-box">
@@ -192,7 +199,7 @@ export class SettingsPage implements Page {
   /** Owners and admins edit the email and role in place; your own row stays read-only. */
   private memberRow(m: HomeMember, editable: boolean, isMe: boolean): string {
     const av = `<span class="av">${esc(m.email.slice(0, 1).toUpperCase())}</span>`;
-    if (!editable) return `<div class="row mem">${av}<span class="nm">${esc(m.email)}${isMe ? "<small>vous</small>" : ""}</span><span class="tag">${esc(m.role)}</span></div>`;
+    if (!editable) return `<div class="row mem">${av}<span class="nm">${esc(m.email)}${isMe ? "<small>vous</small>" : ""}</span><span class="tag">${esc(m.role)}</span>${isMe ? `<button type="button" class="btn sm" data-act="session-logout">Déconnexion</button>` : ""}</div>`;
     const roles = [["member", "Membre"], ["admin", "Admin"], ["owner", "Owner"]].map(([v, l]) => `<option value="${v}" ${m.role === v ? "selected" : ""}>${l}</option>`).join("");
     return `<div class="row mem" data-mem="${esc(m.email)}">${av}
       <input class="mem-em" data-mem-email type="email" value="${esc(m.email)}" autocomplete="off" spellcheck="false" aria-label="Email de ${esc(m.email)}" />
@@ -394,6 +401,14 @@ export class SettingsPage implements Page {
     const t = e.target as HTMLElement;
     const btn = t.closest<HTMLButtonElement>("[data-act]"), act = btn?.dataset.act;
     const h = activeHome();
+    if (act === "ios-native-settings") {
+      openIosNativeAppSettings();
+      return;
+    }
+    if (act === "session-logout") {
+      logoutIosSession();
+      return;
+    }
     if (act === "copy-server-url" && btn) {
       await navigator.clipboard.writeText(this.pairLink().origin).catch(() => {});
       btn.textContent = "Adresse copiée ✓";

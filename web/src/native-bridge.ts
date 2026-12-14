@@ -13,6 +13,7 @@ export interface DariIosBridge {
   setBadge: (count: number) => Promise<void>;
   openSettings: () => Promise<void>;
   openNativeSettings?: () => Promise<void>;
+  logout?: () => Promise<void>;
   haptic?: (style?: "light" | "medium" | "heavy") => void;
 }
 
@@ -125,6 +126,16 @@ export function openIosNativeAppSettings(): void {
   try {
     void window.__DARI_IOS__.openNativeSettings();
   } catch { /* noop */ }
+}
+
+export function logoutIosSession(): void {
+  if (window.__DARI_IOS__?.logout) {
+    try {
+      void window.__DARI_IOS__.logout();
+      return;
+    } catch { /* fallback below */ }
+  }
+  location.href = "/cdn-cgi/access/logout";
 }
 
 export function initNativeBridge(onDeepLink: (homeId: string | null, hash: string) => void): void {

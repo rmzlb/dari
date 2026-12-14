@@ -33,6 +33,18 @@ struct NativeSettingsSheet: View {
                     } label: {
                         Label("Ajouter ou changer de serveur", systemImage: "server.rack")
                     }
+                    if store.activeServer != nil {
+                        Button {
+                            DariHaptic.impact(.medium)
+                            Task {
+                                await store.logoutCurrentSession(returnToOnboarding: false)
+                                dismiss()
+                            }
+                        } label: {
+                            Label("Se déconnecter de cette session", systemImage: "rectangle.portrait.and.arrow.right")
+                                .foregroundColor(DariTheme.amber)
+                        }
+                    }
                     if store.mode != .demo {
                         Button {
                             dismiss()

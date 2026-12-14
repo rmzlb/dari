@@ -37,6 +37,7 @@ export class Shell {
           <span class="wx" data-b="wx"></span>
           <a class="kbtn nf-bell" href="#notifs" data-nav="notifs" aria-label="Notifications">${ic("bell", 15)}<span class="nf-badge" data-b="nf-badge" hidden></span></a>
           <button type="button" class="kbtn" data-act="ck" aria-label="Rechercher">${ic("search", 15)}<span class="kk">⌘K</span></button>
+          ${isIosNative() ? `<button type="button" class="kbtn" data-act="ios-native-settings" aria-label="Réglages App iOS & Déconnexion">${ic("sliders", 15)}</button>` : ""}
         </div>
       </header>
       <div class="drw-bg" data-b="drw-bg" hidden></div>
@@ -59,7 +60,7 @@ export class Shell {
         <div class="drw-sec">
           <div class="drw-cap">Maisons</div>
           <div class="drw-homes" data-b="drw-homes"></div>
-          ${isIosNative() ? `<button type="button" class="drw-ios-btn" data-act="ios-native-settings">${ic("sliders", 16)}<span>App iOS</span><small>Serveur · Face ID</small></button>` : ""}
+          ${isIosNative() ? `<button type="button" class="drw-ios-btn" data-act="ios-native-settings">${ic("sliders", 16)}<span>App iOS</span><small>Serveur · Déconnexion</small></button>` : ""}
         </div>
         <div class="drw-ft">
           <span class="st" data-b="drw-live"><i></i><span class="tx">Connexion</span></span>

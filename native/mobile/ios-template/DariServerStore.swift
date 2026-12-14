@@ -254,6 +254,35 @@ final class DariServerStore: ObservableObject {
         await clearAuthCookiesAndReload(for: server)
     }
 
+    /// Logs out of the active server session (clears cookies & Cloudflare Access session) while preserving saved servers.
+    func logoutCurrentSession(returnToOnboarding: Bool = false) async {
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        let targetHost = activeServer?.host.lowercased() ?? ""
+        let cookies: [HTTPCookie] = await withCheckedContinuation { cont in
+            store.getAllCookies { list in
+                cont.resume(returning: list)
+            }
+        }
+        for cookie in cookies {
+            let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            let isServerCookie = !targetHost.isEmpty && (domain == targetHost || targetHost.hasSuffix(".\(domain)"))
+            let isCfCookie = domain.hasSuffix("cloudflareaccess.com") || cookie.name.hasPrefix("CF_")
+            if isServerCookie || isCfCookie {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    store.delete(cookie) { cont.resume() }
+                }
+            }
+        }
+        authBanner = .none
+        autoRecoveryAttempts = 0
+        isPresentingNativeSettings = false
+        if returnToOnboarding {
+            mode = .onboarding
+        } else {
+            reloadActiveWebView()
+        }
+    }
+
     /// Verifies server reachability via `/api/health` (accepting Cloudflare Access / reverse proxy redirects gracefully).
     func probeServer(_ url: URL) async -> ServerProbeResult {
         var healthUrl = url

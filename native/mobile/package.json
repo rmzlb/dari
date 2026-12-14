@@ -5,7 +5,7 @@
   "description": "Dari native iOS shell (Capacitor 9, remote server.url + native APNs Rich Push)",
   "iosRelease": {
     "version": "1.0",
-    "build": 1
+    "build": 2
   },
   "scripts": {
     "sync": "cap sync ios",

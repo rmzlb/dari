@@ -227,6 +227,7 @@ export class CamerasPage implements Page {
   private lbId: number | null = null;
   private lbFiltered: NotificationItem[] = [];
   private lbDelAsk = false;
+  private lbTouchX: number | null = null;
   private selectedCam: string | null = null;
   private showPlan = localStorage.getItem("dari_cams_plan") === "1";
   private showAdd = false;
@@ -277,19 +278,27 @@ export class CamerasPage implements Page {
         <dialog class="wz ca-lb" data-b="ev-lb" aria-label="Événement caméra">
           <div class="ca-lb-hd">
             <div class="ca-lb-t"><b data-b="lb-t"></b><small data-b="lb-s"></small></div>
-            <div class="ca-lb-acts">
-              <button type="button" class="ibtn" data-act="lb-prev" aria-label="Événement précédent">${ic("chevL", 15)}</button>
-              <button type="button" class="ibtn" data-act="lb-next" aria-label="Événement suivant">${ic("chevR", 15)}</button>
-              <a class="ibtn" data-b="lb-dl" download aria-label="Télécharger">${ic("dl", 15)}</a>
-              <button type="button" class="btn sm ghost" data-act="lb-del" hidden>Supprimer</button>
-              <button type="button" class="ibtn" data-act="lb-close" aria-label="Fermer">${ic("x", 15)}</button>
-            </div>
+            <button type="button" class="ibtn ca-lb-x" data-act="lb-close" aria-label="Fermer">${ic("x", 16)}</button>
           </div>
           <div class="ca-lb-stage" data-b="lb-stage"></div>
+          <div class="ca-lb-ft">
+            <div class="ca-lb-nav">
+              <button type="button" class="ibtn" data-act="lb-prev" aria-label="Événement précédent">${ic("chevL", 16)}</button>
+              <span class="ca-lb-pos" data-b="lb-pos"></span>
+              <button type="button" class="ibtn" data-act="lb-next" aria-label="Événement suivant">${ic("chevR", 16)}</button>
+            </div>
+            <div class="ca-lb-acts">
+              <a class="ibtn" data-b="lb-dl" download aria-label="Télécharger">${ic("dl", 16)}</a>
+              <button type="button" class="btn sm ghost" data-act="lb-del" hidden>Supprimer</button>
+            </div>
+          </div>
         </dialog>
       </section>`;
     root.addEventListener("click", this.onClick);
     root.addEventListener("input", this.onInput);
+    const lbStage = this.q("lb-stage");
+    lbStage?.addEventListener("touchstart", this.onLbTouchStart, { passive: true });
+    lbStage?.addEventListener("touchend", this.onLbTouchEnd, { passive: true });
     this.q("ev-lb")?.addEventListener("close", this.onLightboxClose);
     document.addEventListener("keydown", this.onKey);
     document.addEventListener("visibilitychange", this.onVisibility);
@@ -300,6 +309,7 @@ export class CamerasPage implements Page {
     this.flow = new HaFlow(S.homeId, () => loadHa());
     this.readHashIntent();
     this.render();
+    if (this.showEvents) this.updateBreadcrumb("Historique");
     void this.loadCamConfigs();
     void this.loadEvents();
     this.connectCamSse();
@@ -355,14 +365,16 @@ export class CamerasPage implements Page {
     return null;
   }
 
-  private parseCamHash(): { slug: string | null; tab: StudioTab; eventId: number | null } {
+  private parseCamHash(): { slug: string | null; history: boolean; tab: StudioTab; eventId: number | null } {
     const [pathPart, qs = ""] = location.hash.replace(/^#/, "").split("?");
     const segs = pathPart.split("/").filter(Boolean);
-    const slug = segs[0] === "cameras" && segs[1] ? decodeURIComponent(segs[1]) : null;
+    const rawSlug = segs[0] === "cameras" && segs[1] ? decodeURIComponent(segs[1]) : null;
+    const isHist = rawSlug?.toLowerCase() === "historique" || rawSlug?.toLowerCase() === "history";
+    const slug = isHist ? null : rawSlug;
     const sub = segs[0] === "cameras" && segs[2] ? segs[2].toLowerCase() : "";
     const tab: StudioTab = ["reglages", "settings", "zones", "triggers"].includes(sub) ? "settings" : "live";
     const mEv = qs.match(/(?:^|&)event=(\d+)/);
-    return { slug, tab, eventId: mEv ? Number(mEv[1]) : null };
+    return { slug, history: isHist, tab, eventId: mEv ? Number(mEv[1]) : null };
   }
 
   private readHashIntent(): void {
@@ -370,6 +382,7 @@ export class CamerasPage implements Page {
     this.pendingRouteSlug = r.slug;
     this.pendingRouteTab = r.tab;
     this.pendingDeepEvent = r.eventId;
+    if (r.history || (!r.slug && r.eventId != null)) this.showEvents = true;
   }
 
   private updateBreadcrumb(name: string | null): void {
@@ -379,17 +392,33 @@ export class CamerasPage implements Page {
 
   private syncHash(push = false, evOverride?: number | null): void {
     if (S.section !== "cameras") return;
-    let next = "#cameras";
+    let next = this.showEvents && !this.selectedCam ? "#cameras/historique" : "#cameras";
     if (this.selectedCam) {
       next = `#cameras/${encodeURIComponent(this.camSlug(this.selectedCam))}`;
       const evId = evOverride !== undefined ? evOverride : null;
       if (evId != null) next += `?event=${evId}`;
     } else if (evOverride != null) {
-      next = `#cameras?event=${evOverride}`;
+      next = `${this.showEvents ? "#cameras/historique" : "#cameras"}?event=${evOverride}`;
     }
     if (location.hash === next) return;
     if (push) history.pushState(null, "", location.pathname + next);
     else history.replaceState(null, "", location.pathname + next);
+  }
+
+  private setHistoryMode(on: boolean, opts?: { push?: boolean; skipUrl?: boolean }): void {
+    this.showEvents = on;
+    if (on) {
+      for (const eid of Array.from(this.rtcSessions.keys())) this.rest(eid);
+    }
+    this.renderBar();
+    this.renderPlan();
+    this.renderAdd();
+    this.renderGrid();
+    this.renderEvents();
+    this.updateBreadcrumb(on ? "Historique" : null);
+    if (!opts?.skipUrl) this.syncHash(Boolean(opts?.push), null);
+    if (!on) this.startWall();
+    else window.scrollTo(0, 0);
   }
 
   onRoute(): void {
@@ -400,9 +429,14 @@ export class CamerasPage implements Page {
       this.pendingDeepEvent = null;
       if (this.studio || this.selectedCam) {
         this.closeStudio(false, true);
-        this.startWall();
       }
-      this.updateBreadcrumb(null);
+      const wantHist = r.history || r.eventId != null;
+      if (wantHist !== this.showEvents) {
+        this.setHistoryMode(wantHist, { skipUrl: true });
+      } else {
+        this.updateBreadcrumb(this.showEvents ? "Historique" : null);
+        if (!this.showEvents) this.startWall();
+      }
       const dlg = this.q<HTMLDialogElement>("ev-lb");
       if (r.eventId != null) {
         const idx = this.lbFiltered.findIndex((x) => x.id === r.eventId);
@@ -613,7 +647,7 @@ export class CamerasPage implements Page {
   }
 
   private startWall(): void {
-    if (document.hidden || this.selectedCam || this.slept) return;
+    if (document.hidden || this.selectedCam || this.showEvents || this.slept) return;
     if (this.wakePending && this.haCams().length) this.wakeBatteries();
     for (const c of this.haCams()) {
       if (this.wantsWall(c) && !this.rtcSessions.has(c.entity_id) && !this.retryTimers.has(c.entity_id)) this.startStream(c.entity_id);
@@ -770,15 +804,19 @@ export class CamerasPage implements Page {
       return `<button type="button" class="ca-arm${armed ? " on" : ""}${asking ? " ask" : ""}" data-alarm="${esc(al.entity_id)}"${ctrl ? "" : " disabled"}><i></i>${label}</button>`;
     }).join("");
     const count = unread ? `<em class="ca-count">${unread > 99 ? "99+" : unread}</em>` : "";
-    const plan = `<button type="button" class="ibtn${this.showPlan ? " on" : ""}" data-act="toggle-plan" aria-label="Plan de la maison" aria-pressed="${this.showPlan}">${ic("cube", 15)}</button>`;
-    const add = ctrl ? `<button type="button" class="ibtn${this.showAdd ? " on" : ""}" data-act="toggle-add" aria-label="Ajouter une caméra" aria-pressed="${this.showAdd}">${ic("plus", 15)}</button>` : "";
-    this.setIfChanged("bar", `<div class="ca-bar-l">${arm}<button type="button" class="ca-btn${this.showEvents ? " on" : ""}" data-act="toggle-ev" aria-pressed="${this.showEvents}">Historique${count}</button></div><div class="ca-bar-r">${plan}${add}</div>`);
+    const tabs = `<div class="ca-tabs" role="tablist" aria-label="Vue caméras">
+      <button type="button" role="tab" class="ca-tab${!this.showEvents ? " on" : ""}" data-act="tab-live" aria-selected="${!this.showEvents}">Direct</button>
+      <button type="button" role="tab" class="ca-tab${this.showEvents ? " on" : ""}" data-act="tab-history" aria-selected="${this.showEvents}">Historique${count}</button>
+    </div>`;
+    const plan = !this.showEvents ? `<button type="button" class="ibtn${this.showPlan ? " on" : ""}" data-act="toggle-plan" aria-label="Plan de la maison" aria-pressed="${this.showPlan}">${ic("cube", 15)}</button>` : "";
+    const add = ctrl && !this.showEvents ? `<button type="button" class="ibtn${this.showAdd ? " on" : ""}" data-act="toggle-add" aria-label="Ajouter une caméra" aria-pressed="${this.showAdd}">${ic("plus", 15)}</button>` : "";
+    this.setIfChanged("bar", `<div class="ca-bar-l">${tabs}</div><div class="ca-bar-r">${arm}${plan}${add}</div>`);
   }
 
   private renderPlan(): void {
     const sec = this.q("plan");
     if (!sec) return;
-    sec.hidden = !this.showPlan || Boolean(this.selectedCam);
+    sec.hidden = !this.showPlan || this.showEvents || Boolean(this.selectedCam);
     if (sec.hidden) return;
     const twinEl = this.q("twin");
     if (!this.pt && twinEl) this.pt = new PlaceTwin(twinEl, "camera");
@@ -799,7 +837,7 @@ export class CamerasPage implements Page {
     const sec = this.q("add");
     if (!sec) return;
     const hub = activeHa();
-    sec.hidden = !this.showAdd || !canManage() || Boolean(this.selectedCam);
+    sec.hidden = !this.showAdd || this.showEvents || !canManage() || Boolean(this.selectedCam);
     if (sec.hidden) return;
     const drivers = hub?.configured && hub.reachable
       ? CAM_DRIVERS.map(([h, n]) => `<button type="button" class="btn sm" data-flow="${h}|${n}">${n}</button>`).join("")
@@ -844,6 +882,7 @@ export class CamerasPage implements Page {
   private renderGrid(): void {
     const grid = this.q("grid");
     if (!grid) return;
+    grid.hidden = Boolean(this.selectedCam) || this.showEvents;
     const local = this.local(), ha = this.sortedCams(), hub = activeHa();
     const key = JSON.stringify([S.homeId, local.map((c) => c.id), ha.map((c) => [c.entity_id, c.name, c.online !== false, this.supportsRtc(c.entity_id), this.wantsWall(c), this.lowBattery(c)])]);
     if (key !== this.drawn) {
@@ -919,7 +958,10 @@ export class CamerasPage implements Page {
   /* ── Studio ─────────────────────────────────────────────────────── */
 
   private layoutForStudio(open: boolean): void {
-    for (const k of ["bar", "grid"]) { const el = this.q(k); if (el) el.hidden = open; }
+    const bar = this.q("bar");
+    if (bar) bar.hidden = open;
+    const grid = this.q("grid");
+    if (grid) grid.hidden = open || this.showEvents;
     const host = this.q("studio-host");
     if (host) host.hidden = !open;
     this.renderPlan();
@@ -1058,6 +1100,8 @@ export class CamerasPage implements Page {
     const next = this.root.querySelector<HTMLButtonElement>('[data-act="lb-next"]');
     if (prev) prev.disabled = idx <= 0;
     if (next) next.disabled = idx >= this.lbFiltered.length - 1;
+    const posEl = this.q("lb-pos");
+    if (posEl) posEl.textContent = `${idx + 1} / ${this.lbFiltered.length}`;
     const del = this.root.querySelector<HTMLButtonElement>('[data-act="lb-del"]');
     if (del) { del.hidden = !canManage(); del.textContent = "Supprimer"; }
     if (!this.selectedCam) this.syncHash(false, it.id);
@@ -1065,9 +1109,25 @@ export class CamerasPage implements Page {
     if (!it.read) void markEventSeen(it).then(() => { this.renderBar(); this.renderEvents(); });
   }
 
+  private onLbTouchStart = (e: TouchEvent) => {
+    this.lbTouchX = e.touches.length === 1 ? e.touches[0].clientX : null;
+  };
+
+  private onLbTouchEnd = (e: TouchEvent) => {
+    if (this.lbTouchX == null || !e.changedTouches.length) return;
+    const dx = e.changedTouches[0].clientX - this.lbTouchX;
+    this.lbTouchX = null;
+    if (Math.abs(dx) < 48) return;
+    if (dx < 0) this.openLightbox(this.lbPos() + 1);
+    else this.openLightbox(this.lbPos() - 1);
+  };
+
   private onLightboxClose = () => {
     this.q("lb-stage")?.querySelector("video")?.pause();
-    if (location.hash.includes("?event=") && !this.selectedCam) history.replaceState(null, "", `${location.pathname}#cameras`);
+    if (location.hash.includes("?event=") && !this.selectedCam) {
+      const base = this.showEvents ? "#cameras/historique" : "#cameras";
+      history.replaceState(null, "", `${location.pathname}${base}`);
+    }
   };
 
   /* ── Live events ────────────────────────────────────────────────── */
@@ -1236,11 +1296,12 @@ export class CamerasPage implements Page {
       this.showAdd = !this.showAdd;
       this.renderBar();
       this.renderAdd();
+    } else if (act === "tab-live") {
+      if (this.showEvents) this.setHistoryMode(false, { push: true });
+    } else if (act === "tab-history") {
+      if (!this.showEvents) this.setHistoryMode(true, { push: true });
     } else if (act === "toggle-ev") {
-      this.showEvents = !this.showEvents;
-      this.renderBar();
-      this.renderEvents();
-      if (this.showEvents) this.q("events-sec")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      this.setHistoryMode(!this.showEvents, { push: true });
     } else if (act === "add") {
       await this.add();
     } else if (act === "scan") {

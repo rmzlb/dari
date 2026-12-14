@@ -671,6 +671,7 @@ final class DariBridgeViewController: CAPBridgeViewController, WKScriptMessageHa
             setBadge: function(count) { return call('setBadge', { count: Number(count) || 0 }); },
             openSettings: function() { return call('openSettings'); },
             openNativeSettings: function() { return call('openNativeSettings'); },
+            logout: function() { return call('logout'); },
             haptic: function(style) { void call('haptic', { style: style || 'light' }); }
           });
 
@@ -854,6 +855,12 @@ final class DariBridgeViewController: CAPBridgeViewController, WKScriptMessageHa
         case "openNativeSettings":
             Task { @MainActor in
                 DariServerStore.shared.isPresentingNativeSettings = true
+            }
+            resolveJs(id: id, ok: true, value: true)
+
+        case "logout":
+            Task { @MainActor in
+                await DariServerStore.shared.logoutCurrentSession(returnToOnboarding: false)
             }
             resolveJs(id: id, ok: true, value: true)
 
