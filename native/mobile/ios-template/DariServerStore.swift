@@ -65,6 +65,7 @@ final class DariServerStore: ObservableObject {
     @Published var webReloadNonce: Int = 0
     @Published var demoInitialTab: Int = 0
     @Published var authBanner: AuthPageBanner = .none
+    @Published var isWebLoading: Bool = false
     @Published var pendingIncomingServer: PendingIncomingServer?
     var autoRecoveryAttempts: Int = 0
 

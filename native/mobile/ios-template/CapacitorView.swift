@@ -32,10 +32,19 @@ public struct CapacitorView: View {
                         if store.authBanner != .none {
                             authAssistBar(server: server, banner: store.authBanner)
                         }
-                        DariLiveWebRepresentable(server: server)
-                            .id("\(server.id)-\(store.webReloadNonce)")
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .ignoresSafeArea(edges: store.authBanner == .none ? .all : .bottom)
+                        ZStack {
+                            DariLiveWebRepresentable(server: server)
+                                .id("\(server.id)-\(store.webReloadNonce)")
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .ignoresSafeArea(edges: store.authBanner == .none ? .all : .bottom)
+
+                            if store.isWebLoading && store.authBanner != .none {
+                                ProgressView()
+                                    .tint(DariTheme.amber)
+                                    .scaleEffect(1.1)
+                                    .allowsHitTesting(false)
+                            }
+                        }
                     }
 
                     if let err = store.webLoadError {
@@ -340,6 +349,101 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
+/// Forwarding WKNavigationDelegate that keeps ALL auth redirects, form submits, and server/Cloudflare hosts
+/// strictly inside WKWebView (so Capacitor NEVER kicks Cloudflare Access or reverse-proxy SSO out to Chrome/Safari
+/// where cookies like `CF_AppSession` do not exist). Only explicit user taps (`.linkActivated`) on third-party
+/// external links are forwarded to Capacitor's default handler to open in the system browser.
+private final class DariWebNavigationDelegateProxy: NSObject, WKNavigationDelegate {
+    weak var fallback: WKNavigationDelegate?
+    let allowedHost: String
+
+    init(fallback: WKNavigationDelegate?, allowedHost: String) {
+        self.fallback = fallback
+        self.allowedHost = allowedHost.lowercased()
+    }
+
+    private func isFirstPartyOrAuthHost(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return false }
+        if !allowedHost.isEmpty && (host == allowedHost || host.hasSuffix(".\(allowedHost)")) {
+            return true
+        }
+        if host == "cloudflareaccess.com" || host.hasSuffix(".cloudflareaccess.com") {
+            return true
+        }
+        if host == "cloudflare.com" || host.hasSuffix(".cloudflare.com") {
+            return true
+        }
+        if url.path.lowercased().hasPrefix("/cdn-cgi/access") {
+            return true
+        }
+        return false
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        if let url = navigationAction.request.url,
+           let scheme = url.scheme?.lowercased(),
+           (scheme == "https" || scheme == "http") {
+            let navType = navigationAction.navigationType
+            let isMain = navigationAction.targetFrame?.isMainFrame ?? true
+            let keepInApp = (navType != .linkActivated) || isFirstPartyOrAuthHost(url)
+            NSLog("[DariNav] policy keep=%@ type=%ld main=%@ host=%@ path=%@",
+                  keepInApp ? "YES" : "NO",
+                  navType.rawValue,
+                  isMain ? "1" : "0",
+                  url.host ?? "",
+                  String(url.path.prefix(64)))
+            if keepInApp {
+                decisionHandler(.allow)
+                return
+            }
+        }
+        if let fb = fallback, fb.responds(to: #selector(WKNavigationDelegate.webView(_:decidePolicyFor:decisionHandler:) as (WKNavigationDelegate) -> ((WKWebView, WKNavigationAction, @escaping (WKNavigationActionPolicy) -> Void) -> Void)?)) {
+            fb.webView?(webView, decidePolicyFor: navigationAction, decisionHandler: decisionHandler)
+        } else {
+            decisionHandler(.allow)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        fallback?.webView?(webView, didStartProvisionalNavigation: navigation)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        NSLog("[DariNav] didFinish host=%@ path=%@", webView.url?.host ?? "", String((webView.url?.path ?? "").prefix(64)))
+        fallback?.webView?(webView, didFinish: navigation)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        NSLog("[DariNav] didFail error=%@", error.localizedDescription)
+        fallback?.webView?(webView, didFail: navigation, withError: error)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        NSLog("[DariNav] didFailProvisional error=%@", error.localizedDescription)
+        fallback?.webView?(webView, didFailProvisionalNavigation: navigation, withError: error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        fallback?.webViewWebContentProcessDidTerminate?(webView)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if let fb = fallback, fb.responds(to: #selector(WKNavigationDelegate.webView(_:didReceive:completionHandler:))) {
+            fb.webView?(webView, didReceive: challenge, completionHandler: completionHandler)
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+}
+
 /// Forwarding WKUIDelegate that keeps in-app auth/server `target="_blank"` navigations inside the same WKWebView
 /// (preventing Cloudflare Access from popping out to Chrome/Safari and breaking `CF_AppSession`),
 /// while delegating alerts/confirms/prompts and third-party external links to Capacitor's original delegate.
@@ -354,8 +458,8 @@ private final class DariWebUIDelegateProxy: NSObject, WKUIDelegate {
 
     private func shouldKeepInWebView(_ url: URL) -> Bool {
         guard let host = url.host?.lowercased() else { return false }
-        if !allowedHost.isEmpty && host == allowedHost { return true }
-        if host.hasSuffix(".cloudflareaccess.com") || host == "challenges.cloudflare.com" || host.hasSuffix(".cloudflare.com") {
+        if !allowedHost.isEmpty && (host == allowedHost || host.hasSuffix(".\(allowedHost)")) { return true }
+        if host == "cloudflareaccess.com" || host.hasSuffix(".cloudflareaccess.com") || host == "cloudflare.com" || host.hasSuffix(".cloudflare.com") {
             return true
         }
         return false
@@ -422,6 +526,7 @@ final class DariBridgeViewController: CAPBridgeViewController, WKScriptMessageHa
     private let server: DariServer
     private let allowedHost: String
     private let allowPlainHttpLocal: Bool
+    private var navDelegateProxy: DariWebNavigationDelegateProxy?
     private var uiDelegateProxy: DariWebUIDelegateProxy?
     private var urlObservation: NSKeyValueObservation?
     private var loadingObservation: NSKeyValueObservation?
@@ -475,22 +580,6 @@ final class DariBridgeViewController: CAPBridgeViewController, WKScriptMessageHa
         webView?.allowsBackForwardNavigationGestures = true
         DariPushStore.shared.activeViewController = self
 
-        // Wrap Capacitor's WKUIDelegate so auth/server target="_blank" links stay in-app instead of breaking cookies in Chrome.
-        if let wv = webView {
-            let proxy = DariWebUIDelegateProxy(fallback: wv.uiDelegate, allowedHost: allowedHost)
-            self.uiDelegateProxy = proxy
-            wv.uiDelegate = proxy
-
-            self.urlObservation = wv.observe(\.url, options: [.new]) { [weak self] view, _ in
-                self?.handleWebURLChange(view.url)
-            }
-            self.loadingObservation = wv.observe(\.isLoading, options: [.new]) { [weak self] view, _ in
-                if !view.isLoading {
-                    self?.inspectLoadedAuthPage(view)
-                }
-            }
-        }
-
         // Non-blocking reachability check so an unreachable self-hosted server shows native recovery UI
         if let url = server.url {
             Task { @MainActor [weak self] in
@@ -507,6 +596,29 @@ final class DariBridgeViewController: CAPBridgeViewController, WKScriptMessageHa
 
     override func capacitorDidLoad() {
         super.capacitorDidLoad()
+        if let wv = webView {
+            // Install navigation & UI delegate proxies BEFORE super.viewDidLoad() triggers loadWebView().
+            let navProxy = DariWebNavigationDelegateProxy(fallback: wv.navigationDelegate, allowedHost: allowedHost)
+            self.navDelegateProxy = navProxy
+            wv.navigationDelegate = navProxy
+
+            let uiProxy = DariWebUIDelegateProxy(fallback: wv.uiDelegate, allowedHost: allowedHost)
+            self.uiDelegateProxy = uiProxy
+            wv.uiDelegate = uiProxy
+
+            self.urlObservation = wv.observe(\.url, options: [.new]) { [weak self] view, _ in
+                self?.handleWebURLChange(view.url)
+            }
+            self.loadingObservation = wv.observe(\.isLoading, options: [.new]) { [weak self] view, _ in
+                let loading = view.isLoading
+                Task { @MainActor in
+                    DariServerStore.shared.isWebLoading = loading
+                }
+                if !loading {
+                    self?.inspectLoadedAuthPage(view)
+                }
+            }
+        }
         guard let ucc = webView?.configuration.userContentController else { return }
 
         ucc.removeScriptMessageHandler(forName: Self.handlerName)
