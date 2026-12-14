@@ -41,6 +41,11 @@ const config: CapacitorConfig = {
     preferredContentMode: "mobile",
     scrollEnabled: true,
   },
+  plugins: {
+    SystemBars: {
+      style: "DARK",
+    },
+  },
 };
 
 export default config;

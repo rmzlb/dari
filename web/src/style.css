@@ -1207,3 +1207,106 @@ dialog.nf-lb {
   max-height: min(64dvh, 620px);
 }
 .sr { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+
+/* ── iPhone & iOS 26 Touch Fluency, Zero-Truncation & Anti-Zoom Polish ── */
+html, body {
+  overscroll-behavior-x: none;
+  scroll-padding-top: calc(74px + env(safe-area-inset-top));
+}
+button, a, summary, input, select, textarea, label {
+  touch-action: manipulation;
+}
+.drw-ios-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px;
+  margin-top: 8px;
+  border-radius: 12px;
+  border: 1px solid var(--zline);
+  background: var(--zone);
+  color: var(--ink);
+  font: 600 var(--t-sm)/1.2 var(--f);
+  cursor: pointer;
+  transition: background .16s var(--ease), border-color .16s var(--ease);
+}
+.drw-ios-btn:hover { background: var(--tip); border-color: var(--ink4); }
+.drw-ios-btn small { margin-left: auto; font: 400 var(--t-xs)/1 var(--fm); color: var(--ink3); }
+
+@media (max-width: 760px), (pointer: coarse) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+  .burger-btn,
+  .bar .ibtn,
+  .bar .kbtn {
+    min-width: 42px;
+    min-height: 42px;
+  }
+  .seg button,
+  .btn.sm,
+  .dm-pill {
+    min-height: 36px;
+  }
+  .seg button { padding: 6px 12px; }
+  .btn.sm { padding: 0 13px; }
+  .dm-pill { padding: 0 13px; }
+  .tabs a {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+  }
+  .dt-h, .zh {
+    flex-wrap: wrap;
+    gap: 6px 12px;
+  }
+  .form label:has(> input[type="checkbox"]) {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+}
+
+@media (max-width: 640px) {
+  .addr {
+    flex-wrap: wrap;
+  }
+  .addr > input[data-f="email"],
+  .addr > input[data-f="addr"] {
+    flex: 1 1 100%;
+    min-height: 42px;
+  }
+  .addr > select {
+    flex: 1 1 120px;
+    min-height: 42px;
+  }
+  .addr > .btn {
+    min-height: 42px;
+  }
+  .row.mem {
+    flex-wrap: wrap;
+    row-gap: 8px;
+    padding: 12px 0;
+  }
+  .row.mem .mem-em {
+    flex: 1 1 calc(100% - 44px);
+    min-height: 38px;
+    padding: 0 6px;
+  }
+  .row.mem select {
+    margin-left: 40px;
+    min-height: 36px;
+    height: 36px;
+  }
+  .row.mem .btn.sm,
+  .row.mem .ibtn {
+    min-height: 36px;
+    height: 36px;
+  }
+  .row.mem .ibtn { width: 36px; }
+}

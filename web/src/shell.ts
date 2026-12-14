@@ -1,5 +1,6 @@
 /* App chrome: top bar (home switcher, live state, weather), mobile dock, alert bar, ⌘K palette, new-home dialog. */
 import { getJSON, homeApi, send } from "./api";
+import { isIosNative, openIosNativeAppSettings } from "./native-bridge";
 import { activeHa, activeNotifs, activeWeather, canManagePrimary, emit, isPrimary, loadHomes, S, SECTIONS, switchHome, type Section, type Topic } from "./store";
 import type { AnomalyRecord, HomePublic } from "./types";
 import { esc, hm, ic, nf, say, val } from "./ui";
@@ -58,6 +59,7 @@ export class Shell {
         <div class="drw-sec">
           <div class="drw-cap">Maisons</div>
           <div class="drw-homes" data-b="drw-homes"></div>
+          ${isIosNative() ? `<button type="button" class="drw-ios-btn" data-act="ios-native-settings">${ic("sliders", 16)}<span>App iOS</span><small>Serveur · Face ID</small></button>` : ""}
         </div>
         <div class="drw-ft">
           <span class="st" data-b="drw-live"><i></i><span class="tx">Connexion</span></span>
@@ -356,6 +358,7 @@ export class Shell {
         return this.setDrawer(!isOpen);
       }
       case "drawer-close": return this.setDrawer(false);
+      case "ios-native-settings": { this.setDrawer(false); openIosNativeAppSettings(); return; }
       case "ck": { this.setDrawer(false); return this.openCk(); }
       case "wz-open": { this.setDrawer(false); return this.openWizard(); }
       case "inv-close": {

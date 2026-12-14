@@ -246,6 +246,10 @@ final class DariBridgeViewController: CAPBridgeViewController, WKScriptMessageHa
         webView?.isOpaque = false
         webView?.backgroundColor = bg
         webView?.scrollView.backgroundColor = bg
+        webView?.scrollView.contentInsetAdjustmentBehavior = .never
+        webView?.scrollView.showsHorizontalScrollIndicator = false
+        webView?.scrollView.decelerationRate = .normal
+        webView?.scrollView.keyboardDismissMode = .interactive
         webView?.allowsBackForwardNavigationGestures = true
         DariPushStore.shared.activeViewController = self
 
