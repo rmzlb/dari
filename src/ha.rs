@@ -939,7 +939,15 @@ pub async fn proxy_camera_snapshot(
 
 /// Blink camera entity id -> wired (`true`) or battery-powered (`false`), as `dari_blink_live` reports it.
 /// `None` when Home Assistant cannot be read, so callers keep their previous behaviour.
-pub async fn blink_wired_flags(client: &reqwest::Client, ha_url: &str, ha_token: &str) -> Option<HashMap<String, bool>> {
+/// Returns `(wired, shares_sync_network)` per Blink camera entity.
+/// A wired Blink Mini sharing its `network_id` with any battery camera must NOT be kept warm 24/7,
+/// otherwise its continuous IMMIS liveview locks the Sync Module 2 (`code 307: System is busy`)
+/// and blocks Home Assistant from polling local-storage motion clips for the battery cameras.
+pub async fn blink_camera_power_info(
+    client: &reqwest::Client,
+    ha_url: &str,
+    ha_token: &str,
+) -> Option<HashMap<String, (bool, bool)>> {
     let base = clean_base(ha_url);
     let tok = ha_token.trim();
     if base.is_empty() || tok.is_empty() {
@@ -955,13 +963,23 @@ pub async fn blink_wired_flags(client: &reqwest::Client, ha_url: &str, ha_token:
         .json()
         .await
         .ok()?;
-    let wired_by_name: HashMap<String, bool> = status
-        .get("cameras")?
-        .as_array()?
+    let cams = status.get("cameras")?.as_array()?;
+    let mut nets_with_battery: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for c in cams {
+        let wired = c.get("wired").and_then(|v| v.as_bool()).unwrap_or(false);
+        let net = c.get("network_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if !wired && !net.is_empty() {
+            nets_with_battery.insert(net.to_string());
+        }
+    }
+    let meta_by_name: HashMap<String, (bool, bool)> = cams
         .iter()
         .filter_map(|c| {
             let name = c.get("name")?.as_str()?.trim().to_lowercase();
-            Some((name, c.get("wired")?.as_bool()?))
+            let wired = c.get("wired")?.as_bool()?;
+            let net = c.get("network_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let shares_battery_net = !net.is_empty() && nets_with_battery.contains(net);
+            Some((name, (wired, shares_battery_net)))
         })
         .collect();
     let states: Vec<Value> = client
@@ -980,8 +998,8 @@ pub async fn blink_wired_flags(client: &reqwest::Client, ha_url: &str, ha_token:
             .filter_map(|s| {
                 let eid = s.get("entity_id")?.as_str()?;
                 let name = s.pointer("/attributes/friendly_name")?.as_str()?.trim().to_lowercase();
-                let wired = *wired_by_name.get(&name)?;
-                eid.starts_with("camera.").then(|| (eid.to_string(), wired))
+                let info = *meta_by_name.get(&name)?;
+                eid.starts_with("camera.").then(|| (eid.to_string(), info))
             })
             .collect(),
     )

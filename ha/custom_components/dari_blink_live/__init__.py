@@ -789,7 +789,8 @@ class DariBlinkWarmView(HomeAssistantView):
         for eid in removed:
             h = _HUBS.get(eid)
             if h and not h.subscribers:
-                h._empty_since = time.monotonic()
+                h._empty_since = 0.0
+                h._stop_req.set()
         for eid in wanted:
             cam, _ = _find_blink_camera(hass, eid)
             if cam and getattr(cam, "online", True) is not False:
@@ -835,7 +836,7 @@ class DariBlinkClipView(HomeAssistantView):
         hass: HomeAssistant = request.app["hass"]
         autostart = request.query.get("autostart", "0") == "1"
         hub = _HUBS.get(entity_id)
-        if not hub:
+        if not hub or (not hub.is_running() and not autostart):
             if not autostart:
                 return web.Response(status=404)
             cam, _ = _find_blink_camera(hass, entity_id)

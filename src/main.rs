@@ -477,19 +477,55 @@ async fn main() {
                                         },
                                     ).await;
                                 } else if !is_nest_ev && cam_eid.starts_with("camera.") {
-                                    // Prefer instant RAM pre-roll MP4 if hub is streaming, else Blink cloud save_video
-                                    if let Some((mp4_b, trig_off, dur_s)) = ha::fetch_blink_preroll_clip_meta(&st_img.http, &u, &t, &cam_eid, cfg_m.pre_roll_sec, cfg_m.post_roll_sec).await {
-                                        if let Some(parent) = mp4_dest.parent() { let _ = std::fs::create_dir_all(parent); }
-                                        if std::fs::write(&mp4_dest, &mp4_b).is_ok() {
-                                            let _ = st_img.db.set_notification_video(nid, &mp4_dest.to_string_lossy());
-                                            let _ = st_img.db.merge_notification_clip_timing(nid, trig_off, dur_s);
-                                            emit_cam_event(&st_img, &home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_video": true, "trigger_offset_sec": trig_off }));
-                                            info!("Archived Blink RAM pre-roll MP4 #{nid} ({} B, offset={trig_off:?}s)", mp4_b.len());
-                                        }
-                                    } else if ha::save_blink_video(&st_img.http, &u, &t, &cam_eid, &mp4_dest).await {
+                                    // For Blink PIR motion events, ALWAYS prefer the REAL clip recorded by Blink
+                                    // (`blink.save_video` from Sync Module USB / cloud), then rebuild thumbnail & run
+                                    // local YOLOX-s if HA had no thumbnail (e.g. Doorbell). Fall back to live RAM
+                                    // pre-roll only if save_video is unavailable AND the camera is actively streaming.
+                                    let mut got_blink_mp4 = false;
+                                    if ha::save_blink_video(&st_img.http, &u, &t, &cam_eid, &mp4_dest).await {
+                                        got_blink_mp4 = true;
+                                        clip::normalize_h264(&mp4_dest).await;
                                         let _ = st_img.db.set_notification_video(nid, &mp4_dest.to_string_lossy());
                                         emit_cam_event(&st_img, &home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_video": true }));
                                         info!("Archived Blink event MP4 clip #{nid} -> {}", mp4_dest.display());
+                                        if (!got_ha_img || clip::is_flat_or_missing(&jpg_dest).await) && clip::thumbnail_from_clip(&mp4_dest, &jpg_dest).await {
+                                            if let Ok(raw_jpg) = std::fs::read(&jpg_dest) {
+                                                if let Some(yres) = frigate::classify_snapshot_yolox(&st_img.http, &raw_jpg, 0.42).await {
+                                                    if let Some(ann) = yres.annotated_jpg {
+                                                        let _ = std::fs::write(&jpg_dest, &ann);
+                                                    }
+                                                    if let Some(top) = yres.detections.first() {
+                                                        let (new_title, new_sev) = frigate::format_yolox_hit_fr(top);
+                                                        let summary = yres
+                                                            .detections
+                                                            .iter()
+                                                            .take(3)
+                                                            .map(|d| format!("{} {:.0} %", d.label_fr, d.score * 100.0))
+                                                            .collect::<Vec<_>>()
+                                                            .join(", ");
+                                                        let new_detail = format!("{hit_name_m} · IA locale ({summary})");
+                                                        let _ = st_img.db.update_notification_summary(nid, &new_title, new_sev, &new_detail);
+                                                        let meta_s = frigate::build_notif_meta(&yres.detections, yres.frame_motion_pct, None, None);
+                                                        let _ = st_img.db.set_notification_meta(nid, &meta_s);
+                                                        info!("YOLOX upgraded Blink clip notif #{nid} [{home_dir}] -> {new_title} ({summary}, {} ms)", yres.ms);
+                                                    }
+                                                }
+                                            }
+                                            let _ = st_img.db.set_notification_image(nid, &jpg_dest.to_string_lossy());
+                                            emit_cam_event(&st_img, &home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_image": true }));
+                                            info!("Built Blink event thumbnail #{nid} from USB clip");
+                                        }
+                                    }
+                                    if !got_blink_mp4 {
+                                        if let Some((mp4_b, trig_off, dur_s)) = ha::fetch_blink_preroll_clip_meta(&st_img.http, &u, &t, &cam_eid, cfg_m.pre_roll_sec, cfg_m.post_roll_sec).await {
+                                            if let Some(parent) = mp4_dest.parent() { let _ = std::fs::create_dir_all(parent); }
+                                            if std::fs::write(&mp4_dest, &mp4_b).is_ok() {
+                                                let _ = st_img.db.set_notification_video(nid, &mp4_dest.to_string_lossy());
+                                                let _ = st_img.db.merge_notification_clip_timing(nid, trig_off, dur_s);
+                                                emit_cam_event(&st_img, &home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_video": true, "trigger_offset_sec": trig_off }));
+                                                info!("Archived Blink RAM pre-roll MP4 #{nid} ({} B, offset={trig_off:?}s)", mp4_b.len());
+                                            }
+                                        }
                                     }
                                 }
                                 }
@@ -3877,12 +3913,14 @@ async fn sync_all_warm_blink(st: &AppState, ha_url: &str, ha_token: &str) {
     let cfgs = st.db.list_all_camera_configs();
     let assigns = st.db.list_entity_assignments();
     let def_home = st.db.list_all_home_integrations().first().map(|i| i.home_id.clone()).unwrap_or_else(|| "bulle".to_string());
-    // Home Assistant knows which Blink cameras run on battery: that wins over the stored mode. A battery
-    // camera kept warm drains its battery and holds the sync module's only live slot, starving the others.
-    let wired = ha::blink_wired_flags(&st.http, ha_url, ha_token).await.unwrap_or_default();
-    st.blink_wired.write().await.extend(wired.iter().map(|(k, &v)| (k.clone(), v)));
+    // Home Assistant knows which Blink cameras run on battery AND whether a wired Blink Mini
+    // shares its network_id with a Sync Module / battery cameras. Keeping a Blink Mini warm 24/7
+    // on the same Blink network locks Sync Module 2 (`code 307: System is busy`) and starves
+    // local-storage motion manifest polling for every battery camera on that network.
+    let power_info = ha::blink_camera_power_info(&st.http, ha_url, ha_token).await.unwrap_or_default();
+    st.blink_wired.write().await.extend(power_info.iter().map(|(k, &(w, _))| (k.clone(), w)));
     for c in &cfgs {
-        let Some(&w) = wired.get(&c.entity_id) else { continue };
+        let Some(&(w, _)) = power_info.get(&c.entity_id) else { continue };
         let want = power_mode_for_wired(w);
         if c.power_mode == want {
             continue;
@@ -3900,9 +3938,14 @@ async fn sync_all_warm_blink(st: &AppState, ha_url: &str, ha_token: &str) {
     }
     let mut warm: Vec<String> = Vec::new();
     for c in &cfgs {
-        match wired.get(&c.entity_id) {
-            Some(false) => continue,
-            Some(true) => {
+        match power_info.get(&c.entity_id) {
+            Some(&(false, _)) => continue,
+            Some(&(true, true)) => {
+                // Wired Blink Mini sharing a Sync Module network: stream on demand when viewed,
+                // never lock the network 24/7 so Blink PIR motion clips & thumbnails sync cleanly.
+                continue;
+            }
+            Some(&(true, false)) => {
                 warm.push(c.entity_id.clone());
                 continue;
             }
