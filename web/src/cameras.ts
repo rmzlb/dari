@@ -7,6 +7,7 @@ import { camName, eventCamName, eventCardHtml, eventMedia, markEventSeen, STATE_
 import { CameraStudio, type CameraConfig, type StudioTab } from "./camera-studio";
 import { HaFlow } from "./ha-flow";
 import { startGo2rtcMse, type MseState } from "./mse-player";
+import { isIosNative } from "./native-bridge";
 import { pinButton, placementOf, PlaceTwin } from "./place";
 import { activeHa, canManage, canManagePrimary, isPrimary, loadCameras, loadHa, S, type Page, type Topic } from "./store";
 import type { CameraPublic, HaEntity, LanScanResponse, NotificationItem, NotificationsResponse } from "./types";
@@ -58,6 +59,13 @@ function startHaWebRtc(
   };
 
   onState("connecting");
+  video.muted = true;
+  video.defaultMuted = true;
+  video.playsInline = true;
+  video.autoplay = true;
+  video.setAttribute("muted", "");
+  video.setAttribute("playsinline", "");
+  video.setAttribute("webkit-playsinline", "");
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const wsUrl = `${proto}//${location.host}${homeApi(homeId, `/ha/camera/${encodeURIComponent(entityId)}/webrtc`)}`;
   ws = new WebSocket(wsUrl);
@@ -207,6 +215,8 @@ export class CamerasPage implements Page {
   private frozenPosters = new Map<string, { url: string; at: number }>();
   private retryTimers = new Map<string, number>();
   private alertTimers = new Map<string, number>();
+  private visibleTiles = new Set<string>();
+  private tileObserver: IntersectionObserver | null = null;
   private evSource: EventSource | null = null;
   private evSourceHome = "";
   private pendingDeepEvent: number | null = null;
@@ -333,6 +343,9 @@ export class CamerasPage implements Page {
     this.retryTimers.clear();
     this.alertTimers.forEach(clearTimeout);
     this.alertTimers.clear();
+    this.tileObserver?.disconnect();
+    this.tileObserver = null;
+    this.visibleTiles.clear();
     this.stopAllStreams();
     this.closeStudio(true, true);
     this.flow.destroy();
@@ -542,6 +555,10 @@ export class CamerasPage implements Page {
     return this.card(eid)?.querySelector("video") ?? null;
   }
 
+  private isCompactMobile(): boolean {
+    return isIosNative() || window.innerWidth <= 860;
+  }
+
   private setTileState(eid: string, state: TileState): void {
     this.tileStates.set(eid, state);
     const card = this.card(eid);
@@ -552,13 +569,15 @@ export class CamerasPage implements Page {
       const v = card.querySelector<HTMLVideoElement>("video");
       const img = card.querySelector<HTMLImageElement>("img[data-snap]");
       const showVideo = Boolean(v) && (state === "live" || (state === "connecting" && (v?.readyState ?? 0) >= 2)) && !img?.dataset.mjpeg;
-      if (v) v.hidden = !showVideo;
-      if (img) img.hidden = showVideo;
+      // Never set display:none (hidden) on active <video>: iOS WKWebView suspends ManagedMediaSource
+      // & WebRTC hardware decoding when a video element is hidden. Instead cross-fade the poster img above it.
+      card.dataset.video = showVideo ? "1" : "0";
+      if (v) v.hidden = Boolean(img?.dataset.mjpeg);
     }
     if (this.studio?.entityId === eid) this.studio.setState(state);
   }
 
-  private startStream(eid: string): void {
+  private startStream(eid: string, startDelayMs = 0): void {
     if (!this.supportsRtc(eid)) return;
     if (document.hidden) {
       if (eid === this.selectedCam) this.resumeStudio = true;
@@ -570,7 +589,7 @@ export class CamerasPage implements Page {
     this.clearRetry(eid);
     this.setTileState(eid, "connecting");
     const handle = this.isBlinkMse(eid)
-      ? startGo2rtcMse(S.homeId, eid, video, (s) => this.onMseState(eid, s), 0, "hd")
+      ? startGo2rtcMse(S.homeId, eid, video, (s) => this.onMseState(eid, s), startDelayMs, "hd")
       : startHaWebRtc(S.homeId, eid, video, (s) => this.onRtcState(eid, s));
     this.rtcSessions.set(eid, handle);
   }
@@ -595,7 +614,10 @@ export class CamerasPage implements Page {
     const v = s === "live" ? this.videoFor(eid) : null;
     if (v && v.readyState < 2) {
       // Connected is not yet watchable: "Direct" waits for the first picture.
-      v.addEventListener("loadeddata", () => { if (this.rtcSessions.has(eid)) this.setTileState(eid, "live"); }, { once: true });
+      const reveal = () => { if (this.rtcSessions.has(eid)) this.setTileState(eid, "live"); };
+      v.addEventListener("loadeddata", reveal, { once: true });
+      v.addEventListener("playing", reveal, { once: true });
+      void v.play().catch(() => {});
       return this.setTileState(eid, "connecting");
     }
     if (s !== "fallback") return this.setTileState(eid, s);
@@ -646,11 +668,56 @@ export class CamerasPage implements Page {
     } catch { /* frame not readable */ }
   }
 
+  private bindTileObserver(): void {
+    this.tileObserver?.disconnect();
+    this.tileObserver = null;
+    this.visibleTiles.clear();
+    if (!this.isCompactMobile() || typeof IntersectionObserver === "undefined") return;
+    const grid = this.q("grid");
+    if (!grid) return;
+    this.tileObserver = new IntersectionObserver(
+      (entries) => {
+        for (const en of entries) {
+          const eid = (en.target as HTMLElement).dataset.haCam;
+          if (!eid) continue;
+          if (en.isIntersecting) this.visibleTiles.add(eid);
+          else this.visibleTiles.delete(eid);
+        }
+        if (document.hidden || this.selectedCam || this.showEvents || this.slept) return;
+        for (const c of this.haCams()) {
+          const eid = c.entity_id;
+          if (!this.wantsWall(c)) continue;
+          if (this.visibleTiles.has(eid)) {
+            if (!this.rtcSessions.has(eid) && !this.retryTimers.has(eid)) this.startStream(eid);
+          } else if (this.rtcSessions.has(eid)) {
+            // Pause off-screen mobile tiles on their last crisp frame to spare iOS hardware H.264 decoders
+            this.rest(eid);
+          }
+        }
+      },
+      { rootMargin: "140px 0px", threshold: 0.01 },
+    );
+    grid.querySelectorAll<HTMLElement>("[data-ha-cam]").forEach((el) => {
+      this.tileObserver?.observe(el);
+      const r = el.getBoundingClientRect();
+      if (r.bottom > -140 && r.top < window.innerHeight + 140) {
+        if (el.dataset.haCam) this.visibleTiles.add(el.dataset.haCam);
+      }
+    });
+  }
+
   private startWall(): void {
     if (document.hidden || this.selectedCam || this.showEvents || this.slept) return;
     if (this.wakePending && this.haCams().length) this.wakeBatteries();
+    const compact = this.isCompactMobile() && this.tileObserver != null;
+    let blinkDelay = 0;
     for (const c of this.haCams()) {
-      if (this.wantsWall(c) && !this.rtcSessions.has(c.entity_id) && !this.retryTimers.has(c.entity_id)) this.startStream(c.entity_id);
+      const eid = c.entity_id;
+      if (!this.wantsWall(c) || this.rtcSessions.has(eid) || this.retryTimers.has(eid)) continue;
+      if (compact && !this.visibleTiles.has(eid)) continue;
+      const delay = this.isBlinkMse(eid) ? blinkDelay : 0;
+      if (this.isBlinkMse(eid)) blinkDelay += compact ? 220 : 120;
+      this.startStream(eid, delay);
     }
   }
 
@@ -765,8 +832,10 @@ export class CamerasPage implements Page {
     const t = Date.now();
     for (const c of this.haCams()) {
       if (c.supports_webrtc !== false || this.keepsFrozen(c.entity_id)) continue;
-      const img = this.card(c.entity_id)?.querySelector<HTMLImageElement>("img[data-snap]");
-      if (img && !img.hidden && !img.dataset.mjpeg) img.src = `${img.dataset.snap}?t=${t}`;
+      const card = this.card(c.entity_id);
+      if (card?.dataset.video === "1") continue;
+      const img = card?.querySelector<HTMLImageElement>("img[data-snap]");
+      if (img && !img.dataset.mjpeg) img.src = `${img.dataset.snap}?t=${t}`;
     }
   }
 
@@ -862,7 +931,7 @@ export class CamerasPage implements Page {
       <span class="cam-v">
         <span class="cam-none">${ic("cam", 22)}</span>
         <img alt="" data-snap="${esc(url)}" src="${esc(src)}" onerror="this.dataset.broken='1'" onload="delete this.dataset.broken" />
-        ${this.supportsRtc(eid) ? `<video muted playsinline autoplay hidden></video>` : ""}
+        ${this.supportsRtc(eid) ? `<video muted playsinline webkit-playsinline autoplay></video>` : ""}
       </span>
       <span class="cam-cap">
         <b>${esc(camName(c.name))}</b>
@@ -894,6 +963,7 @@ export class CamerasPage implements Page {
         ? tiles.join("")
         : `<div class="zone empty-big">${ic("cam", 20)}<span>${hub?.configured && !hub.reachable ? "Caméras injoignables pour le moment" : "Aucune caméra"}</span></div>`;
       this.applyEventPosters();
+      this.bindTileObserver();
     }
     // Home Assistant out of reach for a moment is no reason to leave the camera being watched.
     if (this.selectedCam && !this.cam(this.selectedCam) && !(hub?.configured && !hub.reachable)) this.closeStudio();
@@ -1036,6 +1106,7 @@ export class CamerasPage implements Page {
         const old = cardV.querySelector("video");
         if (old && old !== video) old.replaceWith(video);
         else if (!old) cardV.append(video);
+        if (this.rtcSessions.has(eid)) void video.play().catch(() => {});
       }
       this.studio.destroy();
       this.studio = null;

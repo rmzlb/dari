@@ -22,7 +22,9 @@ const CODECS = [
   "avc1.64001E", // H.264 High 3.0
   "avc1.4D0029", // H.264 Main 4.1
   "avc1.4D401F", // H.264 Main 3.1 (Blink 720p)
+  "avc1.4D001F", // H.264 Main 3.1 (constrained=0)
   "avc1.4D401E", // H.264 Main 3.0 (480p SD)
+  "avc1.4D001E", // H.264 Main 3.0 (constrained=0)
   "avc1.42E01F", // H.264 Constrained Baseline 3.1
   "avc1.42E01E", // H.264 Constrained Baseline 3.0
   "avc1.420029",
@@ -71,8 +73,26 @@ export function startGo2rtcMse(
   let queue: Uint8Array[] = [];
   let queuedBytes = 0;
   let lastDataAt = 0;
+  let unbindVideoEvents: (() => void) | null = null;
+
+  const markLiveIfReady = () => {
+    if (closed) return;
+    if (video.paused && sb && sb.buffered.length > 0) {
+      try {
+        const end = sb.buffered.end(sb.buffered.length - 1);
+        if (video.currentTime < sb.buffered.start(0)) video.currentTime = Math.max(sb.buffered.start(0), end - 0.25);
+      } catch { /* noop */ }
+      void video.play().catch(() => { /* autoplay guard */ });
+    }
+    if (video.videoWidth > 0 && video.readyState >= 2) {
+      everPlayed = true;
+      retryCount = 0;
+      onState("live");
+    }
+  };
 
   const cleanupConn = (releaseVideo: boolean) => {
+    if (unbindVideoEvents) { unbindVideoEvents(); unbindVideoEvents = null; }
     if (chaseTimer != null) { window.clearInterval(chaseTimer); chaseTimer = null; }
     if (ws) {
       ws.onopen = null;
@@ -167,9 +187,26 @@ export function startGo2rtcMse(
 
     const nextMs = new msInfo.ctor();
     ms = nextMs;
+    video.muted = true;
+    video.defaultMuted = true;
+    video.playsInline = true;
+    video.autoplay = true;
+    video.setAttribute("muted", "");
+    video.setAttribute("playsinline", "");
+    video.setAttribute("webkit-playsinline", "");
     if (msInfo.managed) {
       (video as HTMLVideoElement & { disableRemotePlayback?: boolean }).disableRemotePlayback = true;
+      video.setAttribute("disableremoteplayback", "");
     }
+    const onVideoReady = () => markLiveIfReady();
+    video.addEventListener("loadeddata", onVideoReady);
+    video.addEventListener("canplay", onVideoReady);
+    video.addEventListener("playing", onVideoReady);
+    unbindVideoEvents = () => {
+      video.removeEventListener("loadeddata", onVideoReady);
+      video.removeEventListener("canplay", onVideoReady);
+      video.removeEventListener("playing", onVideoReady);
+    };
     const prevUrl = objUrl;
     objUrl = URL.createObjectURL(nextMs);
 
@@ -211,18 +248,7 @@ export function startGo2rtcMse(
               sb.mode = "segments";
               sb.addEventListener("updateend", () => {
                 if (closed) return;
-                if (video.paused && sb && sb.buffered.length > 0) {
-                  try {
-                    const end = sb.buffered.end(sb.buffered.length - 1);
-                    if (video.currentTime < sb.buffered.start(0)) video.currentTime = Math.max(sb.buffered.start(0), end - 0.3);
-                  } catch { /* noop */ }
-                  void video.play().catch(() => { /* autoplay guard */ });
-                }
-                if (video.videoWidth > 0 && video.readyState >= 2) {
-                  everPlayed = true;
-                  retryCount = 0;
-                  onState("live");
-                }
+                markLiveIfReady();
                 pump();
               });
               pump();
@@ -293,8 +319,6 @@ export function startGo2rtcMse(
 
     nextMs.addEventListener("sourceopen", onSourceOpen, { once: true });
     video.src = objUrl;
-    video.muted = true;
-    video.playsInline = true;
     void video.play().catch(() => { /* autoplay guard */ });
   };
 

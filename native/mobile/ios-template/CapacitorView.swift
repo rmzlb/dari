@@ -549,6 +549,13 @@ final class DariBridgeViewController: CAPBridgeViewController, WKScriptMessageHa
         return .lightContent
     }
 
+    override func webViewConfiguration(for instanceConfiguration: InstanceConfiguration) -> WKWebViewConfiguration {
+        let cfg = super.webViewConfiguration(for: instanceConfiguration)
+        cfg.allowsInlineMediaPlayback = true
+        cfg.mediaTypesRequiringUserActionForPlayback = []
+        return cfg
+    }
+
     /// Dynamically binds Capacitor 9 to the user's selected self-hosted server URL.
     override func instanceDescriptor() -> InstanceDescriptor {
         let descriptor = super.instanceDescriptor()

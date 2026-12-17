@@ -2333,6 +2333,15 @@ impl Db {
         Ok(())
     }
 
+    pub fn update_push_device_env(&self, token: &str, apns_env: &str) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE push_devices SET apns_env = ?1, updated_at = ?2 WHERE token = ?3",
+            params![apns_env, Utc::now().timestamp(), token],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_push_device_for_user(&self, token: &str, user_email: &str) -> rusqlite::Result<()> {
         let c = self.conn.lock().unwrap();
         c.execute(

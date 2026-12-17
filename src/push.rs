@@ -102,6 +102,8 @@ pub struct PushSendReport {
     pub failed: usize,
     pub stale_removed: usize,
     pub errors: Vec<String>,
+    #[serde(skip)]
+    pub env_fixes: Vec<(String, String)>,
 }
 
 struct CachedJwt {
@@ -166,6 +168,7 @@ impl PushClient {
             failed: 0,
             stale_removed: 0,
             errors: Vec::new(),
+            env_fixes: Vec::new(),
         };
         let mut stale = Vec::new();
         if devices.is_empty() {
@@ -271,6 +274,41 @@ impl PushClient {
                         .ok()
                         .map(|e| e.reason)
                         .unwrap_or(body);
+
+                    // Auto-fallback between sandbox & production on BadDeviceToken (e.g. dev-signed Release builds).
+                    if st == 400 && (reason == "BadDeviceToken" || reason == "DeviceTokenNotForTopic") {
+                        let (alt_env, alt_host) = if dev.apns_env == "sandbox" {
+                            ("production", APNS_PROD_HOST)
+                        } else {
+                            ("sandbox", APNS_SANDBOX_HOST)
+                        };
+                        let alt_url = format!("{alt_host}/3/device/{}", dev.token);
+                        if let Ok(r2) = self
+                            .http
+                            .post(&alt_url)
+                            .header("authorization", format!("bearer {jwt}"))
+                            .header("apns-topic", &cfg.bundle_id)
+                            .header("apns-push-type", "alert")
+                            .header("apns-priority", "10")
+                            .header("apns-collapse-id", clamp_str(&collapse_id, 64))
+                            .json(&payload)
+                            .send()
+                            .await
+                        {
+                            if r2.status().is_success() {
+                                report.sent += 1;
+                                report.env_fixes.push((dev.token.clone(), alt_env.to_string()));
+                                info!(
+                                    "APNs auto-switched env {} -> {} for device {}",
+                                    dev.apns_env,
+                                    alt_env,
+                                    &dev.token[..dev.token.len().min(10)]
+                                );
+                                continue;
+                            }
+                        }
+                    }
+
                     report.failed += 1;
                     warn!("APNs rejected ({st}) for env={}: {reason}", dev.apns_env);
                     if st == 410 || reason == "Unregistered" || reason == "BadDeviceToken" {

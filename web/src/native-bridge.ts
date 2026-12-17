@@ -156,11 +156,34 @@ export function initNativeBridge(onDeepLink: (homeId: string | null, hash: strin
   });
 
   if (isIosNative()) {
-    void getIosPermission().then((perm) => {
-      if (perm === "granted") void syncIosPushRegistration(false);
+    const ensureRegistered = () => {
+      void syncIosPushRegistration(false).then((ok) => {
+        if (!ok) {
+          window.setTimeout(() => { void syncIosPushRegistration(false); }, 1400);
+          window.setTimeout(() => { void syncIosPushRegistration(false); }, 4000);
+        }
+      });
+    };
+    void getIosPermission().then(async (perm) => {
+      if (perm === "granted") {
+        ensureRegistered();
+      } else if (perm === "prompt") {
+        // Automatically prompt once on authenticated launch inside the native iOS app
+        // so background APNs push alerts work immediately without hunting in settings.
+        let asked = false;
+        try { asked = sessionStorage.getItem("dari:ios-push-asked") === "1"; } catch { /* noop */ }
+        if (!asked) {
+          try { sessionStorage.setItem("dari:ios-push-asked", "1"); } catch { /* noop */ }
+          const next = await requestIosPermission();
+          if (next === "granted") ensureRegistered();
+        }
+      }
     });
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) void syncIosPushRegistration(false);
+      if (!document.hidden) ensureRegistered();
+    });
+    window.addEventListener("focus", () => {
+      if (!lastRegisteredToken) ensureRegistered();
     });
   }
 }

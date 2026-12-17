@@ -195,6 +195,9 @@ struct NativeSettingsSheet: View {
             testResult = "Autorisez les notifications dans Réglages iOS."
             return
         }
+        await MainActor.run {
+            UIApplication.shared.registerForRemoteNotifications()
+        }
         let content = UNMutableNotificationContent()
         content.title = "Dari · Alerte caméra"
         content.subtitle = "Façade · IA locale"

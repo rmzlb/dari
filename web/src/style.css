@@ -481,8 +481,12 @@ details.zone > :not(summary) { padding: 0 16px 16px; }
 .cam { position: relative; display: block; overflow: hidden; border-radius: 14px; border: 1px solid var(--zline); background: #000; color: #fff; transition: border-color .2s, box-shadow .2s; }
 .cam:hover { border-color: var(--ink4); }
 .cam.is-alert { border-color: var(--alert); box-shadow: 0 0 0 2px color-mix(in srgb, var(--alert) 50%, transparent); }
-.cam-v { position: relative; display: block; aspect-ratio: 16 / 9; }
+.cam-v { position: relative; display: block; aspect-ratio: 16 / 9; background: #000; }
 .cam-v img, .cam-v video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }
+.cam-v video { z-index: 1; transform: translateZ(0); }
+.cam-v img { z-index: 2; transition: opacity .22s ease; }
+.cam[data-video="1"] .cam-v img { opacity: 0; pointer-events: none; }
+.cam-v img[data-mjpeg] { z-index: 3; opacity: 1 !important; }
 .cam-v img[data-broken] { visibility: hidden; }
 .cam-none { position: absolute; inset: 0; display: grid; place-items: center; color: var(--ink4); }
 .cam[data-state="offline"] .cam-v { opacity: .4; filter: grayscale(1); }

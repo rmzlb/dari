@@ -3258,7 +3258,10 @@ async fn dispatch_push_for_notification(st: &Arc<AppState>, home_id: &str, nid: 
         entity_id: notif.entity_id,
         has_image: notif.has_image,
     };
-    let (_rep, stale) = st.push_client.send_alert(&apns_cfg, &sec.push_media_secret, &devices, &alert).await;
+    let (rep, stale) = st.push_client.send_alert(&apns_cfg, &sec.push_media_secret, &devices, &alert).await;
+    for (tok, env) in rep.env_fixes {
+        let _ = st.db.update_push_device_env(&tok, &env);
+    }
     for tok in stale {
         let _ = st.db.delete_push_device(&tok);
     }
@@ -3432,6 +3435,9 @@ async fn api_push_test(
         has_image: sample_nid > 0,
     };
     let (rep, stale) = st.push_client.send_alert(&apns_cfg, &sec.push_media_secret, &devices, &alert).await;
+    for (tok, env) in &rep.env_fixes {
+        let _ = st.db.update_push_device_env(tok, env);
+    }
     for tok in stale {
         let _ = st.db.delete_push_device(&tok);
     }
