@@ -466,7 +466,10 @@ export class CamerasPage implements Page {
       if (r.eventId != null) {
         const idx = this.lbFiltered.findIndex((x) => x.id === r.eventId);
         if (idx !== -1) this.openLightbox(idx);
-        else this.pendingDeepEvent = r.eventId;
+        else {
+          this.pendingDeepEvent = r.eventId;
+          void this.loadEvents();
+        }
       } else if (dlg?.open) {
         dlg.close();
       }
@@ -477,11 +480,14 @@ export class CamerasPage implements Page {
       this.pendingRouteSlug = r.slug;
       this.pendingRouteTab = r.tab;
       this.pendingDeepEvent = r.eventId;
+      void loadHa();
+      if (r.eventId != null) void this.loadEvents();
       return;
     }
     const dlg = this.q<HTMLDialogElement>("ev-lb");
     if (dlg?.open) dlg.close();
     this.openStudio(eid, { tab: r.tab, eventId: r.eventId, skipUrl: true });
+    if (r.eventId != null && !this.evItems.some((x) => x.id === r.eventId)) void this.loadEvents();
   }
 
   /* ── Data ───────────────────────────────────────────────────────── */

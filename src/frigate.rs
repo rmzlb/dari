@@ -718,36 +718,14 @@ pub async fn capture_wake_media<FImg, FVid>(
         _ => Vec::new(),
     };
 
-    // Step 1: wait for Frigate to actively receive NEW frames (`camera_fps > 0.2`) AND raw `latest.jpg` bytes
-    // to differ from `prev_jpg` (raw-to-raw comparison prevents `?timestamp=1` from matching stale night frames!).
+    // Step 1: wait for raw `latest.jpg` bytes to differ from `prev_jpg`.
+    // Note: do NOT gate on `/api/stats` `camera_fps > 0.2` — Frigate 0.18 reports rolling fps lazily (often 0.0
+    // for 20+s on WebRTC battery cameras like Google Nest even while fresh 150 KB live frames are already arriving!).
+    // Comparing raw-to-raw bytes without `?timestamp=1` guarantees 100% that a genuine new live frame arrived.
     let mut got_live = false;
     let mut on_img_opt = Some(on_image);
-    let mut stream_active = false;
-    for _ in 0..42 {
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        if !stream_active {
-            if let Ok(sr) = http
-                .get(format!("{base}/api/stats"))
-                .timeout(Duration::from_secs(3))
-                .send()
-                .await
-            {
-                if let Ok(sv) = sr.json::<serde_json::Value>().await {
-                    let fps = sv
-                        .get("cameras")
-                        .and_then(|c| c.get(&camera))
-                        .and_then(|c| c.get("camera_fps"))
-                        .and_then(|x| x.as_f64())
-                        .unwrap_or(0.0);
-                    if fps > 0.2 {
-                        stream_active = true;
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                    } else {
-                        continue;
-                    }
-                }
-            }
-        }
+    for _ in 0..38 {
+        tokio::time::sleep(Duration::from_millis(800)).await;
         if let Ok(resp) = http
             .get(format!("{base}/api/{camera}/latest.jpg"))
             .timeout(Duration::from_secs(5))
@@ -762,8 +740,10 @@ pub async fn capture_wake_media<FImg, FVid>(
                     {
                         got_live = true;
                         if need_image {
+                            // Give WebRTC 1.5s to ramp from the initial low-res keyframe to crisp HD.
+                            tokio::time::sleep(Duration::from_millis(1500)).await;
                             let final_bytes = match http
-                                .get(format!("{base}/api/{camera}/latest.jpg?bbox=1&timestamp=1"))
+                                .get(format!("{base}/api/{camera}/latest.jpg"))
                                 .timeout(Duration::from_secs(5))
                                 .send()
                                 .await
@@ -792,7 +772,7 @@ pub async fn capture_wake_media<FImg, FVid>(
         }
     }
     if !got_live {
-        warn!("Frigate wake media: no fresh frame arrived for {camera} within 24s");
+        warn!("Frigate wake media: no fresh frame arrived for {camera} within 30s");
         return;
     }
 
@@ -1338,13 +1318,22 @@ pub async fn classify_snapshot_yolox(
     classify_snapshot_yolox_ext(http, jpg, min_score, true).await
 }
 
+pub async fn classify_snapshot_yolox_groups(
+    http: &reqwest::Client,
+    jpg: &[u8],
+    min_score: f64,
+    groups: Option<&str>,
+) -> Option<YoloxResult> {
+    classify_snapshot_yolox_full(http, jpg, min_score, None, false, true, groups).await
+}
+
 pub async fn classify_snapshot_yolox_ext(
     http: &reqwest::Client,
     jpg: &[u8],
     min_score: f64,
     annotate: bool,
 ) -> Option<YoloxResult> {
-    classify_snapshot_yolox_motion(http, jpg, min_score, None, false, annotate).await
+    classify_snapshot_yolox_full(http, jpg, min_score, None, false, annotate, None).await
 }
 
 /// Run two-stage motion-gated YOLOX-s detection (`~1.5 ms` skip on static scenes!).
@@ -1356,6 +1345,18 @@ pub async fn classify_snapshot_yolox_motion(
     motion_gate: bool,
     annotate: bool,
 ) -> Option<YoloxResult> {
+    classify_snapshot_yolox_full(http, jpg, min_score, cam_id, motion_gate, annotate, None).await
+}
+
+async fn classify_snapshot_yolox_full(
+    http: &reqwest::Client,
+    jpg: &[u8],
+    min_score: f64,
+    cam_id: Option<&str>,
+    motion_gate: bool,
+    annotate: bool,
+    groups: Option<&str>,
+) -> Option<YoloxResult> {
     if jpg.len() < 4096 || !jpg.starts_with(&[0xFF, 0xD8]) {
         return None;
     }
@@ -1364,6 +1365,11 @@ pub async fn classify_snapshot_yolox_motion(
     } else {
         format!("{}/detect?annotate=0&min={:.2}", yolox_base_url(), min_score.clamp(0.2, 0.95))
     };
+    if let Some(gs) = groups {
+        if !gs.is_empty() {
+            url.push_str(&format!("&groups={gs}"));
+        }
+    }
     if let Some(cid) = cam_id {
         let safe: String = cid
             .chars()
@@ -1488,15 +1494,29 @@ pub async fn track_clip_yolox(
     mp4_path: &std::path::Path,
     min_score: f64,
 ) -> Option<serde_json::Value> {
+    track_clip_yolox_groups(http, mp4_path, min_score, None).await
+}
+
+pub async fn track_clip_yolox_groups(
+    http: &reqwest::Client,
+    mp4_path: &std::path::Path,
+    min_score: f64,
+    groups: Option<&str>,
+) -> Option<serde_json::Value> {
     let bytes = tokio::fs::read(mp4_path).await.ok()?;
     if bytes.len() < 8192 || bytes.len() > 26_000_000 {
         return None;
     }
-    let url = format!(
+    let mut url = format!(
         "{}/track-video?min={:.2}&max_frames=22",
         yolox_base_url(),
         min_score.clamp(0.25, 0.9)
     );
+    if let Some(gs) = groups {
+        if !gs.is_empty() {
+            url.push_str(&format!("&groups={gs}"));
+        }
+    }
     let resp = http
         .post(&url)
         .header(reqwest::header::CONTENT_TYPE, "video/mp4")

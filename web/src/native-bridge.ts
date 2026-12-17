@@ -22,6 +22,7 @@ declare global {
     __DARI_IOS__?: DariIosBridge;
     __DARI_NATIVE_AUTH__?: string;
     __DARI_OPEN_URL__?: (payload: { url?: string; homeId?: string }) => void;
+    __DARI_EARLY_DL__?: { url?: string; homeId?: string } | null;
   }
 }
 
@@ -144,12 +145,20 @@ export function initNativeBridge(onDeepLink: (homeId: string | null, hash: strin
     document.documentElement.classList.add("is-ios-native");
   }
 
-  window.__DARI_OPEN_URL__ = (payload) => {
-    const rawUrl = (payload?.url || "").trim();
+  const dispatchDeepLink = (payload: { url?: string; homeId?: string } | null | undefined) => {
+    if (!payload) return;
+    const rawUrl = (payload.url || "").trim();
     const hashIdx = rawUrl.indexOf("#");
     const hash = hashIdx >= 0 ? rawUrl.slice(hashIdx) : rawUrl.startsWith("#") ? rawUrl : "#notifs";
-    onDeepLink(payload?.homeId || null, hash);
+    onDeepLink(payload.homeId || null, hash);
   };
+
+  const early = window.__DARI_EARLY_DL__;
+  window.__DARI_EARLY_DL__ = null;
+  window.__DARI_OPEN_URL__ = dispatchDeepLink;
+  if (early) {
+    queueMicrotask(() => dispatchDeepLink(early));
+  }
 
   window.addEventListener("dari:apns-token", () => {
     void syncIosPushRegistration(true);
@@ -179,10 +188,17 @@ export function initNativeBridge(onDeepLink: (homeId: string | null, hash: strin
         }
       }
     });
+    // Flush any queued Push tap deep-link both right after boot AND every time the app
+    // returns to foreground (in the installed iOS app, getPermission() triggers flushPendingDeepLink()).
+    window.setTimeout(() => { void getIosPermission(); }, 350);
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) ensureRegistered();
+      if (!document.hidden) {
+        void getIosPermission();
+        ensureRegistered();
+      }
     });
     window.addEventListener("focus", () => {
+      void getIosPermission();
       if (!lastRegisteredToken) ensureRegistered();
     });
   }

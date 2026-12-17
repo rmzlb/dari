@@ -86,6 +86,8 @@ public struct CapacitorView: View {
         .onChange(of: scenePhase) { phase in
             if phase == .background {
                 store.lockIfEnabled()
+            } else if phase == .active {
+                DariPushStore.shared.activeViewController?.flushPendingDeepLink()
             }
         }
     }
@@ -329,6 +331,19 @@ final class DariPushStore {
         DispatchQueue.main.async {
             vc?.flushPendingDeepLink()
         }
+    }
+
+    func peekPendingDeepLink() -> (url: String?, homeId: String?)? {
+        lock.lock(); defer { lock.unlock() }
+        guard _pendingUrl != nil || _pendingHomeId != nil else { return nil }
+        return (_pendingUrl, _pendingHomeId)
+    }
+
+    func clearPendingDeepLink() {
+        lock.lock()
+        _pendingUrl = nil
+        _pendingHomeId = nil
+        lock.unlock()
     }
 
     func takePendingDeepLink() -> (url: String?, homeId: String?)? {
@@ -623,6 +638,10 @@ final class DariBridgeViewController: CAPBridgeViewController, WKScriptMessageHa
                 }
                 if !loading {
                     self?.inspectLoadedAuthPage(view)
+                    self?.flushPendingDeepLink()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                        self?.flushPendingDeepLink()
+                    }
                 }
             }
         }
@@ -920,11 +939,12 @@ final class DariBridgeViewController: CAPBridgeViewController, WKScriptMessageHa
 
     func flushPendingDeepLink() {
         guard let webView = webView,
+              !webView.isLoading,
               let curHost = webView.url?.host?.lowercased(),
               !allowedHost.isEmpty,
               curHost == allowedHost
         else { return }
-        guard let item = DariPushStore.shared.takePendingDeepLink() else { return }
+        guard let item = DariPushStore.shared.peekPendingDeepLink() else { return }
         let safeUrl = sanitizeDeepLink(item.url)
         var obj: [String: String] = ["url": safeUrl]
         if let hid = item.homeId, !hid.isEmpty {
@@ -938,13 +958,20 @@ final class DariBridgeViewController: CAPBridgeViewController, WKScriptMessageHa
           var p = \(json);
           if (typeof window.__DARI_OPEN_URL__ === 'function') {
             window.__DARI_OPEN_URL__(p);
-          } else if (p.url) {
-            var idx = p.url.indexOf('#');
-            location.hash = idx >= 0 ? p.url.slice(idx) : '#notifs';
+            return 'handled';
           }
+          return 'wait';
         })();
         """
-        webView.evaluateJavaScript(script, completionHandler: nil)
+        webView.evaluateJavaScript(script) { [weak self] result, _ in
+            if (result as? String) == "handled" {
+                DariPushStore.shared.clearPendingDeepLink()
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    self?.flushPendingDeepLink()
+                }
+            }
+        }
     }
 
     private func sanitizeDeepLink(_ raw: String?) -> String {

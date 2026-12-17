@@ -209,7 +209,7 @@ def draw_green_reticle(canvas, bx1, by1, bx2, by2, text, orig_w, orig_h):
     )
 
 
-def run_detect(jpg_bytes, min_score=0.40, annotate=True, cam_id="", motion_gate=False):
+def run_detect(jpg_bytes, min_score=0.40, annotate=True, cam_id="", motion_gate=False, allowed_groups=None):
     t0 = time.monotonic()
     arr = np.frombuffer(jpg_bytes, dtype=np.uint8)
     img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
@@ -260,6 +260,8 @@ def run_detect(jpg_bytes, min_score=0.40, annotate=True, cam_id="", motion_gate=
             if cid not in COCO_TARGETS:
                 continue
             label, label_fr, group = COCO_TARGETS[cid]
+            if allowed_groups is not None and group not in allowed_groups:
+                continue
             sc = float(scores[idx])
             bx1 = max(0, min(orig_w - 1, int(round(x1[idx]))))
             by1 = max(0, min(orig_h - 1, int(round(y1[idx]))))
@@ -382,7 +384,7 @@ def run_annotate(jpg_bytes, boxes):
     return enc.tobytes() if ok else None
 
 
-def infer_bgr_direct(img, min_score=0.42):
+def infer_bgr_direct(img, min_score=0.42, allowed_groups=None):
     orig_h, orig_w = img.shape[:2]
     padded, ratio = letterbox(img, INPUT_SIZE)
     blob = padded.transpose(2, 0, 1)[None].astype(np.float32)
@@ -412,6 +414,8 @@ def infer_bgr_direct(img, min_score=0.42):
         if cid not in COCO_TARGETS:
             continue
         _, label_fr, group = COCO_TARGETS[cid]
+        if allowed_groups is not None and group not in allowed_groups:
+            continue
         bx1 = max(0, min(orig_w - 1, int(round(x1[idx]))))
         by1 = max(0, min(orig_h - 1, int(round(y1[idx]))))
         bx2 = max(0, min(orig_w - 1, int(round(x1[idx] + bw[idx]))))
@@ -443,7 +447,7 @@ def _box_iou_norm(a, b):
     return inter / ua
 
 
-def run_track_video(mp4_bytes, min_score=0.42, max_frames=22):
+def run_track_video(mp4_bytes, min_score=0.42, max_frames=22, allowed_groups=None):
     """Sample frames across an MP4 clip and produce a compact timed YOLOX tracking timeline.
     Keeps all people & animals, and filters out completely stationary parked vehicles."""
     t0 = time.monotonic()
@@ -472,7 +476,7 @@ def run_track_video(mp4_bytes, min_score=0.42, max_frames=22):
                 break
             if frame_idx % step == 0:
                 ts = round(frame_idx / fps, 2)
-                dets = infer_bgr_direct(frame, min_score=min_score)
+                dets = infer_bgr_direct(frame, min_score=min_score, allowed_groups=allowed_groups)
                 raw_tracks.append({"t": ts, "boxes": dets[:8]})
                 sampled += 1
             frame_idx += 1
@@ -515,6 +519,14 @@ def run_track_video(mp4_bytes, min_score=0.42, max_frames=22):
             os.remove(tmp_path)
         except OSError:
             pass
+
+
+def _parse_groups(qs):
+    raw = (qs.get("groups", [""])[0] or "").strip().lower()
+    if not raw:
+        return None
+    allowed = {g.strip() for g in raw.split(",") if g.strip()}
+    return allowed or None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -567,7 +579,8 @@ class Handler(BaseHTTPRequestHandler):
                     max_frames = max(4, min(40, int(qs["max_frames"][0])))
                 except Exception:
                     pass
-            res = run_track_video(raw, min_score=min_score, max_frames=max_frames)
+            allowed_groups = _parse_groups(qs)
+            res = run_track_video(raw, min_score=min_score, max_frames=max_frames, allowed_groups=allowed_groups)
             body = json.dumps(res, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -613,7 +626,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-        res = run_detect(raw, min_score=min_score, annotate=annotate or want_jpg, cam_id=cam_id, motion_gate=motion_gate)
+        allowed_groups = _parse_groups(qs)
+        res = run_detect(raw, min_score=min_score, annotate=annotate or want_jpg, cam_id=cam_id, motion_gate=motion_gate, allowed_groups=allowed_groups)
         if want_jpg and res.get("annotated_jpg_b64"):
             jpg_out = base64.b64decode(res.pop("annotated_jpg_b64"))
             meta = json.dumps(res, ensure_ascii=True)

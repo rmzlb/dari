@@ -161,12 +161,17 @@ async function start(): Promise<void> {
   window.addEventListener("hashchange", route);
   window.addEventListener("popstate", route);
   initNativeBridge((homeId, hash) => {
-    if (homeId && homeId !== S.homeId) switchHome(homeId);
-    if (hash) {
-      location.hash = hash.startsWith("#") ? hash : `#${hash}`;
-      initPullToRefresh(refreshAll);
-  route();
+    const targetHash = hash ? (hash.startsWith("#") ? hash : `#${hash}`) : "";
+    if (targetHash && location.hash !== targetHash) {
+      location.hash = targetHash;
     }
+    if (homeId && homeId !== S.homeId) {
+      // Update section BEFORE switching home so the home subscriber never remounts "#energy" first.
+      const want = targetHash.slice(1).split("?")[0].split("/")[0] as Section;
+      if (SECTIONS.includes(want)) S.section = want;
+      switchHome(homeId);
+    }
+    if (targetHash) route();
   });
   initPullToRefresh(refreshAll);
   route();

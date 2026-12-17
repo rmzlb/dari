@@ -505,8 +505,15 @@ async fn main() {
                                         else { "motion" };
                                     let st_i = st_img.clone();
                                     let jp_str = jpg_dest.to_string_lossy().to_string();
+                                    let jp_path_i = jpg_dest.clone();
+                                    let home_i = home_dir.clone();
+                                    let cam_i = cam_eid.clone();
                                     let st_v = st_img.clone();
                                     let mp_str = mp4_dest.to_string_lossy().to_string();
+                                    let mp_path_v = mp4_dest.clone();
+                                    let jp_path_v = jpg_dest.clone();
+                                    let home_v = home_dir.clone();
+                                    let cam_v = cam_eid.clone();
                                     frigate::capture_wake_media(
                                         st_img.http.clone(),
                                         fname,
@@ -517,12 +524,49 @@ async fn main() {
                                         mp4_dest,
                                         move || {
                                             let _ = st_i.db.set_notification_image(nid, &jp_str);
+                                            emit_cam_event(&st_i, &home_i, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_i, "has_image": true }));
                                             info!("Archived Frigate wake snapshot #{nid} -> {jp_str}");
+                                            // Annotate Nest/Frigate wake snapshot asynchronously with YOLOX-s emerald boxes
+                                            let st_ann = st_i.clone();
+                                            let jp_ann = jp_path_i.clone();
+                                            let h_ann = home_i.clone();
+                                            let c_ann = cam_i.clone();
+                                            tokio::spawn(async move {
+                                                if let Ok(raw) = tokio::fs::read(&jp_ann).await {
+                                                    if let Some(yres) = frigate::classify_snapshot_yolox(&st_ann.http, &raw, 0.42).await {
+                                                        if let Some(ann) = yres.annotated_jpg {
+                                                            let _ = tokio::fs::write(&jp_ann, &ann).await;
+                                                            if !yres.detections.is_empty() {
+                                                                let meta_s = frigate::build_notif_meta(&yres.detections, yres.frame_motion_pct, None, None);
+                                                                let _ = st_ann.db.set_notification_meta(nid, &meta_s);
+                                                            }
+                                                            emit_cam_event(&st_ann, &h_ann, serde_json::json!({ "kind": "media", "id": nid, "entity_id": c_ann, "has_image": true }));
+                                                        }
+                                                    }
+                                                }
+                                            });
                                         },
                                         move || {
                                             let _ = st_v.db.set_notification_video(nid, &mp_str);
-                                            emit_cam_event(&st_v, &home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_video": true }));
+                                            emit_cam_event(&st_v, &home_v, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_v, "has_video": true }));
                                             info!("Archived Frigate wake video #{nid} -> {mp_str}");
+                                            // Also generate 60fps YOLOX video tracking overlay + rebuild thumbnail if missing
+                                            let st_t = st_v.clone();
+                                            let mp_t = mp_path_v.clone();
+                                            let jp_t = jp_path_v.clone();
+                                            let h_t = home_v.clone();
+                                            let c_t = cam_v.clone();
+                                            tokio::spawn(async move {
+                                                if clip::is_flat_or_missing(&jp_t).await && clip::thumbnail_from_clip(&mp_t, &jp_t).await {
+                                                    let _ = st_t.db.set_notification_image(nid, &jp_t.to_string_lossy());
+                                                    emit_cam_event(&st_t, &h_t, serde_json::json!({ "kind": "media", "id": nid, "entity_id": c_t, "has_image": true }));
+                                                }
+                                                if let Some(tracks) = frigate::track_clip_yolox(&st_t.http, &mp_t, 0.42).await {
+                                                    let _ = st_t.db.merge_notification_tracks(nid, &tracks);
+                                                    emit_cam_event(&st_t, &h_t, serde_json::json!({ "kind": "media", "id": nid, "entity_id": c_t, "has_video": true }));
+                                                    info!("Attached YOLOX video tracks to Frigate/Nest clip #{nid}");
+                                                }
+                                            });
                                         },
                                     ).await;
                                 } else if !is_nest_ev && cam_eid.starts_with("camera.") {
@@ -3351,12 +3395,13 @@ async fn analyze_blink_clip_and_upgrade(
         (prio, (d.score * 1000.0) as i32)
     };
 
+    let allowed_groups = if keep_doorbell_title { Some("person,animal") } else { None };
     let mut best_yres: Option<frigate::YoloxResult> = None;
     let mut best_rank: (u8, i32) = (0, 0);
     let mut best_raw: Option<Vec<u8>> = None;
 
     for frame in &frames {
-        if let Some(yres) = frigate::classify_snapshot_yolox(&st.http, frame, 0.42).await {
+        if let Some(yres) = frigate::classify_snapshot_yolox_groups(&st.http, frame, 0.42, allowed_groups).await {
             if let Some(top) = yres.detections.iter().max_by_key(|d| rank_det(d)) {
                 let r = rank_det(top);
                 if r > best_rank {
@@ -3413,7 +3458,7 @@ async fn analyze_blink_clip_and_upgrade(
     }
 
     // Generate timed YOLOX tracking overlay for smooth 60fps person/animal boxes during video replay
-    if let Some(tracks) = frigate::track_clip_yolox(&st.http, mp4_dest, 0.42).await {
+    if let Some(tracks) = frigate::track_clip_yolox_groups(&st.http, mp4_dest, 0.42, allowed_groups).await {
         let _ = st.db.merge_notification_tracks(nid, &tracks);
         emit_cam_event(st, home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_video": true }));
         info!("Attached YOLOX video tracks to Blink clip #{nid}");

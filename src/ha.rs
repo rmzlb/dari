@@ -2585,7 +2585,11 @@ pub async fn run_event_listener(
                 let zones: Vec<String> = data
                     .get("zones")
                     .and_then(|z| z.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.trim()).filter(|s| !s.is_empty()).map(String::from))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let detail = if zones.is_empty() {
                     format!("{cam_name} · détection IA")

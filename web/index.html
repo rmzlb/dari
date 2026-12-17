@@ -15,6 +15,16 @@
 </head>
 <body>
   <div id="app"></div>
+  <script>
+    window.__DARI_EARLY_DL__ = null;
+    window.__DARI_OPEN_URL__ = function(p) {
+      window.__DARI_EARLY_DL__ = p || null;
+      if (p && p.url) {
+        var idx = String(p.url).indexOf("#");
+        if (idx >= 0) location.hash = String(p.url).slice(idx);
+      }
+    };
+  </script>
   <script type="module" src="/src/main.ts"></script>
 </body>
 </html>
