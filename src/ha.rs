@@ -2316,6 +2316,44 @@ pub async fn fetch_camera_snapshot_bytes(
     }
 }
 
+/// Fetch a Blink Sync Module 2 USB clip created at or after `since_ts` (Unix seconds),
+/// triggering a throttled manifest refresh inside `dari_blink_live` so <1s FCM alerts
+/// attach their REAL video + frame within ~20s instead of waiting for HA's 180s poll.
+pub async fn save_blink_video_since(
+    client: &reqwest::Client,
+    ha_url: &str,
+    ha_token: &str,
+    entity_id: &str,
+    since_ts: i64,
+    dest_mp4: &std::path::Path,
+) -> bool {
+    let base = clean_base(ha_url);
+    let tok = ha_token.trim();
+    if let Ok(resp) = client
+        .get(format!("{base}/api/dari_blink_live/{entity_id}.usb.mp4?refresh=1&since={since_ts}"))
+        .bearer_auth(tok)
+        .timeout(Duration::from_secs(35))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(bytes) = resp.bytes().await {
+                let is_mp4 = bytes.len() >= 8192
+                    && bytes.get(4..8).map(|m| m == b"ftyp").unwrap_or(false);
+                if is_mp4 {
+                    if let Some(parent) = dest_mp4.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if std::fs::write(dest_mp4, &bytes).is_ok() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Export the latest Blink cloud event MP4 clip via `blink.save_video` into HA's rotating
 /// `/config/www/dari_clips/latest_{slug}.mp4` buffer, verify MP4 `ftyp` header, and copy to `dest_mp4`.
 pub async fn save_blink_video(

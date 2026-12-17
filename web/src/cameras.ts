@@ -1194,7 +1194,8 @@ export class CamerasPage implements Page {
     } else if (img) {
       stage.innerHTML = `<img src="${esc(img)}" alt="" />`;
     } else {
-      stage.innerHTML = `<p class="ca-empty">Image indisponible</p>`;
+      const pendingClip = Date.now() / 1000 - it.ts < 100;
+      stage.innerHTML = `<p class="ca-empty">${pendingClip ? "Récupération de la vidéo en cours…" : "Image indisponible"}</p>`;
     }
     if (dl) {
       dl.hidden = !vid && !img;
@@ -1260,6 +1261,13 @@ export class CamerasPage implements Page {
         this.pulseCamera(d.entity_id);
         // The server files an incident's later detections as read: only its first one pops up.
         void loaded.then(() => { if (!this.evItems.find((x) => x.id === d.id)?.read) this.showToast(d); });
+      } else if (d.kind === "media" && this.q<HTMLDialogElement>("ev-lb")?.open && this.lbId === d.id) {
+        void loaded.then(() => {
+          const pos = this.lbPos();
+          if (pos !== -1 && this.q<HTMLDialogElement>("ev-lb")?.open && this.lbId === d.id) {
+            this.openLightbox(pos);
+          }
+        });
       }
     });
     this.evSource = es;

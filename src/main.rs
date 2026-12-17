@@ -440,12 +440,29 @@ async fn main() {
                                 let base_dir = st_img.config_path.parent().unwrap_or(std::path::Path::new(".")).join("events").join(&home_dir);
                                 let jpg_dest = base_dir.join(format!("{nid}.jpg"));
                                 let mp4_dest = base_dir.join(format!("{nid}.mp4"));
+                                let event_ts = Utc::now().timestamp();
                                 // For <1s Blink FCM live push (doorbell ring / instant motion), dispatch the iOS push
                                 // IMMEDIATELY before waiting for Blink Sync Module 2 to finish recording the clip!
                                 if is_blink_live_push {
                                     dispatch_push_for_notification(&st_img, &home_dir, nid).await;
                                 }
-                                let got_ha_img = ha::save_event_snapshot(&st_img.http, &u, &t, &cam_eid, ndid.as_deref(), neid.as_deref(), &jpg_dest).await;
+                                // CRITICAL for Blink live pushes: NEVER archive HA's `/api/camera_proxy` thumbnail!
+                                // Blink only refreshes its static proxy thumbnail on manual `trigger_camera` calls,
+                                // which can be weeks/months stale (e.g. a summer daytime photo during a winter night!).
+                                // Only take an instant snapshot if the camera is actively streaming LIVE in RAM right now;
+                                // otherwise the authentic frame will be extracted straight from the real USB MP4 clip.
+                                let got_ha_img = if is_blink_live_push {
+                                    if let Some(live_jpg) = ha::fetch_blink_live_frame(&st_img.http, &u, &t, &cam_eid).await {
+                                        if let Some(parent) = jpg_dest.parent() {
+                                            let _ = std::fs::create_dir_all(parent);
+                                        }
+                                        std::fs::write(&jpg_dest, &live_jpg).is_ok()
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    ha::save_event_snapshot(&st_img.http, &u, &t, &cam_eid, ndid.as_deref(), neid.as_deref(), &jpg_dest).await
+                                };
                                 if got_ha_img {
                                     if !is_nest_ev && !is_doorbell_m {
                                         if let Ok(raw_jpg) = std::fs::read(&jpg_dest) {
@@ -570,8 +587,6 @@ async fn main() {
                                         },
                                     ).await;
                                 } else if !is_nest_ev && cam_eid.starts_with("camera.") {
-                                    // For <1s Blink FCM live push, the Sync Module 2 clip isn't written yet at t=0s;
-                                    // the next HA USB manifest poll will automatically attach it via dedup upgrade!
                                     let mut got_blink_mp4 = false;
                                     if !is_blink_live_push && ha::save_blink_video(&st_img.http, &u, &t, &cam_eid, &mp4_dest).await {
                                         got_blink_mp4 = true;
@@ -590,10 +605,36 @@ async fn main() {
                                         if let Some((mp4_b, trig_off, dur_s)) = ha::fetch_blink_preroll_clip_meta(&st_img.http, &u, &t, &cam_eid, cfg_m.pre_roll_sec, cfg_m.post_roll_sec).await {
                                             if let Some(parent) = mp4_dest.parent() { let _ = std::fs::create_dir_all(parent); }
                                             if std::fs::write(&mp4_dest, &mp4_b).is_ok() {
+                                                got_blink_mp4 = true;
                                                 let _ = st_img.db.set_notification_video(nid, &mp4_dest.to_string_lossy());
                                                 let _ = st_img.db.merge_notification_clip_timing(nid, trig_off, dur_s);
                                                 emit_cam_event(&st_img, &home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_video": true, "trigger_offset_sec": trig_off }));
                                                 info!("Archived Blink RAM pre-roll MP4 #{nid} ({} B, offset={trig_off:?}s)", mp4_b.len());
+                                            }
+                                        }
+                                    }
+                                    // For <1s Blink FCM live pushes, proactively fetch THIS exact event's USB clip
+                                    // as soon as Blink Sync Module 2 finishes writing it (~18-35s) instead of waiting
+                                    // for HA's 180s poll — extracting the real night/day thumbnail directly from the MP4!
+                                    if is_blink_live_push && !got_blink_mp4 {
+                                        let since_ts = event_ts - 20;
+                                        for wait_s in [18u64, 16, 20, 26] {
+                                            tokio::time::sleep(Duration::from_secs(wait_s)).await;
+                                            if mp4_dest.exists() {
+                                                break;
+                                            }
+                                            if ha::save_blink_video_since(&st_img.http, &u, &t, &cam_eid, since_ts, &mp4_dest).await {
+                                                analyze_blink_clip_and_upgrade(
+                                                    &st_img,
+                                                    &home_dir,
+                                                    nid,
+                                                    &cam_eid,
+                                                    &hit_name_m,
+                                                    is_doorbell_m,
+                                                    &mp4_dest,
+                                                    &jpg_dest,
+                                                ).await;
+                                                break;
                                             }
                                         }
                                     }

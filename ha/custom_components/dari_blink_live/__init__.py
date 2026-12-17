@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from contextlib import suppress
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import logging
 import os
 import re
@@ -54,6 +54,26 @@ _HUBS: dict[str, "BlinkCameraHub"] = {}
 _WARM_TARGETS: set[str] = set()
 _NET_START_LOCKS: dict[str, asyncio.Lock] = {}
 _NET_LAST_START: dict[str, float] = {}
+_MANIFEST_LOCKS: dict[str, asyncio.Lock] = {}
+_MANIFEST_LAST_REFRESH: dict[str, float] = {}
+
+
+def _parse_iso_ts(val) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        dt = val if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
 
 
 def _find_blink_camera(hass: HomeAssistant, entity_id: str):
@@ -876,10 +896,19 @@ class DariBlinkUsbClipView(HomeAssistantView):
             return web.Response(status=404)
 
         allow_manifest_fetch = request.query.get("latest", "0") == "1"
+        force_refresh = request.query.get("refresh", "0") == "1"
+        since_ts: float | None = None
+        since_raw = (request.query.get("since", "") or "").strip()
+        if since_raw:
+            with suppress(ValueError):
+                since_ts = float(since_raw)
 
-        # 1. Instant path: blinkpy already downloaded the MP4 into _cached_video during the motion refresh!
+        last_rec_ts = _parse_iso_ts(getattr(cam, "last_record", None))
+        cache_fresh = since_ts is None or (last_rec_ts is not None and last_rec_ts >= since_ts)
+
+        # 1. Instant path: blinkpy already downloaded a fresh MP4 into _cached_video!
         cached = getattr(cam, "_cached_video", None)
-        if _is_valid_mp4(cached):
+        if cache_fresh and _is_valid_mp4(cached):
             return web.Response(
                 body=bytes(cached),
                 content_type="video/mp4",
@@ -890,8 +919,8 @@ class DariBlinkUsbClipView(HomeAssistantView):
                 },
             )
 
-        # 2. If blinkpy knows cam.clip URL, fetch it directly with HTTP 200 + ftyp validation
-        if getattr(cam, "clip", None):
+        # 2. If blinkpy knows a fresh cam.clip URL, fetch it directly with HTTP 200 + ftyp validation
+        if cache_fresh and getattr(cam, "clip", None):
             with suppress(Exception):
                 resp = await cam.get_video_clip()
                 if resp is not None and getattr(resp, "status", 0) == 200:
@@ -908,24 +937,46 @@ class DariBlinkUsbClipView(HomeAssistantView):
                             },
                         )
 
-        # 3. Optional on-demand fetch of the newest USB manifest clip for this camera (?latest=1)
+        # 3. On-demand fetch from Sync Module 2 USB manifest (?latest=1 or ?refresh=1&since=<unix_ts>)
         sm = getattr(cam, "sync", None)
-        if allow_manifest_fetch and sm and getattr(sm, "local_storage", False):
-            ls = getattr(sm, "_local_storage", None) or {}
-            def _find_latest():
-                _m = ls.get("manifest")
-                if not _m:
-                    return None
-                for _it in reversed(_m):
-                    if _it.name == cam.name:
-                        return _it
-                return None
+        if (allow_manifest_fetch or force_refresh or since_ts is not None) and sm and getattr(sm, "local_storage", False):
+            cam_clean = (getattr(cam, "name", "") or "").strip()
 
-            target_item = _find_latest()
+            def _find_matching():
+                _ls = getattr(sm, "_local_storage", None) or {}
+                _m = _ls.get("manifest")
+                if not _m:
+                    return None, _ls
+                if since_ts is not None:
+                    cands = []
+                    for _it in _m:
+                        if _it.name == cam.name or (_it.name or "").strip() == cam_clean:
+                            ts = _parse_iso_ts(getattr(_it, "created_at", None))
+                            if ts is not None and ts >= since_ts:
+                                cands.append((ts, _it))
+                    if not cands:
+                        return None, _ls
+                    # Pick the clip closest to the triggering event (since_ts + 20s) so back-to-back events
+                    # each receive their own authentic clip instead of colliding on the very latest one.
+                    target_t = since_ts + 20.0
+                    cands.sort(key=lambda pair: abs(pair[0] - target_t))
+                    return cands[0][1], _ls
+                for _it in reversed(_m):
+                    if _it.name == cam.name or (_it.name or "").strip() == cam_clean:
+                        return _it, _ls
+                return None, _ls
+
+            target_item, ls = _find_matching()
             if target_item is None:
-                with suppress(Exception):
-                    await sm.update_local_storage_manifest()
-                target_item = _find_latest()
+                net_key = str(getattr(sm, "network_id", None) or getattr(sm, "name", "default"))
+                lock = _MANIFEST_LOCKS.setdefault(net_key, asyncio.Lock())
+                async with lock:
+                    target_item, ls = _find_matching()
+                    if target_item is None and (time.monotonic() - _MANIFEST_LAST_REFRESH.get(net_key, 0.0) >= 10.0):
+                        with suppress(Exception):
+                            await sm.update_local_storage_manifest()
+                            _MANIFEST_LAST_REFRESH[net_key] = time.monotonic()
+                        target_item, ls = _find_matching()
             if target_item is not None:
                 manifest_id = ls.get("last_manifest_id")
                 with suppress(Exception):
