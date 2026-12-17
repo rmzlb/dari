@@ -788,6 +788,19 @@ def _patch_blink_coordinators(hass: HomeAssistant) -> list[dict]:
                     sname,
                     ", ".join(added),
                 )
+                if getattr(sm, "local_storage", False):
+                    async def _refresh_manifest_once(_sm=sm, _sname=sname):
+                        await asyncio.sleep(2.0)
+                        with suppress(Exception):
+                            await _sm.update_local_storage_manifest()
+                            _ls = getattr(_sm, "_local_storage", None) or {}
+                            _m = _ls.get("manifest")
+                            _LOGGER.info(
+                                "Dari Blink Live: Sync Module %s manifest synced (%d clips indexed)",
+                                _sname,
+                                len(_m) if _m is not None else 0,
+                            )
+                    hass.async_create_task(_refresh_manifest_once())
             ls = getattr(sm, "_local_storage", None) or {}
             manifest = ls.get("manifest")
             summary.append({
@@ -899,17 +912,20 @@ class DariBlinkUsbClipView(HomeAssistantView):
         sm = getattr(cam, "sync", None)
         if allow_manifest_fetch and sm and getattr(sm, "local_storage", False):
             ls = getattr(sm, "_local_storage", None) or {}
-            manifest = ls.get("manifest")
-            if not manifest:
+            def _find_latest():
+                _m = ls.get("manifest")
+                if not _m:
+                    return None
+                for _it in reversed(_m):
+                    if _it.name == cam.name:
+                        return _it
+                return None
+
+            target_item = _find_latest()
+            if target_item is None:
                 with suppress(Exception):
                     await sm.update_local_storage_manifest()
-                manifest = ls.get("manifest")
-            target_item = None
-            if manifest:
-                for item in reversed(manifest):
-                    if item.name == cam.name:
-                        target_item = item
-                        break
+                target_item = _find_latest()
             if target_item is not None:
                 manifest_id = ls.get("last_manifest_id")
                 with suppress(Exception):
