@@ -344,31 +344,16 @@ async fn main() {
                                 let jpg_dest = base_dir.join(format!("{existing_nid}.jpg"));
                                 let mp4_dest = base_dir.join(format!("{existing_nid}.mp4"));
                                 if ha::save_blink_video(&st_up.http, &u, &t, &cam_eid, &mp4_dest).await {
-                                    clip::normalize_h264(&mp4_dest).await;
-                                    let _ = st_up.db.set_notification_video(existing_nid, &mp4_dest.to_string_lossy());
-                                    emit_cam_event(&st_up, &home_dir, serde_json::json!({ "kind": "media", "id": existing_nid, "entity_id": cam_eid, "has_video": true }));
-                                    info!("Attached delayed Blink USB MP4 to live-push notif #{existing_nid} -> {}", mp4_dest.display());
-                                    if clip::is_flat_or_missing(&jpg_dest).await && clip::thumbnail_from_clip(&mp4_dest, &jpg_dest).await {
-                                        if let Ok(raw_jpg) = std::fs::read(&jpg_dest) {
-                                            if let Some(yres) = frigate::classify_snapshot_yolox(&st_up.http, &raw_jpg, 0.42).await {
-                                                if let Some(ann) = yres.annotated_jpg {
-                                                    let _ = std::fs::write(&jpg_dest, &ann);
-                                                }
-                                                if !keep_title {
-                                                    if let Some(top) = yres.detections.first() {
-                                                        let (new_title, new_sev) = frigate::format_yolox_hit_fr(top);
-                                                        let summary = yres.detections.iter().take(3).map(|d| format!("{} {:.0} %", d.label_fr, d.score * 100.0)).collect::<Vec<_>>().join(", ");
-                                                        let new_detail = format!("{hit_name_m} · IA locale ({summary})");
-                                                        let _ = st_up.db.update_notification_summary(existing_nid, &new_title, new_sev, &new_detail);
-                                                        let meta_s = frigate::build_notif_meta(&yres.detections, yres.frame_motion_pct, None, None);
-                                                        let _ = st_up.db.set_notification_meta(existing_nid, &meta_s);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        let _ = st_up.db.set_notification_image(existing_nid, &jpg_dest.to_string_lossy());
-                                        emit_cam_event(&st_up, &home_dir, serde_json::json!({ "kind": "media", "id": existing_nid, "entity_id": cam_eid, "has_image": true }));
-                                    }
+                                    analyze_blink_clip_and_upgrade(
+                                        &st_up,
+                                        &home_dir,
+                                        existing_nid,
+                                        &cam_eid,
+                                        &hit_name_m,
+                                        keep_title,
+                                        &mp4_dest,
+                                        &jpg_dest,
+                                    ).await;
                                 }
                             });
                             return;
@@ -542,37 +527,16 @@ async fn main() {
                                     let mut got_blink_mp4 = false;
                                     if !is_blink_live_push && ha::save_blink_video(&st_img.http, &u, &t, &cam_eid, &mp4_dest).await {
                                         got_blink_mp4 = true;
-                                        clip::normalize_h264(&mp4_dest).await;
-                                        let _ = st_img.db.set_notification_video(nid, &mp4_dest.to_string_lossy());
-                                        emit_cam_event(&st_img, &home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_video": true }));
-                                        info!("Archived Blink event MP4 clip #{nid} -> {}", mp4_dest.display());
-                                        if (!got_ha_img || clip::is_flat_or_missing(&jpg_dest).await) && clip::thumbnail_from_clip(&mp4_dest, &jpg_dest).await {
-                                            if let Ok(raw_jpg) = std::fs::read(&jpg_dest) {
-                                                if let Some(yres) = frigate::classify_snapshot_yolox(&st_img.http, &raw_jpg, 0.42).await {
-                                                    if let Some(ann) = yres.annotated_jpg {
-                                                        let _ = std::fs::write(&jpg_dest, &ann);
-                                                    }
-                                                    if let Some(top) = yres.detections.first() {
-                                                        let (new_title, new_sev) = frigate::format_yolox_hit_fr(top);
-                                                        let summary = yres
-                                                            .detections
-                                                            .iter()
-                                                            .take(3)
-                                                            .map(|d| format!("{} {:.0} %", d.label_fr, d.score * 100.0))
-                                                            .collect::<Vec<_>>()
-                                                            .join(", ");
-                                                        let new_detail = format!("{hit_name_m} · IA locale ({summary})");
-                                                        let _ = st_img.db.update_notification_summary(nid, &new_title, new_sev, &new_detail);
-                                                        let meta_s = frigate::build_notif_meta(&yres.detections, yres.frame_motion_pct, None, None);
-                                                        let _ = st_img.db.set_notification_meta(nid, &meta_s);
-                                                        info!("YOLOX upgraded Blink clip notif #{nid} [{home_dir}] -> {new_title} ({summary}, {} ms)", yres.ms);
-                                                    }
-                                                }
-                                            }
-                                            let _ = st_img.db.set_notification_image(nid, &jpg_dest.to_string_lossy());
-                                            emit_cam_event(&st_img, &home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_image": true }));
-                                            info!("Built Blink event thumbnail #{nid} from USB clip");
-                                        }
+                                        analyze_blink_clip_and_upgrade(
+                                            &st_img,
+                                            &home_dir,
+                                            nid,
+                                            &cam_eid,
+                                            &hit_name_m,
+                                            is_doorbell_m,
+                                            &mp4_dest,
+                                            &jpg_dest,
+                                        ).await;
                                     }
                                     if !got_blink_mp4 {
                                         if let Some((mp4_b, trig_off, dur_s)) = ha::fetch_blink_preroll_clip_meta(&st_img.http, &u, &t, &cam_eid, cfg_m.pre_roll_sec, cfg_m.post_roll_sec).await {
@@ -3354,6 +3318,152 @@ async fn api_home_my_notif_prefs_put(
     if prefs.quiet_end.len() != 5 { prefs.quiet_end = "07:00".to_string(); }
     st.db.set_member_notif_prefs(&id, &email, &prefs).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(prefs))
+}
+
+async fn analyze_blink_clip_and_upgrade(
+    st: &Arc<AppState>,
+    home_dir: &str,
+    nid: i64,
+    cam_eid: &str,
+    cam_name: &str,
+    keep_doorbell_title: bool,
+    mp4_dest: &std::path::Path,
+    jpg_dest: &std::path::Path,
+) {
+    clip::normalize_h264(mp4_dest).await;
+    let _ = st.db.set_notification_video(nid, &mp4_dest.to_string_lossy());
+    emit_cam_event(st, home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_video": true }));
+    info!("Archived Blink USB MP4 #{nid} -> {}", mp4_dest.display());
+
+    // Sample multiple frames from the REAL Blink USB clip (never trust Blink's stale static camera_proxy thumbnail!)
+    let frames = clip::sample_clip_frames(mp4_dest).await;
+    let rank_det = |d: &frigate::YoloxDetection| -> (u8, i32) {
+        let prio = match d.group.as_deref().unwrap_or("") {
+            "person" => 3,
+            "animal" => 2,
+            "vehicle" => 1,
+            _ => 0,
+        };
+        (prio, (d.score * 1000.0) as i32)
+    };
+
+    let mut best_yres: Option<frigate::YoloxResult> = None;
+    let mut best_rank: (u8, i32) = (0, 0);
+    let mut best_raw: Option<Vec<u8>> = None;
+
+    for frame in &frames {
+        if let Some(yres) = frigate::classify_snapshot_yolox(&st.http, frame, 0.42).await {
+            if let Some(top) = yres.detections.iter().max_by_key(|d| rank_det(d)) {
+                let r = rank_det(top);
+                if r > best_rank {
+                    best_rank = r;
+                    best_yres = Some(yres);
+                    best_raw = Some(frame.clone());
+                }
+            }
+        }
+    }
+
+    let mut upgraded_to_ai = false;
+    if let Some(mut yres) = best_yres {
+        yres.detections.sort_by(|a, b| rank_det(b).cmp(&rank_det(a)));
+        if let Some(ann) = yres.annotated_jpg.as_deref().or(best_raw.as_deref()) {
+            let _ = std::fs::write(jpg_dest, ann);
+            let _ = st.db.set_notification_image(nid, &jpg_dest.to_string_lossy());
+        }
+        if let Some(top) = yres.detections.first() {
+            let summary = yres
+                .detections
+                .iter()
+                .take(3)
+                .map(|d| format!("{} {:.0} %", d.label_fr, d.score * 100.0))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let meta_s = frigate::build_notif_meta(&yres.detections, yres.frame_motion_pct, None, None);
+            let _ = st.db.set_notification_meta(nid, &meta_s);
+            if keep_doorbell_title {
+                let new_detail = format!("{cam_name} · IA locale ({summary})");
+                let _ = st.db.update_notification_summary(nid, "Sonnette · Quelqu’un à la porte", "alert", &new_detail);
+            } else {
+                let (new_title, new_sev) = frigate::format_yolox_hit_fr(top);
+                let new_detail = format!("{cam_name} · IA locale ({summary})");
+                let _ = st.db.update_notification_summary(nid, &new_title, new_sev, &new_detail);
+                upgraded_to_ai = true;
+                info!("YOLOX upgraded Blink clip #{nid} [{home_dir}] -> {new_title} ({summary}, {} ms)", yres.ms);
+            }
+            emit_cam_event(st, home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_image": true }));
+        }
+    } else if let Some(mid) = frames.get(frames.len() / 2) {
+        let _ = std::fs::write(jpg_dest, mid);
+        let _ = st.db.set_notification_image(nid, &jpg_dest.to_string_lossy());
+        emit_cam_event(st, home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_image": true }));
+    } else if clip::thumbnail_from_clip(mp4_dest, jpg_dest).await {
+        let _ = st.db.set_notification_image(nid, &jpg_dest.to_string_lossy());
+        emit_cam_event(st, home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_image": true }));
+    }
+
+    // If upgraded from generic motion -> confirmed Person/Animal/Vehicle, push (with boxed photo!)
+    // to members who disabled generic motion alerts and only want confirmed AI object alerts.
+    if upgraded_to_ai {
+        dispatch_push_for_upgraded_ai(st, home_dir, nid).await;
+    }
+}
+
+/// Sends a confirmed AI-object push ONLY to members who muted generic `camera_motion`
+/// (so they never got the initial motion push, while members with `camera_motion=true` aren't double-notified).
+async fn dispatch_push_for_upgraded_ai(st: &Arc<AppState>, home_id: &str, nid: i64) {
+    let Some(notif) = st.db.get_notification_by_id(home_id, nid) else {
+        return;
+    };
+    if notif.read {
+        return;
+    }
+    let sec = st.secrets.read().await.clone();
+    let cfg_dir = st.config_path.parent().unwrap_or(std::path::Path::new("."));
+    let Some(apns_cfg) = push::ApnsConfig::from_secrets(&sec, cfg_dir) else {
+        return;
+    };
+    let devices: Vec<(db::PushDevice, usize)> = st
+        .db
+        .list_push_devices_for_home(home_id)
+        .into_iter()
+        .filter(|(dev, _)| {
+            let prefs = st.db.get_member_notif_prefs(home_id, &dev.user_email);
+            !prefs.camera_motion && member_prefs_allow(&prefs, &notif)
+        })
+        .collect();
+    if devices.is_empty() {
+        return;
+    }
+    let home_name = st.db.get_home(home_id).map(|h| h.name).unwrap_or_else(|| home_id.to_string());
+    let subtitle = if let Some(ref eid) = notif.entity_id {
+        if eid.starts_with("camera.") {
+            format!("{home_name} · {}", clean_cam_label(eid))
+        } else {
+            home_name.clone()
+        }
+    } else {
+        home_name.clone()
+    };
+    let alert = push::PushAlert {
+        home_id: home_id.to_string(),
+        home_name,
+        notification_id: notif.id,
+        category: notif.category,
+        severity: notif.severity,
+        title: notif.title,
+        subtitle,
+        body: if notif.detail.is_empty() { "Objet détecté".into() } else { notif.detail },
+        entity_id: notif.entity_id,
+        has_image: notif.has_image,
+    };
+    let (rep, stale) = st.push_client.send_alert(&apns_cfg, &sec.push_media_secret, &devices, &alert).await;
+    for (tok, env) in rep.env_fixes {
+        let _ = st.db.update_push_device_env(&tok, &env);
+    }
+    for tok in stale {
+        let _ = st.db.delete_push_device(&tok);
+    }
 }
 
 async fn dispatch_push_for_notification(st: &Arc<AppState>, home_id: &str, nid: i64) {

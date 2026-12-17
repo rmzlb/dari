@@ -2810,8 +2810,11 @@ pub async fn run_event_listener(
             }
 
             // 3. Non-Nest camera event.* entities (Blink, Reolink, Tapo, Ring...)
-            // (Skip Nest event.* since nest_event above already handles them with real snapshots!)
+            // Skip Nest event.* (handled by nest_event) and blink_live_events_* (handled by blink_live_events_event).
             if eid.starts_with("event.") {
+                if eid.starts_with("event.blink_live_events_") {
+                    continue;
+                }
                 let cam_slug = eid.trim_start_matches("event.").trim_end_matches("_mouvement").trim_end_matches("_motion");
                 let cam_eid = format!("camera.{cam_slug}");
                 if dev_to_cam.values().any(|(c, _)| c == &cam_eid) {

@@ -189,7 +189,9 @@ impl PushClient {
         let target_url = if is_doorbell {
             if let Some(ref eid) = alert.entity_id {
                 let slug = eid.trim_start_matches("camera.");
-                if !slug.is_empty() {
+                if !slug.is_empty() && alert.notification_id > 0 {
+                    format!("/#cameras/{slug}?event={}", alert.notification_id)
+                } else if !slug.is_empty() {
                     format!("/#cameras/{slug}")
                 } else {
                     format!("/#cameras?event={}", alert.notification_id)

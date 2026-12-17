@@ -92,3 +92,45 @@ pub async fn thumbnail_from_clip(mp4: &Path, jpg: &Path) -> bool {
     let _ = std::fs::remove_file(&tmp);
     false
 }
+
+/// Probe video duration in seconds via ffprobe.
+pub async fn probe_duration_sec(mp4: &Path) -> Option<f64> {
+    let out = Command::new("/usr/bin/ffprobe")
+        .args(["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1"])
+        .arg(mp4)
+        .output()
+        .await
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse::<f64>().ok().filter(|d| d.is_finite() && *d > 0.2)
+}
+
+/// Sample up to 4 representative JPEG frames across a clip (18%, 40%, 64%, 82%) for multi-frame YOLOX-s detection.
+pub async fn sample_clip_frames(mp4: &Path) -> Vec<Vec<u8>> {
+    let dur = probe_duration_sec(mp4).await.unwrap_or(5.0);
+    let ratios: &[f64] = if dur >= 8.0 { &[0.15, 0.35, 0.58, 0.78] } else { &[0.20, 0.48, 0.75] };
+    let mut frames = Vec::with_capacity(ratios.len());
+    for (idx, r) in ratios.iter().enumerate() {
+        let ts = (dur * r).max(0.6).min((dur - 0.3).max(0.5));
+        let tmp = mp4.with_extension(format!("f{idx}.jpg"));
+        let _ = std::fs::remove_file(&tmp);
+        let ok = Command::new(FFMPEG)
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-ss", &format!("{ts:.2}"), "-i"])
+            .arg(mp4)
+            .args(["-vf", "scale=1280:-2", "-frames:v", "1", "-q:v", "3"])
+            .arg(&tmp)
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            if let Ok(bytes) = std::fs::read(&tmp) {
+                if bytes.len() >= 4096 && bytes.starts_with(&[0xFF, 0xD8]) {
+                    frames.push(bytes);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    frames
+}

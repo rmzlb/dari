@@ -69,7 +69,8 @@ function catIcon(cat: string, title = ""): string {
 
 function catHref(n: NotificationItem): string {
   if (isDoorbellItem(n) && n.entity_id?.startsWith("camera.")) {
-    return `#cameras/${encodeURIComponent(n.entity_id.replace(/^camera\./, ""))}`;
+    const slug = encodeURIComponent(n.entity_id.replace(/^camera\./, ""));
+    return n.has_video || n.has_image ? `#cameras/${slug}?event=${n.id}` : `#cameras/${slug}`;
   }
   if (n.category === "camera") return `#cameras?event=${n.id}`;
   if (n.category === "network") return "#network";
