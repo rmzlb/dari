@@ -2222,6 +2222,27 @@ impl Db {
         Ok(())
     }
 
+    pub fn merge_notification_tracks(&self, id: i64, tracks: &serde_json::Value) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        let cur: Option<String> = c
+            .query_row("SELECT meta_json FROM notifications WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?
+            .flatten();
+        let mut val = cur
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("tracks".to_string(), tracks.clone());
+        }
+        c.execute(
+            "UPDATE notifications SET meta_json = ?1 WHERE id = ?2",
+            params![val.to_string(), id],
+        )?;
+        Ok(())
+    }
+
     pub fn update_notification_summary(
         &self,
         id: i64,

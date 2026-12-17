@@ -4,6 +4,7 @@ import { eventCardHtml, eventMedia, markEventSeen, STATE_LABEL, type TileState }
 import { activeHa, canManage, S } from "./store";
 import type { NotificationItem } from "./types";
 import { dayShort, esc, hm, ic } from "./ui";
+import { attachVideoTracks } from "./video-tracks";
 
 export interface CameraZone {
   id: string;
@@ -91,6 +92,7 @@ export class CameraStudio {
   private zonesBefore: CameraZone[] | null = null;
   private state: TileState = "connecting";
   private replayItem: NotificationItem | null = null;
+  private stopReplayTracks: (() => void) | null = null;
   private pendingReplayId: number | null;
   private wantSettings: boolean;
   private schedMode: SchedMode = "always";
@@ -135,6 +137,8 @@ export class CameraStudio {
     window.clearInterval(this.clarityTimer);
     if (this.msgTimer != null) window.clearTimeout(this.msgTimer);
     this.host.querySelector<HTMLDialogElement>('[data-st="settings"]')?.close();
+    this.stopReplayTracks?.();
+    this.stopReplayTracks = null;
     this.host.querySelector<HTMLVideoElement>('[data-st="replay"] video')?.pause();
   }
 
@@ -249,6 +253,8 @@ export class CameraStudio {
     if (!layer) return;
     const img = it.has_image ? eventMedia(it, "image", it.ts) : "";
     const vid = it.has_video ? eventMedia(it, "video", it.ts) : "";
+    this.stopReplayTracks?.();
+    this.stopReplayTracks = null;
     layer.hidden = false;
     layer.innerHTML = `${vid
       ? `<video controls autoplay muted playsinline${img ? ` poster="${esc(img)}"` : ""} src="${esc(vid)}"></video>`
@@ -256,10 +262,13 @@ export class CameraStudio {
       <div class="cs-replay-bar"><span>${esc(it.title)} · ${esc(dayShort(it.ts))} · ${hm(it.ts)}</span><button type="button" class="cs-hbtn" data-stact="exit-replay">${ic("play", 11)}<span>Direct</span></button></div>`;
     const v = layer.querySelector("video");
     const off = it.meta?.trigger_offset_sec;
-    if (v && typeof off === "number") {
-      v.addEventListener("loadedmetadata", () => {
-        if (Number.isFinite(v.duration) && v.duration > 3.5 && off > 2.5 && off < v.duration - 0.5) v.currentTime = off - 2;
-      }, { once: true });
+    if (v) {
+      this.stopReplayTracks = attachVideoTracks(v, it.meta);
+      if (typeof off === "number") {
+        v.addEventListener("loadedmetadata", () => {
+          if (Number.isFinite(v.duration) && v.duration > 3.5 && off > 2.5 && off < v.duration - 0.5) v.currentTime = off - 2;
+        }, { once: true });
+      }
     }
     this.setState(this.state);
     this.renderTimeline();
@@ -270,6 +279,8 @@ export class CameraStudio {
   }
 
   public exitReplay(silent = false): void {
+    this.stopReplayTracks?.();
+    this.stopReplayTracks = null;
     const had = this.replayItem !== null;
     this.replayItem = null;
     this.pendingReplayId = null;

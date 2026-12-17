@@ -1480,3 +1480,42 @@ pub fn format_yolox_hit_fr(det: &YoloxDetection) -> (String, &'static str) {
         _ => (format!("{} détecté", det.label_fr), "info"),
     }
 }
+
+/// Sample frames across an archived MP4 via local `maison-yolox` `/track-video` and return
+/// the timed tracking array (`[{"t": 0.4, "boxes": [...]}]`) for live 60fps overlay playback.
+pub async fn track_clip_yolox(
+    http: &reqwest::Client,
+    mp4_path: &std::path::Path,
+    min_score: f64,
+) -> Option<serde_json::Value> {
+    let bytes = tokio::fs::read(mp4_path).await.ok()?;
+    if bytes.len() < 8192 || bytes.len() > 26_000_000 {
+        return None;
+    }
+    let url = format!(
+        "{}/track-video?min={:.2}&max_frames=22",
+        yolox_base_url(),
+        min_score.clamp(0.25, 0.9)
+    );
+    let resp = http
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "video/mp4")
+        .body(bytes)
+        .timeout(Duration::from_secs(28))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v: serde_json::Value = resp.json().await.ok()?;
+    let tracks = v.get("tracks")?;
+    let has_any = tracks
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .any(|f| f.get("boxes").and_then(|b| b.as_array()).map(|a| !a.is_empty()).unwrap_or(false))
+        })
+        .unwrap_or(false);
+    if has_any { Some(tracks.clone()) } else { None }
+}

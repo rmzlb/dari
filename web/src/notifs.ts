@@ -8,6 +8,7 @@ import {
 import { activeHa, activeHome, activeNotifs, loadHa, loadNotifs, S, type Page, type Topic } from "./store";
 import type { NotificationItem } from "./types";
 import { esc, ic } from "./ui";
+import { attachVideoTracks } from "./video-tracks";
 
 type Cat = "all" | "doorbell" | "camera" | "network" | "energy";
 const CATS: [Cat, string][] = [
@@ -87,6 +88,7 @@ export class NotifsPage implements Page {
   private prefsHome = "";
   private prefsMsg = "";
   private prefsOpen = false;
+  private stopLbTracks: (() => void) | null = null;
 
   mount(root: HTMLElement): void {
     this.root = root;
@@ -250,6 +252,8 @@ export class NotifsPage implements Page {
   }
 
   unmount(): void {
+    this.stopLbTracks?.();
+    this.stopLbTracks = null;
     this.root.removeEventListener("click", this.onClick);
     this.root.removeEventListener("change", this.onChange);
   }
@@ -335,7 +339,7 @@ export class NotifsPage implements Page {
       const imgUrl = n.has_image ? homeApi(S.homeId, `/notifications/${n.id}/image`) : "";
       const vidUrl = n.has_video ? homeApi(S.homeId, `/notifications/${n.id}/video`) : "";
       const thumb = (imgUrl || vidUrl)
-        ? `<button type="button" class="nf-thumb" data-zoom="${esc(imgUrl)}" data-zvid="${esc(vidUrl)}" data-ztitle="${esc(n.title)}" data-zsub="${esc(`${detail} · ${relTime(n.ts)}`)}" aria-label="Agrandir ${esc(n.title)}">${imgUrl ? `<img src="${esc(imgUrl)}" alt="" loading="lazy" />` : catIcon(n.category, n.title)}</button>`
+        ? `<button type="button" class="nf-thumb" data-znid="${n.id}" data-zoom="${esc(imgUrl)}" data-zvid="${esc(vidUrl)}" data-ztitle="${esc(n.title)}" data-zsub="${esc(`${detail} · ${relTime(n.ts)}`)}" aria-label="Agrandir ${esc(n.title)}">${imgUrl ? `<img src="${esc(imgUrl)}" alt="" loading="lazy" />` : catIcon(n.category, n.title)}</button>`
         : `<span class="nf-ico">${catIcon(n.category, n.title)}</span>`;
       return `
       <div class="nf-row${n.read ? "" : " unread"}${n.severity === "alert" ? " sev-alert" : ""}">
@@ -389,11 +393,17 @@ export class NotifsPage implements Page {
       const ttl = this.root.querySelector<HTMLElement>('[data-b="lb-title"]');
       const sub = this.root.querySelector<HTMLElement>('[data-b="lb-sub"]');
       if (dlg && media) {
+        this.stopLbTracks?.();
+        this.stopLbTracks = null;
         const vurl = zoom.dataset.zvid || "";
         const iurl = zoom.dataset.zoom || "";
+        const nid = Number(zoom.dataset.znid || "0");
+        const item = activeNotifs()?.items?.find((x) => x.id === nid);
         media.innerHTML = vurl
           ? `<video class="nf-lb-vid" controls autoplay muted playsinline loop${iurl ? ` poster="${esc(iurl)}"` : ""} src="${esc(vurl)}"></video>`
           : `<img class="nf-lb-img" src="${esc(iurl)}" alt="" />`;
+        const v = media.querySelector("video");
+        if (v && item?.meta) this.stopLbTracks = attachVideoTracks(v, item.meta);
         if (ttl) ttl.textContent = zoom.dataset.ztitle ?? "";
         if (sub) sub.textContent = zoom.dataset.zsub ?? "";
         dlg.showModal();
@@ -401,6 +411,8 @@ export class NotifsPage implements Page {
       return;
     }
     if (t.closest('[data-act="lb-close"]') || t.matches('[data-b="lb"]')) {
+      this.stopLbTracks?.();
+      this.stopLbTracks = null;
       this.root.querySelector<HTMLVideoElement>('[data-b="lb-media"] video')?.pause();
       this.root.querySelector<HTMLDialogElement>('[data-b="lb"]')?.close();
       return;

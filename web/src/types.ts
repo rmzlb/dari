@@ -207,8 +207,19 @@ export interface AiDetectionBox {
   norm?: [number, number, number, number];
   motion_pct?: number;
 }
+export interface AiTrackBox {
+  l: string;
+  g: string;
+  s: number;
+  n: [number, number, number, number];
+}
+export interface AiTrackFrame {
+  t: number;
+  boxes: AiTrackBox[];
+}
 export interface NotificationMeta {
   detections?: AiDetectionBox[];
+  tracks?: AiTrackFrame[];
   frame_motion_pct?: number;
   trigger_offset_sec?: number;
   clip_duration_sec?: number;

@@ -12,6 +12,7 @@ Frigate-inspired two-stage pipeline:
 import base64
 import json
 import os
+import tempfile
 import threading
 import time
 import unicodedata
@@ -381,6 +382,141 @@ def run_annotate(jpg_bytes, boxes):
     return enc.tobytes() if ok else None
 
 
+def infer_bgr_direct(img, min_score=0.42):
+    orig_h, orig_w = img.shape[:2]
+    padded, ratio = letterbox(img, INPUT_SIZE)
+    blob = padded.transpose(2, 0, 1)[None].astype(np.float32)
+    preds = SESSION.run(None, {INPUT_NAME: blob})[0].copy()
+    preds[..., :2] = (preds[..., :2] + GRIDS) * STRIDES
+    preds[..., 2:4] = np.exp(preds[..., 2:4]) * STRIDES
+    p = preds[0]
+    boxes = p[:, :4]
+    scores_all = p[:, 4:5] * p[:, 5:]
+    cls_ids = scores_all.argmax(axis=1)
+    scores = scores_all[np.arange(len(cls_ids)), cls_ids]
+    keep = scores >= min_score
+    boxes, scores, cls_ids = boxes[keep], scores[keep], cls_ids[keep]
+    out = []
+    if len(boxes) == 0:
+        return out
+    x1 = (boxes[:, 0] - boxes[:, 2] / 2) / ratio
+    y1 = (boxes[:, 1] - boxes[:, 3] / 2) / ratio
+    bw = boxes[:, 2] / ratio
+    bh = boxes[:, 3] / ratio
+    xywh = np.stack([x1, y1, bw, bh], axis=1).tolist()
+    idxs = cv2.dnn.NMSBoxes(xywh, scores.tolist(), score_threshold=min_score, nms_threshold=0.45)
+    if len(idxs) == 0:
+        return out
+    for idx in np.array(idxs).flatten():
+        cid = int(cls_ids[idx])
+        if cid not in COCO_TARGETS:
+            continue
+        _, label_fr, group = COCO_TARGETS[cid]
+        bx1 = max(0, min(orig_w - 1, int(round(x1[idx]))))
+        by1 = max(0, min(orig_h - 1, int(round(y1[idx]))))
+        bx2 = max(0, min(orig_w - 1, int(round(x1[idx] + bw[idx]))))
+        by2 = max(0, min(orig_h - 1, int(round(y1[idx] + bh[idx]))))
+        if (bx2 - bx1) < 12 or (by2 - by1) < 12:
+            continue
+        out.append({
+            "l": label_fr,
+            "g": group,
+            "s": round(float(scores[idx]), 3),
+            "n": [
+                round(bx1 / orig_w, 4),
+                round(by1 / orig_h, 4),
+                round(bx2 / orig_w, 4),
+                round(by2 / orig_h, 4),
+            ],
+        })
+    out.sort(key=lambda d: (0 if d["g"] == "person" else (1 if d["g"] == "animal" else 2), -d["s"]))
+    return out
+
+
+def _box_iou_norm(a, b):
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    ua = max(1e-6, (a[2] - a[0]) * (a[3] - a[1])) + max(1e-6, (b[2] - b[0]) * (b[3] - b[1])) - inter
+    return inter / ua
+
+
+def run_track_video(mp4_bytes, min_score=0.42, max_frames=22):
+    """Sample frames across an MP4 clip and produce a compact timed YOLOX tracking timeline.
+    Keeps all people & animals, and filters out completely stationary parked vehicles."""
+    t0 = time.monotonic()
+    fd, tmp_path = tempfile.mkstemp(prefix="yolox_trk_", suffix=".mp4")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(mp4_bytes)
+        cap = cv2.VideoCapture(tmp_path)
+        if not cap.isOpened():
+            return {"tracks": [], "duration": 0.0, "frames": 0, "ms": 0}
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if fps <= 0.5 or fps > 120.0:
+            fps = 15.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        duration = total_frames / fps if total_frames > 0 else 0.0
+        # Choose step: ~0.4s for short clips (<=8s), evenly capped at max_frames for longer clips
+        target_count = max(4, min(max_frames, int(round(duration / 0.42)) if duration > 0 else max_frames))
+        step = max(1, total_frames // target_count) if total_frames > 0 else max(1, int(round(fps * 0.5)))
+
+        raw_tracks = []
+        frame_idx = 0
+        sampled = 0
+        while sampled < max_frames:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            if frame_idx % step == 0:
+                ts = round(frame_idx / fps, 2)
+                dets = infer_bgr_direct(frame, min_score=min_score)
+                raw_tracks.append({"t": ts, "boxes": dets[:8]})
+                sampled += 1
+            frame_idx += 1
+        cap.release()
+        if duration <= 0.0 and frame_idx > 0:
+            duration = round(frame_idx / fps, 2)
+
+        # Suppress stationary parked vehicles (IoU >= 0.85 across >= 45% of sampled frames)
+        if len(raw_tracks) >= 4:
+            veh_clusters = []  # [{"ref": norm, "hits": int}]
+            for tr in raw_tracks:
+                for b in tr["boxes"]:
+                    if b["g"] != "vehicle":
+                        continue
+                    matched = False
+                    for cl in veh_clusters:
+                        if _box_iou_norm(cl["ref"], b["n"]) >= 0.85:
+                            cl["hits"] += 1
+                            matched = True
+                            break
+                    if not matched:
+                        veh_clusters.append({"ref": b["n"], "hits": 1})
+            static_refs = [cl["ref"] for cl in veh_clusters if cl["hits"] >= max(3, int(len(raw_tracks) * 0.45))]
+            if static_refs:
+                for tr in raw_tracks:
+                    tr["boxes"] = [
+                        b for b in tr["boxes"]
+                        if b["g"] != "vehicle" or not any(_box_iou_norm(sr, b["n"]) >= 0.85 for sr in static_refs)
+                    ]
+
+        ms = int(round((time.monotonic() - t0) * 1000))
+        return {
+            "tracks": raw_tracks,
+            "duration": round(duration, 2),
+            "frames": sampled,
+            "ms": ms,
+        }
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
@@ -410,11 +546,35 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         n = int(self.headers.get("Content-Length", "0"))
-        if n <= 0 or n > 12_000_000:
+        max_len = 28_000_000 if parsed.path == "/track-video" else 12_000_000
+        if n <= 0 or n > max_len:
             self.send_response(400)
             self.end_headers()
             return
         raw = self.rfile.read(n)
+
+        if parsed.path == "/track-video":
+            qs = urllib.parse.parse_qs(parsed.query)
+            min_score = 0.42
+            max_frames = 22
+            if "min" in qs:
+                try:
+                    min_score = float(qs["min"][0])
+                except Exception:
+                    pass
+            if "max_frames" in qs:
+                try:
+                    max_frames = max(4, min(40, int(qs["max_frames"][0])))
+                except Exception:
+                    pass
+            res = run_track_video(raw, min_score=min_score, max_frames=max_frames)
+            body = json.dumps(res, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
 
         if parsed.path == "/annotate":
             hdr_boxes = self.headers.get("X-Boxes", "[]")

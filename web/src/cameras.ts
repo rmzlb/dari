@@ -12,6 +12,7 @@ import { pinButton, placementOf, PlaceTwin } from "./place";
 import { activeHa, canManage, canManagePrimary, isPrimary, loadCameras, loadHa, S, type Page, type Topic } from "./store";
 import type { CameraPublic, HaEntity, LanScanResponse, NotificationItem, NotificationsResponse } from "./types";
 import { dayShort, esc, hm, ic, say, val } from "./ui";
+import { attachVideoTracks } from "./video-tracks";
 
 const CAM_DRIVERS: [handler: string, name: string][] = [["blink", "Blink"], ["reolink", "Reolink"], ["tplink", "Tapo"]];
 const ACTIVITY = ["pointerdown", "pointermove", "keydown", "wheel", "touchstart"] as const;
@@ -238,6 +239,7 @@ export class CamerasPage implements Page {
   private lbFiltered: NotificationItem[] = [];
   private lbDelAsk = false;
   private lbTouchX: number | null = null;
+  private lbStopTracks: (() => void) | null = null;
   private selectedCam: string | null = null;
   private showPlan = localStorage.getItem("dari_cams_plan") === "1";
   private showAdd = false;
@@ -1169,14 +1171,19 @@ export class CamerasPage implements Page {
     if (sEl) sEl.textContent = `${eventCamName(it, this.haCams())} · ${dayShort(it.ts)} · ${hm(it.ts)}`;
     const img = it.has_image ? eventMedia(it, "image", this.mediaBust) : "";
     const vid = it.has_video ? eventMedia(it, "video", this.mediaBust) : "";
+    this.lbStopTracks?.();
+    this.lbStopTracks = null;
     if (vid) {
       stage.innerHTML = `<video controls autoplay muted playsinline${img ? ` poster="${esc(img)}"` : ""} src="${esc(vid)}"></video>`;
       const v = stage.querySelector("video");
       const off = it.meta?.trigger_offset_sec;
-      if (v && typeof off === "number") {
-        v.addEventListener("loadedmetadata", () => {
-          if (Number.isFinite(v.duration) && v.duration > 3.5 && off > 2.5 && off < v.duration - 0.5) v.currentTime = off - 2;
-        }, { once: true });
+      if (v) {
+        this.lbStopTracks = attachVideoTracks(v, it.meta);
+        if (typeof off === "number") {
+          v.addEventListener("loadedmetadata", () => {
+            if (Number.isFinite(v.duration) && v.duration > 3.5 && off > 2.5 && off < v.duration - 0.5) v.currentTime = off - 2;
+          }, { once: true });
+        }
       }
     } else if (img) {
       stage.innerHTML = `<img src="${esc(img)}" alt="" />`;
@@ -1215,6 +1222,8 @@ export class CamerasPage implements Page {
   };
 
   private onLightboxClose = () => {
+    this.lbStopTracks?.();
+    this.lbStopTracks = null;
     this.q("lb-stage")?.querySelector("video")?.pause();
     if (location.hash.includes("?event=") && !this.selectedCam) {
       const base = this.showEvents ? "#cameras/historique" : "#cameras";

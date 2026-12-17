@@ -1479,4 +1479,37 @@ button, a, summary, input, select, textarea, label {
 .nf-quiet-ring { cursor: pointer; }
 .nf-prefs-msg { margin: 0; font: 500 var(--t-xs)/1.2 var(--f); color: var(--ok); }
 
+/* 60fps YOLOX optical reticle overlay on archived video replays */
+.trk-ov {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 4;
+}
+.trk-tog {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 6;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, .18);
+  background: rgba(12, 14, 16, .66);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: rgba(255, 255, 255, .65);
+  font: 600 11px/1 var(--fm);
+  letter-spacing: .04em;
+  cursor: pointer;
+  transition: border-color .15s, color .15s, background .15s;
+}
+.trk-tog.on {
+  color: #86efac;
+  border-color: rgba(34, 197, 94, .55);
+  background: rgba(12, 18, 14, .78);
+}
+
+
 

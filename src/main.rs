@@ -490,6 +490,10 @@ async fn main() {
                                             emit_cam_event(&st_img, &home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_image": true }));
                                             info!("Rebuilt flat Nest thumbnail #{nid} from its clip");
                                         }
+                                        if let Some(tracks) = frigate::track_clip_yolox(&st_img.http, &mp4_dest, 0.42).await {
+                                            let _ = st_img.db.merge_notification_tracks(nid, &tracks);
+                                            info!("Attached YOLOX video tracks to Nest clip #{nid}");
+                                        }
                                     }
                                 }
                                 let cfgs_m = st_img.db.list_all_camera_configs();
@@ -3406,6 +3410,13 @@ async fn analyze_blink_clip_and_upgrade(
     // to members who disabled generic motion alerts and only want confirmed AI object alerts.
     if upgraded_to_ai {
         dispatch_push_for_upgraded_ai(st, home_dir, nid).await;
+    }
+
+    // Generate timed YOLOX tracking overlay for smooth 60fps person/animal boxes during video replay
+    if let Some(tracks) = frigate::track_clip_yolox(&st.http, mp4_dest, 0.42).await {
+        let _ = st.db.merge_notification_tracks(nid, &tracks);
+        emit_cam_event(st, home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_video": true }));
+        info!("Attached YOLOX video tracks to Blink clip #{nid}");
     }
 }
 
