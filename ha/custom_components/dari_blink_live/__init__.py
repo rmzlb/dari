@@ -17,20 +17,25 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from contextlib import suppress
+from datetime import timedelta
 import logging
 import os
+import re
 import shutil
 import ssl
 import tempfile
 import time
+import unicodedata
 import urllib.parse
 
 from aiohttp import web
 from blinkpy import api as blink_api
 
 from homeassistant.components.http import HomeAssistantView
+from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.typing import ConfigType
 
 DOMAIN = "dari_blink_live"
@@ -43,6 +48,7 @@ MAX_CONTINUOUS_SEC = 1800.0
 PREROLL_SECONDS = 30.0
 PREROLL_MAX_BYTES = 4_800_000  # ~4.8 MB = ~30s+ of 720p Blink H.264 @ 100-140 KB/s
 STAGGER_GAP_SEC = 1.0
+BLINK_POLL_INTERVAL_SEC = 180  # 3 min (vs HA default 300s) — community-safe for Local Storage USB
 
 _HUBS: dict[str, "BlinkCameraHub"] = {}
 _WARM_TARGETS: set[str] = set()
@@ -736,6 +742,69 @@ def _get_hub(hass: HomeAssistant, entity_id: str) -> BlinkCameraHub:
     return hub
 
 
+def _patch_blink_coordinators(hass: HomeAssistant) -> list[dict]:
+    """Fix blinkpy Local Storage bugs at runtime without modifying HA core/site-packages:
+    1. Blink Sync Module 2 firmware strips non-ASCII bytes from camera names in USB manifests
+       (e.g. 'Façade ' -> 'Faade', 'Intérieur ' -> 'Intrieur'), while blinkpy's to_alphanumeric()
+       uses Unicode \\W+ (keeping 'ç'/'é'), causing 100% of accented-camera clips & PIR motion
+       events to be silently dropped. Register ASCII-stripped & ASCII-folded aliases in _names_table.
+    2. Lower Blink coordinator update_interval from HA's hardcoded 300s to 180s (community-safe).
+    """
+    summary: list[dict] = []
+    target_interval = timedelta(seconds=BLINK_POLL_INTERVAL_SEC)
+    for entry in hass.config_entries.async_entries("blink"):
+        coord = getattr(entry, "runtime_data", None)
+        blink = getattr(coord, "api", None)
+        if not coord or not blink:
+            continue
+        cur_iv = getattr(coord, "update_interval", None)
+        if cur_iv != target_interval:
+            coord.update_interval = target_interval
+            _LOGGER.info(
+                "Dari Blink Live: adjusted Blink coordinator poll interval %s -> %ss",
+                cur_iv,
+                BLINK_POLL_INTERVAL_SEC,
+            )
+        sync_map = getattr(blink, "sync", None) or {}
+        for sname, sm in sync_map.items():
+            table = getattr(sm, "_names_table", None)
+            cams = getattr(sm, "cameras", None) or {}
+            added: list[str] = []
+            if isinstance(table, dict):
+                for cam_name in list(cams.keys()):
+                    ascii_stripped = re.sub(r"[^A-Za-z0-9]+", "", cam_name)
+                    ascii_folded = re.sub(
+                        r"[^A-Za-z0-9]+",
+                        "",
+                        unicodedata.normalize("NFKD", cam_name).encode("ascii", "ignore").decode("ascii"),
+                    )
+                    for alias in (ascii_stripped, ascii_folded):
+                        if alias and alias not in table:
+                            table[alias] = cam_name
+                            added.append(f"{alias}->{cam_name}")
+            if added:
+                _LOGGER.info(
+                    "Dari Blink Live: patched Sync Module %s _names_table aliases: %s",
+                    sname,
+                    ", ".join(added),
+                )
+            ls = getattr(sm, "_local_storage", None) or {}
+            manifest = ls.get("manifest")
+            summary.append({
+                "name": sname,
+                "network_id": getattr(sm, "network_id", None),
+                "local_storage": bool(getattr(sm, "local_storage", False)),
+                "manifest_clips": len(manifest) if manifest is not None else 0,
+                "names_table": dict(table) if isinstance(table, dict) else {},
+                "poll_interval_sec": int(coord.update_interval.total_seconds()) if getattr(coord, "update_interval", None) else None,
+            })
+    return summary
+
+
+def _is_valid_mp4(data: bytes | bytearray | None) -> bool:
+    return isinstance(data, (bytes, bytearray)) and len(data) >= 8192 and data[4:8] == b"ftyp"
+
+
 class DariBlinkStatusView(HomeAssistantView):
     url = "/api/dari_blink_live/status"
     name = "api:dari_blink_live:status"
@@ -743,6 +812,7 @@ class DariBlinkStatusView(HomeAssistantView):
 
     async def get(self, request: web.Request) -> web.Response:
         hass: HomeAssistant = request.app["hass"]
+        sync_modules = _patch_blink_coordinators(hass)
         cams = []
         for entry in hass.config_entries.async_entries("blink"):
             coord = getattr(entry, "runtime_data", None)
@@ -755,6 +825,8 @@ class DariBlinkStatusView(HomeAssistantView):
                         "online": getattr(c, "online", None),
                         "wired": (getattr(c, "camera_type", "") or "").lower() in ("mini", "owl") or getattr(c, "battery", None) is None,
                         "network_id": getattr(c, "network_id", None),
+                        "last_record": getattr(c, "last_record", None),
+                        "cached_video_bytes": len(getattr(c, "_cached_video", None) or b""),
                     })
         active = {
             eid: {
@@ -767,7 +839,100 @@ class DariBlinkStatusView(HomeAssistantView):
             for eid, h in _HUBS.items()
             if h.is_running()
         }
-        return web.json_response({"ok": True, "cameras": cams, "active": active, "warm": sorted(_WARM_TARGETS)})
+        return web.json_response({
+            "ok": True,
+            "cameras": cams,
+            "sync_modules": sync_modules,
+            "active": active,
+            "warm": sorted(_WARM_TARGETS),
+        })
+
+
+class DariBlinkUsbClipView(HomeAssistantView):
+    """Serve the real Blink Sync Module 2 USB (or Cloud) event MP4 directly from HA's blinkpy cache,
+    avoiding extra Blink API hits and verifying a valid MP4 container (ftyp)."""
+    url = r"/api/dari_blink_live/{entity_id:camera\.[a-zA-Z0-9_]+}.usb.mp4"
+    name = "api:dari_blink_live:usb_clip"
+    requires_auth = True
+
+    async def get(self, request: web.Request, entity_id: str) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        _patch_blink_coordinators(hass)
+        cam, blink = _find_blink_camera(hass, entity_id)
+        if not cam or not blink:
+            return web.Response(status=404)
+
+        allow_manifest_fetch = request.query.get("latest", "0") == "1"
+
+        # 1. Instant path: blinkpy already downloaded the MP4 into _cached_video during the motion refresh!
+        cached = getattr(cam, "_cached_video", None)
+        if _is_valid_mp4(cached):
+            return web.Response(
+                body=bytes(cached),
+                content_type="video/mp4",
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Clip-Source": "cache",
+                    "X-Clip-Time": str(getattr(cam, "last_record", "") or ""),
+                },
+            )
+
+        # 2. If blinkpy knows cam.clip URL, fetch it directly with HTTP 200 + ftyp validation
+        if getattr(cam, "clip", None):
+            with suppress(Exception):
+                resp = await cam.get_video_clip()
+                if resp is not None and getattr(resp, "status", 0) == 200:
+                    data = await resp.read()
+                    if _is_valid_mp4(data):
+                        cam._cached_video = data
+                        return web.Response(
+                            body=data,
+                            content_type="video/mp4",
+                            headers={
+                                "Cache-Control": "no-store",
+                                "X-Clip-Source": "clip_url",
+                                "X-Clip-Time": str(getattr(cam, "last_record", "") or ""),
+                            },
+                        )
+
+        # 3. Optional on-demand fetch of the newest USB manifest clip for this camera (?latest=1)
+        sm = getattr(cam, "sync", None)
+        if allow_manifest_fetch and sm and getattr(sm, "local_storage", False):
+            ls = getattr(sm, "_local_storage", None) or {}
+            manifest = ls.get("manifest")
+            if not manifest:
+                with suppress(Exception):
+                    await sm.update_local_storage_manifest()
+                manifest = ls.get("manifest")
+            target_item = None
+            if manifest:
+                for item in reversed(manifest):
+                    if item.name == cam.name:
+                        target_item = item
+                        break
+            if target_item is not None:
+                manifest_id = ls.get("last_manifest_id")
+                with suppress(Exception):
+                    await target_item.prepare_download(blink)
+                    clip_url = blink.urls.base_url + target_item.url(manifest_id)
+                    for attempt in range(4):
+                        resp = await blink_api.http_get(blink, url=clip_url, stream=True, json=False)
+                        if resp is not None and getattr(resp, "status", 0) == 200:
+                            data = await resp.read()
+                            if _is_valid_mp4(data):
+                                cam._cached_video = data
+                                return web.Response(
+                                    body=data,
+                                    content_type="video/mp4",
+                                    headers={
+                                        "Cache-Control": "no-store",
+                                        "X-Clip-Source": "usb_manifest",
+                                        "X-Clip-Time": target_item.created_at.isoformat(),
+                                    },
+                                )
+                        await asyncio.sleep(2.0 + attempt * 1.5)
+
+        return web.Response(status=404)
 
 
 class DariBlinkWarmView(HomeAssistantView):
@@ -1122,11 +1287,22 @@ class DariBlinkArmView(HomeAssistantView):
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     hass.http.register_view(DariBlinkStatusView())
+    hass.http.register_view(DariBlinkUsbClipView())
     hass.http.register_view(DariBlinkWarmView())
     hass.http.register_view(DariBlinkArmView())
     hass.http.register_view(DariBlinkFrameView())
     hass.http.register_view(DariBlinkClipView())
     hass.http.register_view(DariBlinkSnapView())
     hass.http.register_view(DariBlinkStreamView())
-    _LOGGER.info("Dari Blink Live Hub v4.3 registered (IDR-aligned instant seed + 30s pre-roll + HD/480p/360p quality)")
+
+    def _run_patch(_event_or_now=None):
+        _patch_blink_coordinators(hass)
+
+    _patch_blink_coordinators(hass)
+    hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _run_patch)
+    async_track_time_interval(hass, _run_patch, timedelta(seconds=120))
+    _LOGGER.info(
+        "Dari Blink Live Hub v4.4 registered (Sync Module USB accent fix + %ss poll + USB cache clip + IDR live)",
+        BLINK_POLL_INTERVAL_SEC,
+    )
     return True

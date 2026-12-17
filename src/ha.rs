@@ -2334,6 +2334,31 @@ pub async fn save_blink_video(
     if slug.is_empty() {
         return false;
     }
+
+    // Fast, zero-cloud-load path: pull the already-cached USB/Cloud MP4 straight from HA's blinkpy memory.
+    if let Ok(resp) = client
+        .get(format!("{base}/api/dari_blink_live/{entity_id}.usb.mp4"))
+        .bearer_auth(tok)
+        .timeout(Duration::from_secs(18))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(bytes) = resp.bytes().await {
+                let is_mp4 = bytes.len() >= 8192
+                    && bytes.get(4..8).map(|m| m == b"ftyp").unwrap_or(false);
+                if is_mp4 {
+                    if let Some(parent) = dest_mp4.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if std::fs::write(dest_mp4, &bytes).is_ok() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
     let fname = format!("latest_{slug}.mp4");
     let ha_path = format!("/config/www/dari_clips/{fname}");
     let url = format!("{base}/local/dari_clips/{fname}");
