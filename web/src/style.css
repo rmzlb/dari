@@ -1357,6 +1357,36 @@ button, a, summary, input, select, textarea, label {
 .pair-tip { margin: 0; font-size: var(--t-xs); color: var(--ink3); line-height: 1.45; }
 @media (max-width: 600px) {
   .ios-quick { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 2px; }
-.pair-box { flex-direction: column; align-items: stretch; }
+  .pair-box { flex-direction: column; align-items: stretch; }
   .pair-qr { margin: 0 auto; }
 }
+
+/* Global pull-to-refresh pill (Ora-ïto minimal, safe-area aware) */
+.ptr-pill {
+  position: fixed;
+  top: calc(env(safe-area-inset-top, 0px) + 12px);
+  left: 50%;
+  z-index: 95;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--zline);
+  background: color-mix(in srgb, var(--zbg) 92%, #000);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, .42);
+  color: var(--ink2);
+  font: 500 12px/1 var(--f);
+  pointer-events: none;
+  opacity: 0;
+  transform: translate3d(-50%, -20px, 0);
+  transition: opacity .18s ease, border-color .18s ease, color .18s ease;
+}
+.ptr-pill.show { opacity: 1; }
+.ptr-pill.armed, .ptr-pill.spin { color: var(--ink); border-color: color-mix(in srgb, var(--sol) 45%, var(--zline)); }
+.ptr-ic { display: inline-flex; width: 16px; height: 16px; align-items: center; justify-content: center; transition: transform .12s linear; }
+.ptr-pill.spin .ptr-ic { animation: ptr-rot .75s linear infinite; color: var(--sol); }
+@keyframes ptr-rot { to { transform: rotate(360deg); } }
+

@@ -9,6 +9,7 @@ import { EnergyPage } from "./energy";
 import { initNativeBridge } from "./native-bridge";
 import { NetworkPage } from "./network";
 import { NotifsPage } from "./notifs";
+import { initPullToRefresh } from "./pull-refresh";
 import { SettingsPage } from "./settings";
 import { Shell } from "./shell";
 import {
@@ -124,6 +125,31 @@ window.addEventListener("pagehide", () => {
   try { page?.unmount(); } catch {}
 });
 
+async function refreshAll(): Promise<void> {
+  const tasks: Promise<unknown>[] = [
+    loadHomes(),
+    loadHa(),
+    loadNotifs(),
+    loadWeather(),
+    loadPlacements(),
+  ];
+  if (!S.homesLoaded || hasPrimaryAccess()) {
+    tasks.push(
+      getJSON<TelemetrySnapshot>("/api/overview").then((d) => {
+        if (d) {
+          S.snap = d;
+          if (d.user_email !== undefined) S.userEmail = d.user_email;
+          emit("snap");
+        }
+      }),
+      loadCameras(),
+    );
+    connect();
+  }
+  if (page?.onRefresh) tasks.push(Promise.resolve(page.onRefresh()));
+  await Promise.all(tasks);
+}
+
 async function start(): Promise<void> {
   const qs = new URLSearchParams(location.search);
   const wantHome = qs.get("home");
@@ -138,9 +164,11 @@ async function start(): Promise<void> {
     if (homeId && homeId !== S.homeId) switchHome(homeId);
     if (hash) {
       location.hash = hash.startsWith("#") ? hash : `#${hash}`;
-      route();
+      initPullToRefresh(refreshAll);
+  route();
     }
   });
+  initPullToRefresh(refreshAll);
   route();
 
   await loadHomes();
@@ -163,12 +191,16 @@ async function start(): Promise<void> {
 
   window.setInterval(() => { if (!document.hidden) void loadNotifs(); }, 15_000);
   document.addEventListener("visibilitychange", () => {
-    if (!hasPrimaryAccess() && S.homesLoaded) return;
     if (document.hidden) {
       if (hideTimer != null) window.clearTimeout(hideTimer);
       hideTimer = window.setTimeout(() => { hideTimer = null; disconnect(); }, 15_000);
-    } else {
-      if (hideTimer != null) { window.clearTimeout(hideTimer); hideTimer = null; }
+      return;
+    }
+    if (hideTimer != null) { window.clearTimeout(hideTimer); hideTimer = null; }
+    if (!S.homesLoaded) void loadHomes();
+    void loadHa();
+    void loadNotifs();
+    if (!S.homesLoaded || hasPrimaryAccess()) {
       void getJSON<TelemetrySnapshot>("/api/overview").then((d) => {
         if (d) { S.snap = d; emit("snap"); }
       });

@@ -315,20 +315,30 @@ export class CamerasPage implements Page {
     for (const ev of ACTIVITY) window.addEventListener(ev, this.onActivity, { passive: true });
     this.timers.push(window.setInterval(() => this.checkIdle(), 5_000));
     this.timers.push(window.setInterval(() => this.refreshSnapshots(), 45_000));
-    if (!isPrimary()) this.timers.push(window.setInterval(() => void loadHa(), 60_000));
+    this.timers.push(window.setInterval(() => void loadHa(), 60_000));
     this.flow = new HaFlow(S.homeId, () => loadHa());
     this.readHashIntent();
     this.render();
     if (this.showEvents) this.updateBreadcrumb("Historique");
+    void loadHa();
     void this.loadCamConfigs();
     void this.loadEvents();
     this.connectCamSse();
   }
 
+  async onRefresh(): Promise<void> {
+    this.slept = false;
+    this.wakePending = true;
+    this.frozenPosters.clear();
+    this.drawn = "";
+    await Promise.all([loadHa(), this.loadCamConfigs(), this.loadEvents()]);
+    this.render();
+  }
+
   update(t: Topic): void {
     if (t === "cameras" || t === "ha" || t === "placements" || t === "homes") this.render();
     if (t === "notifs" || t === "home") void this.loadEvents();
-    if (t === "home") { this.frozenPosters.clear(); this.wakePending = true; void this.loadCamConfigs(); this.connectCamSse(); }
+    if (t === "home") { this.frozenPosters.clear(); this.wakePending = true; void loadHa(); void this.loadCamConfigs(); this.connectCamSse(); }
     if (t === "homes" || t === "home") this.pt?.refresh();
   }
 
@@ -961,7 +971,8 @@ export class CamerasPage implements Page {
     if (!grid) return;
     grid.hidden = Boolean(this.selectedCam) || this.showEvents;
     const local = this.local(), ha = this.sortedCams(), hub = activeHa();
-    const key = JSON.stringify([S.homeId, local.map((c) => c.id), ha.map((c) => [c.entity_id, c.name, c.online !== false, this.supportsRtc(c.entity_id), this.wantsWall(c), this.lowBattery(c)])]);
+    const loadingHa = !hub;
+    const key = JSON.stringify([S.homeId, loadingHa, Boolean(hub?.configured), Boolean(hub?.reachable), local.map((c) => c.id), ha.map((c) => [c.entity_id, c.name, c.online !== false, this.supportsRtc(c.entity_id), this.wantsWall(c), this.lowBattery(c)])]);
     if (key !== this.drawn) {
       this.drawn = key;
       for (const eid of Array.from(this.rtcSessions.keys())) if (eid !== this.selectedCam) this.stopStream(eid);
@@ -969,7 +980,9 @@ export class CamerasPage implements Page {
       const tiles = [...local.map((c) => this.localTileHtml(c, t)), ...ha.map((c) => this.tileHtml(c, t))];
       grid.innerHTML = tiles.length
         ? tiles.join("")
-        : `<div class="zone empty-big">${ic("cam", 20)}<span>${hub?.configured && !hub.reachable ? "Caméras injoignables pour le moment" : "Aucune caméra"}</span></div>`;
+        : loadingHa
+        ? `<div class="zone empty-big">${ic("cam", 20)}<span>Chargement des caméras…</span></div>`
+        : `<div class="zone empty-big">${ic("cam", 20)}<span>${hub?.configured && !hub.reachable ? "Caméras injoignables pour le moment" : "Aucune caméra"}</span><button type="button" class="btn sm" data-act="retry-ha">Actualiser</button></div>`;
       this.applyEventPosters();
       this.bindTileObserver();
     }
@@ -1385,6 +1398,8 @@ export class CamerasPage implements Page {
       await this.add();
     } else if (act === "scan") {
       await this.runScan(t.closest<HTMLButtonElement>("[data-act]")!);
+    } else if (act === "retry-ha") {
+      await this.onRefresh();
     }
   };
 

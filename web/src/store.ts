@@ -18,6 +18,7 @@ export const S = {
   homesLoaded: false,
   homeId: localStorage.getItem("maison_home_id") || "bulle",
   ha: {} as Record<string, HaOverview>,
+  haPending: {} as Record<string, boolean>,
   weather: {} as Record<string, WeatherData>,
   members: [] as HomeMember[],
   cameras: null as CamerasOverview | null,
@@ -84,12 +85,30 @@ export async function loadHomes(): Promise<void> {
   emit("homes");
 }
 
+const haInFlight = new Map<string, Promise<void>>();
+
 export async function loadHa(id = S.homeId): Promise<void> {
-  const r = await getJSON<HaOverview>(homeApi(id, "/ha"));
-  if (r && typeof r.configured === "boolean") {
-    S.ha[id] = r;
-    emit("ha");
-  }
+  const existing = haInFlight.get(id);
+  if (existing) return existing;
+  S.haPending[id] = true;
+  const run = (async () => {
+    try {
+      let r = await getJSON<HaOverview>(homeApi(id, "/ha"));
+      if (!r && !S.ha[id]) {
+        await new Promise((res) => window.setTimeout(res, 1800));
+        r = await getJSON<HaOverview>(homeApi(id, "/ha"));
+      }
+      if (r && typeof r.configured === "boolean") {
+        S.ha[id] = r;
+        emit("ha");
+      }
+    } finally {
+      S.haPending[id] = false;
+      haInFlight.delete(id);
+    }
+  })();
+  haInFlight.set(id, run);
+  return run;
 }
 
 export async function loadWeather(id = S.homeId): Promise<void> {
@@ -192,4 +211,5 @@ export interface Page {
   update(t: Topic): void;
   unmount(): void;
   onRoute?(): void;
+  onRefresh?(): Promise<void> | void;
 }
