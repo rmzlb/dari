@@ -521,9 +521,17 @@ export class CamerasPage implements Page {
     return Boolean(cam && cam.supports_webrtc === false && cam.supports_blink_live && cam.online !== false);
   }
 
+  /** A wired Blink Mini sharing a Sync Module with battery cameras must rest after WAKE_MS
+      so an idle open tab never locks the Sync Module 2 with code 307 ("System is busy"). */
+  private sharesBlinkBatteryNet(c: HaEntity | undefined): boolean {
+    if (!c || !this.isBlinkMse(c.entity_id)) return false;
+    return this.haCams().some((o) => o.entity_id !== c.entity_id && this.isBlinkMse(o.entity_id) && !this.isWiredEntity(o.entity_id));
+  }
+
   private wantsWall(c: HaEntity): boolean {
     if (!this.supportsRtc(c.entity_id)) return false;
-    return this.isWiredEntity(c.entity_id) || c.supports_webrtc !== false || Date.now() < this.wakeUntil;
+    const continuousWired = this.isWiredEntity(c.entity_id) && !this.sharesBlinkBatteryNet(c);
+    return continuousWired || c.supports_webrtc !== false || Date.now() < this.wakeUntil;
   }
 
   private lowBattery(c: HaEntity): boolean {
@@ -786,11 +794,11 @@ export class CamerasPage implements Page {
     }
   };
 
-  /** Battery and cloud cameras rest after five idle minutes; wired cameras keep playing. */
+  /** Battery and cloud cameras rest after five idle minutes; standalone wired cameras keep playing. */
   private checkIdle(): void {
     if (document.hidden || Date.now() - this.lastActiveAt < IDLE_MS) return;
     for (const eid of Array.from(this.rtcSessions.keys())) {
-      if (this.isWiredEntity(eid)) continue;
+      if (this.isWiredEntity(eid) && !this.sharesBlinkBatteryNet(this.cam(eid))) continue;
       this.rest(eid);
       this.slept = true;
     }
