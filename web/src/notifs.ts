@@ -1,21 +1,54 @@
 /* Dedicated Notifications center (#notifs): per-home AI camera events (Nest/Blink/Reolink),
    LAN security alerts, energy events, plus optional native browser/OS push alerts. */
-import { homeApi, send } from "./api";
-import { eventCamName } from "./cam-ui";
+import { getJSON, homeApi, send } from "./api";
+import { camName, eventCamName } from "./cam-ui";
 import {
   fetchPushStatus, getIosPermission, isIosNative, notifyIosLocal, openIosSettings, requestIosPermission, syncIosPushRegistration, triggerPushTest, type NativePerm, type PushStatus,
 } from "./native-bridge";
-import { activeHa, activeHome, activeNotifs, loadNotifs, S, type Page, type Topic } from "./store";
+import { activeHa, activeHome, activeNotifs, loadHa, loadNotifs, S, type Page, type Topic } from "./store";
 import type { NotificationItem } from "./types";
 import { esc, ic } from "./ui";
 
-type Cat = "all" | "camera" | "network" | "energy";
+type Cat = "all" | "doorbell" | "camera" | "network" | "energy";
 const CATS: [Cat, string][] = [
   ["all", "Toutes"],
+  ["doorbell", "Sonnette"],
   ["camera", "Caméras IA"],
   ["network", "Réseau"],
   ["energy", "Énergie"],
 ];
+
+interface MemberNotifPrefs {
+  push_enabled: boolean;
+  doorbell: boolean;
+  camera_person: boolean;
+  camera_motion: boolean;
+  network: boolean;
+  energy: boolean;
+  muted_cameras: string[];
+  quiet_enabled: boolean;
+  quiet_start: string;
+  quiet_end: string;
+  quiet_allow_doorbell: boolean;
+}
+
+const DEFAULT_PREFS: MemberNotifPrefs = {
+  push_enabled: true,
+  doorbell: true,
+  camera_person: true,
+  camera_motion: true,
+  network: true,
+  energy: true,
+  muted_cameras: [],
+  quiet_enabled: false,
+  quiet_start: "23:00",
+  quiet_end: "07:00",
+  quiet_allow_doorbell: true,
+};
+
+function isDoorbellItem(n: NotificationItem): boolean {
+  return n.category === "doorbell" || /sonnette/i.test(n.title);
+}
 
 function relTime(ts: number): string {
   const diff = Math.max(0, Math.floor(Date.now() / 1000) - ts);
@@ -27,15 +60,19 @@ function relTime(ts: number): string {
   return `${d.toLocaleDateString("fr-FR", { day: "numeric", month: "short" })} · ${hhmm}`;
 }
 
-function catIcon(cat: string): string {
+function catIcon(cat: string, title = ""): string {
+  if (cat === "doorbell" || /sonnette/i.test(title)) return ic("bell", 15);
   if (cat === "camera") return ic("cam", 15);
   if (cat === "network") return ic("wifi", 15);
   return ic("zap", 15);
 }
 
-function catHref(cat: string): string {
-  if (cat === "camera") return "#cameras";
-  if (cat === "network") return "#network";
+function catHref(n: NotificationItem): string {
+  if (isDoorbellItem(n) && n.entity_id?.startsWith("camera.")) {
+    return `#cameras/${encodeURIComponent(n.entity_id.replace(/^camera\./, ""))}`;
+  }
+  if (n.category === "camera") return `#cameras?event=${n.id}`;
+  if (n.category === "network") return "#network";
   return "#energy";
 }
 
@@ -45,6 +82,10 @@ export class NotifsPage implements Page {
   private iosPerm: NativePerm | null = null;
   private pushStatus: PushStatus | null = null;
   private pushMsg = "";
+  private prefs: MemberNotifPrefs = { ...DEFAULT_PREFS };
+  private prefsHome = "";
+  private prefsMsg = "";
+  private prefsOpen = false;
 
   mount(root: HTMLElement): void {
     this.root = root;
@@ -64,6 +105,13 @@ export class NotifsPage implements Page {
         </div>
       </div>
       <p class="nf-push-msg" data-b="push-msg" hidden></p>
+      <details class="zone nf-prefs" data-b="prefs-wrap">
+        <summary class="nf-prefs-sum">
+          <span>${ic("sliders", 14)} Mes préférences d’alertes</span>
+          <small data-b="prefs-summary">Personnaliser ce que je reçois</small>
+        </summary>
+        <div class="nf-prefs-body" data-b="prefs-body"></div>
+      </details>
       <div class="dm-pills" data-b="pills">
         ${CATS.map(([k, lbl]) => `<button type="button" class="dm-pill${this.cat === k ? " on" : ""}" data-ncat="${k}">${lbl}</button>`).join("")}
       </div>
@@ -75,9 +123,115 @@ export class NotifsPage implements Page {
       </dialog>
     </div>`;
     root.addEventListener("click", this.onClick);
+    root.addEventListener("change", this.onChange);
+    root.querySelector<HTMLDetailsElement>('[data-b="prefs-wrap"]')?.addEventListener("toggle", (ev) => {
+      this.prefsOpen = (ev.currentTarget as HTMLDetailsElement).open;
+    });
     void loadNotifs();
+    void loadHa();
+    void this.loadPrefs();
     void this.refreshNativeState();
     this.render();
+  }
+
+  async onRefresh(): Promise<void> {
+    await Promise.all([loadNotifs(), loadHa(), this.loadPrefs(), this.refreshNativeState()]);
+    this.render();
+  }
+
+  private async loadPrefs(): Promise<void> {
+    const hid = S.homeId;
+    const r = await getJSON<MemberNotifPrefs>(homeApi(hid, "/my-notif-prefs"));
+    if (r && hid === S.homeId) {
+      this.prefs = { ...DEFAULT_PREFS, ...r, muted_cameras: Array.isArray(r.muted_cameras) ? r.muted_cameras : [] };
+      this.prefsHome = hid;
+      this.renderPrefs();
+    }
+  }
+
+  private async savePrefs(): Promise<void> {
+    this.prefsMsg = "Enregistrement…";
+    this.renderPrefsStatus();
+    const res = await send<MemberNotifPrefs>("PUT", homeApi(S.homeId, "/my-notif-prefs"), this.prefs);
+    if (res.ok && res.data) {
+      this.prefs = { ...DEFAULT_PREFS, ...res.data, muted_cameras: Array.isArray(res.data.muted_cameras) ? res.data.muted_cameras : [] };
+      this.prefsMsg = "Enregistré ✓";
+    } else {
+      this.prefsMsg = res.error || "Erreur d’enregistrement";
+    }
+    this.renderPrefs();
+  }
+
+  private renderPrefsStatus(): void {
+    const el = this.root.querySelector<HTMLElement>('[data-b="prefs-msg"]');
+    if (el) {
+      el.textContent = this.prefsMsg;
+      el.hidden = !this.prefsMsg;
+    }
+  }
+
+  private renderPrefs(): void {
+    const body = this.root.querySelector<HTMLElement>('[data-b="prefs-body"]');
+    const sum = this.root.querySelector<HTMLElement>('[data-b="prefs-summary"]');
+    const wrap = this.root.querySelector<HTMLDetailsElement>('[data-b="prefs-wrap"]');
+    if (wrap) wrap.open = this.prefsOpen;
+    const p = this.prefs;
+    if (sum) {
+      if (!p.push_enabled) sum.textContent = "Alertes Push coupées pour moi";
+      else {
+        const off: string[] = [];
+        if (!p.doorbell) off.push("sonnette");
+        if (!p.camera_person) off.push("IA");
+        if (!p.camera_motion) off.push("mouvements");
+        if (!p.network) off.push("réseau");
+        if (!p.energy) off.push("énergie");
+        const muted = p.muted_cameras.length;
+        if (!off.length && !muted && !p.quiet_enabled) sum.textContent = "Toutes actives";
+        else {
+          const parts: string[] = [];
+          if (off.length) parts.push(`${off.join(", ")} off`);
+          if (muted) parts.push(`${muted} cam. muette${muted > 1 ? "s" : ""}`);
+          if (p.quiet_enabled) parts.push(`silence ${p.quiet_start}–${p.quiet_end}`);
+          sum.textContent = parts.join(" · ");
+        }
+      }
+    }
+    if (!body) return;
+    const cams = activeHa()?.cameras ?? [];
+    const mutedSet = new Set(p.muted_cameras);
+    const tog = (k: keyof MemberNotifPrefs, label: string, hint: string, disabled = false) =>
+      `<label class="nf-tog${disabled ? " dim" : ""}">
+        <span><b>${label}</b><small>${hint}</small></span>
+        <input type="checkbox" data-pref="${k}"${p[k] ? " checked" : ""}${disabled ? " disabled" : ""} />
+      </label>`;
+
+    body.innerHTML = `
+      <div class="nf-pref-grid">
+        ${tog("push_enabled", "Recevoir les alertes Push", "Réglage personnel — n’affecte pas les autres membres")}
+        ${tog("doorbell", "Sonnette (prioritaire)", "Alerte immédiate quand quelqu’un sonne", !p.push_enabled)}
+        ${tog("camera_person", "Personnes, animaux & véhicules", "Détections IA des caméras", !p.push_enabled)}
+        ${tog("camera_motion", "Mouvements caméras", "Passages détectés sans objet identifié", !p.push_enabled)}
+        ${tog("network", "Réseau & Freebox", "Nouvel appareil inconnu ou coupure", !p.push_enabled)}
+        ${tog("energy", "Énergie & Batteries", "Anomalies conso et batterie caméra faible", !p.push_enabled)}
+      </div>
+      ${cams.length ? `<div class="nf-pref-sec${!p.push_enabled ? " dim" : ""}">
+        <div class="nf-pref-cap">Caméras actives pour mes alertes</div>
+        <div class="nf-cam-chips">
+          ${cams.map((c) => {
+            const on = !mutedSet.has(c.entity_id);
+            return `<button type="button" class="nf-cam-chip${on ? " on" : ""}" data-pref-cam="${esc(c.entity_id)}" aria-pressed="${on}"${!p.push_enabled ? " disabled" : ""}><i></i>${esc(camName(c.name))}</button>`;
+          }).join("")}
+        </div>
+      </div>` : ""}
+      <div class="nf-pref-sec${!p.push_enabled ? " dim" : ""}">
+        ${tog("quiet_enabled", "Heures silencieuses", "Coupe les Push pendant la nuit", !p.push_enabled)}
+        ${p.quiet_enabled ? `<div class="nf-quiet-row">
+          <label>De <input type="time" data-pref-time="quiet_start" value="${esc(p.quiet_start)}"${!p.push_enabled ? " disabled" : ""} /></label>
+          <label>à <input type="time" data-pref-time="quiet_end" value="${esc(p.quiet_end)}"${!p.push_enabled ? " disabled" : ""} /></label>
+          <label class="nf-quiet-ring"><input type="checkbox" data-pref="quiet_allow_doorbell"${p.quiet_allow_doorbell ? " checked" : ""}${!p.push_enabled ? " disabled" : ""} /><span>Laisser passer la sonnette</span></label>
+        </div>` : ""}
+      </div>
+      <p class="nf-prefs-msg" data-b="prefs-msg"${this.prefsMsg ? "" : " hidden"}>${esc(this.prefsMsg)}</p>`;
   }
 
   private async refreshNativeState(): Promise<void> {
@@ -90,11 +244,13 @@ export class NotifsPage implements Page {
   }
 
   update(t: Topic): void {
-    if (t === "notifs" || t === "homes" || t === "ha") this.render();
+    if (t === "home" && this.prefsHome !== S.homeId) void this.loadPrefs();
+    if (t === "notifs" || t === "homes" || t === "ha" || t === "home") this.render();
   }
 
   unmount(): void {
     this.root.removeEventListener("click", this.onClick);
+    this.root.removeEventListener("change", this.onChange);
   }
 
   private renderOsBtn(): void {
@@ -145,6 +301,7 @@ export class NotifsPage implements Page {
 
   private render(): void {
     this.renderOsBtn();
+    this.renderPrefs();
     const data = activeNotifs();
     const h = activeHome();
     const title = this.root.querySelector('[data-b="title"]');
@@ -161,7 +318,11 @@ export class NotifsPage implements Page {
         : `Tout est à jour · événements IA caméras & réseau isolés sur ${h?.name ?? "cette maison"}`;
     }
 
-    const items: NotificationItem[] = this.cat === "all" ? all : all.filter((x) => x.category === this.cat);
+    const items: NotificationItem[] = this.cat === "all"
+      ? all
+      : this.cat === "doorbell"
+      ? all.filter((x) => isDoorbellItem(x))
+      : all.filter((x) => x.category === this.cat);
     if (!items.length) {
       listEl.innerHTML = `<div class="empty-big">${ic("bell", 20)}<span>Aucune notification${this.cat !== "all" ? " dans cette catégorie" : ""} pour le moment</span></div>`;
       return;
@@ -173,8 +334,8 @@ export class NotifsPage implements Page {
       const imgUrl = n.has_image ? homeApi(S.homeId, `/notifications/${n.id}/image`) : "";
       const vidUrl = n.has_video ? homeApi(S.homeId, `/notifications/${n.id}/video`) : "";
       const thumb = (imgUrl || vidUrl)
-        ? `<button type="button" class="nf-thumb" data-zoom="${esc(imgUrl)}" data-zvid="${esc(vidUrl)}" data-ztitle="${esc(n.title)}" data-zsub="${esc(`${detail} · ${relTime(n.ts)}`)}" aria-label="Agrandir ${esc(n.title)}">${imgUrl ? `<img src="${esc(imgUrl)}" alt="" loading="lazy" />` : catIcon(n.category)}</button>`
-        : `<span class="nf-ico">${catIcon(n.category)}</span>`;
+        ? `<button type="button" class="nf-thumb" data-zoom="${esc(imgUrl)}" data-zvid="${esc(vidUrl)}" data-ztitle="${esc(n.title)}" data-zsub="${esc(`${detail} · ${relTime(n.ts)}`)}" aria-label="Agrandir ${esc(n.title)}">${imgUrl ? `<img src="${esc(imgUrl)}" alt="" loading="lazy" />` : catIcon(n.category, n.title)}</button>`
+        : `<span class="nf-ico">${catIcon(n.category, n.title)}</span>`;
       return `
       <div class="nf-row${n.read ? "" : " unread"}${n.severity === "alert" ? " sev-alert" : ""}">
         ${thumb}
@@ -183,7 +344,7 @@ export class NotifsPage implements Page {
           ${detail ? `<p class="nf-det">${esc(detail)}</p>` : ""}
         </div>
         <div class="nf-acts">
-          <a class="btn sm" href="${catHref(n.category)}">Voir</a>
+          <a class="btn sm" href="${catHref(n)}">${isDoorbellItem(n) ? "Direct" : "Voir"}</a>
           ${!n.read ? `<button type="button" class="btn sm" data-read="${n.id}" aria-label="Marquer comme lu">${ic("check", 13)}</button>` : ""}
           <button type="button" class="ibtn" data-del="${n.id}" aria-label="Supprimer">${ic("x", 14)}</button>
         </div>
@@ -191,8 +352,35 @@ export class NotifsPage implements Page {
     }).join("");
   }
 
+  private onChange = (e: Event) => {
+    const t = e.target as HTMLInputElement;
+    if (t.dataset.pref) {
+      const key = t.dataset.pref as keyof MemberNotifPrefs;
+      if (typeof this.prefs[key] === "boolean") {
+        (this.prefs as unknown as Record<string, unknown>)[key] = t.checked;
+        void this.savePrefs();
+      }
+      return;
+    }
+    if (t.dataset.prefTime && /^\d{2}:\d{2}$/.test(t.value)) {
+      const key = t.dataset.prefTime as "quiet_start" | "quiet_end";
+      this.prefs[key] = t.value;
+      void this.savePrefs();
+    }
+  };
+
   private onClick = async (e: Event) => {
     const t = e.target as HTMLElement;
+    const camChip = t.closest<HTMLButtonElement>("[data-pref-cam]");
+    if (camChip && !camChip.disabled) {
+      const eid = camChip.dataset.prefCam!;
+      const cur = new Set(this.prefs.muted_cameras);
+      if (cur.has(eid)) cur.delete(eid);
+      else cur.add(eid);
+      this.prefs.muted_cameras = Array.from(cur);
+      void this.savePrefs();
+      return;
+    }
     const zoom = t.closest<HTMLButtonElement>("[data-zoom]");
     if (zoom) {
       const dlg = this.root.querySelector<HTMLDialogElement>('[data-b="lb"]');

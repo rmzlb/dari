@@ -313,16 +313,66 @@ async fn main() {
                 }
                 // Evaluate per-camera trigger rules (enabled, event types, Paris schedule, cooldown)
                 let cam_cfg = db_state.db.get_camera_config(&target_home, &hit.entity_id);
+                let is_doorbell_hit = hit.title.to_lowercase().contains("sonnette");
                 if hit.category == "camera" && !hit.title.starts_with("Batterie") {
-                    if !cam_cfg.enabled {
+                    if !cam_cfg.enabled && !is_doorbell_hit {
                         return;
                     }
                     let tl = hit.title.to_lowercase();
-                    if tl.contains("personne") && !cam_cfg.notify_person { return; }
-                    if tl.contains("mouvement") && !cam_cfg.notify_motion { return; }
-                    if (tl.contains("son") || tl.contains("sonnette")) && !cam_cfg.notify_sound { return; }
-                    if !in_camera_schedule(&cam_cfg) {
-                        return;
+                    if !is_doorbell_hit {
+                        if tl.contains("personne") && !cam_cfg.notify_person { return; }
+                        if tl.contains("mouvement") && !cam_cfg.notify_motion { return; }
+                        if tl.contains("son") && !cam_cfg.notify_sound { return; }
+                        if !in_camera_schedule(&cam_cfg) {
+                            return;
+                        }
+                    }
+                    // Deduplication bridge: if <1s Blink FCM live push already created a notification
+                    // within the last 5 minutes without its USB MP4 yet, upgrade THAT notification with
+                    // the real Sync Module 2 USB clip instead of spamming a duplicate alert!
+                    if !hit.is_live_push && hit.nest_event_id.is_none() && hit.entity_id.starts_with("camera.") {
+                        if let Some(existing_nid) = db_state.db.find_recent_camera_notif_without_video(&target_home, &hit.entity_id, 300) {
+                            let st_up = db_state.clone();
+                            let u = ha_url_cb.clone();
+                            let t = ha_tok_cb.clone();
+                            let home_dir = target_home.clone();
+                            let cam_eid = hit.entity_id.clone();
+                            let hit_name_m = hit.name.clone();
+                            let keep_title = is_doorbell_hit;
+                            tokio::spawn(async move {
+                                let base_dir = st_up.config_path.parent().unwrap_or(std::path::Path::new(".")).join("events").join(&home_dir);
+                                let jpg_dest = base_dir.join(format!("{existing_nid}.jpg"));
+                                let mp4_dest = base_dir.join(format!("{existing_nid}.mp4"));
+                                if ha::save_blink_video(&st_up.http, &u, &t, &cam_eid, &mp4_dest).await {
+                                    clip::normalize_h264(&mp4_dest).await;
+                                    let _ = st_up.db.set_notification_video(existing_nid, &mp4_dest.to_string_lossy());
+                                    emit_cam_event(&st_up, &home_dir, serde_json::json!({ "kind": "media", "id": existing_nid, "entity_id": cam_eid, "has_video": true }));
+                                    info!("Attached delayed Blink USB MP4 to live-push notif #{existing_nid} -> {}", mp4_dest.display());
+                                    if clip::is_flat_or_missing(&jpg_dest).await && clip::thumbnail_from_clip(&mp4_dest, &jpg_dest).await {
+                                        if let Ok(raw_jpg) = std::fs::read(&jpg_dest) {
+                                            if let Some(yres) = frigate::classify_snapshot_yolox(&st_up.http, &raw_jpg, 0.42).await {
+                                                if let Some(ann) = yres.annotated_jpg {
+                                                    let _ = std::fs::write(&jpg_dest, &ann);
+                                                }
+                                                if !keep_title {
+                                                    if let Some(top) = yres.detections.first() {
+                                                        let (new_title, new_sev) = frigate::format_yolox_hit_fr(top);
+                                                        let summary = yres.detections.iter().take(3).map(|d| format!("{} {:.0} %", d.label_fr, d.score * 100.0)).collect::<Vec<_>>().join(", ");
+                                                        let new_detail = format!("{hit_name_m} · IA locale ({summary})");
+                                                        let _ = st_up.db.update_notification_summary(existing_nid, &new_title, new_sev, &new_detail);
+                                                        let meta_s = frigate::build_notif_meta(&yres.detections, yres.frame_motion_pct, None, None);
+                                                        let _ = st_up.db.set_notification_meta(existing_nid, &meta_s);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let _ = st_up.db.set_notification_image(existing_nid, &jpg_dest.to_string_lossy());
+                                        emit_cam_event(&st_up, &home_dir, serde_json::json!({ "kind": "media", "id": existing_nid, "entity_id": cam_eid, "has_image": true }));
+                                    }
+                                }
+                            });
+                            return;
+                        }
                     }
                     // On-demand PIR wake (community best practice for battery cameras): wake Frigate briefly then auto-sleep!
                     if cam_cfg.power_mode == "battery_pir" {
@@ -347,7 +397,8 @@ async fn main() {
                     }
                     let now_s = Utc::now().timestamp();
                     let last_s = db_state.db.last_notification_ts(&target_home, &hit.entity_id);
-                    if cam_cfg.cooldown_sec > 0 && now_s - last_s < cam_cfg.cooldown_sec {
+                    let min_cd = if is_doorbell_hit { 6 } else { cam_cfg.cooldown_sec };
+                    if min_cd > 0 && now_s - last_s < min_cd {
                         return;
                     }
                 }
@@ -398,13 +449,20 @@ async fn main() {
                             let hit_title_low = hit.title.to_lowercase();
                             let hit_name_m = hit.name.clone();
                             let is_nest_ev = neid.is_some();
+                            let is_blink_live_push = hit.is_live_push && !is_nest_ev;
+                            let is_doorbell_m = is_doorbell_hit;
                             tokio::spawn(async move {
                                 let base_dir = st_img.config_path.parent().unwrap_or(std::path::Path::new(".")).join("events").join(&home_dir);
                                 let jpg_dest = base_dir.join(format!("{nid}.jpg"));
                                 let mp4_dest = base_dir.join(format!("{nid}.mp4"));
+                                // For <1s Blink FCM live push (doorbell ring / instant motion), dispatch the iOS push
+                                // IMMEDIATELY before waiting for Blink Sync Module 2 to finish recording the clip!
+                                if is_blink_live_push {
+                                    dispatch_push_for_notification(&st_img, &home_dir, nid).await;
+                                }
                                 let got_ha_img = ha::save_event_snapshot(&st_img.http, &u, &t, &cam_eid, ndid.as_deref(), neid.as_deref(), &jpg_dest).await;
                                 if got_ha_img {
-                                    if !is_nest_ev {
+                                    if !is_nest_ev && !is_doorbell_m {
                                         if let Ok(raw_jpg) = std::fs::read(&jpg_dest) {
                                             if let Some(yres) = frigate::classify_snapshot_yolox(&st_img.http, &raw_jpg, 0.42).await {
                                                 if let Some(ann) = yres.annotated_jpg {
@@ -432,7 +490,9 @@ async fn main() {
                                     emit_cam_event(&st_img, &home_dir, serde_json::json!({ "kind": "media", "id": nid, "entity_id": cam_eid, "has_image": true }));
                                     info!("Archived native HA event image #{nid} -> {}", jpg_dest.display());
                                 }
-                                dispatch_push_for_notification(&st_img, &home_dir, nid).await;
+                                if !is_blink_live_push {
+                                    dispatch_push_for_notification(&st_img, &home_dir, nid).await;
+                                }
                                 let mut got_nest_mp4 = false;
                                 if let (Some(did), Some(eid)) = (ndid.as_deref(), neid.as_deref()) {
                                     if ha::save_nest_event_clip(&st_img.http, &u, &t, did, eid, &mp4_dest).await {
@@ -477,12 +537,10 @@ async fn main() {
                                         },
                                     ).await;
                                 } else if !is_nest_ev && cam_eid.starts_with("camera.") {
-                                    // For Blink PIR motion events, ALWAYS prefer the REAL clip recorded by Blink
-                                    // (`blink.save_video` from Sync Module USB / cloud), then rebuild thumbnail & run
-                                    // local YOLOX-s if HA had no thumbnail (e.g. Doorbell). Fall back to live RAM
-                                    // pre-roll only if save_video is unavailable AND the camera is actively streaming.
+                                    // For <1s Blink FCM live push, the Sync Module 2 clip isn't written yet at t=0s;
+                                    // the next HA USB manifest poll will automatically attach it via dedup upgrade!
                                     let mut got_blink_mp4 = false;
-                                    if ha::save_blink_video(&st_img.http, &u, &t, &cam_eid, &mp4_dest).await {
+                                    if !is_blink_live_push && ha::save_blink_video(&st_img.http, &u, &t, &cam_eid, &mp4_dest).await {
                                         got_blink_mp4 = true;
                                         clip::normalize_h264(&mp4_dest).await;
                                         let _ = st_img.db.set_notification_video(nid, &mp4_dest.to_string_lossy());
@@ -1006,6 +1064,7 @@ async fn main() {
         .route("/api/homes/{id}/notifications/{nid}", delete(api_home_notification_delete))
         .route("/api/homes/{id}/notifications/{nid}/image", get(api_home_notification_image))
         .route("/api/homes/{id}/notifications/{nid}/video", get(api_home_notification_video))
+        .route("/api/homes/{id}/my-notif-prefs", get(api_home_my_notif_prefs_get).put(api_home_my_notif_prefs_put))
         .route("/api/push/status", get(api_push_status))
         .route("/api/push/register", post(api_push_register).delete(api_push_unregister))
         .route("/api/push/test", post(api_push_test))
@@ -3220,6 +3279,83 @@ async fn api_home_notifications_read(
     })))
 }
 
+fn member_prefs_allow(prefs: &db::MemberNotifPrefs, notif: &db::NotificationRecord) -> bool {
+    if !prefs.push_enabled {
+        return false;
+    }
+    if let Some(ref eid) = notif.entity_id {
+        if prefs.muted_cameras.iter().any(|m| m == eid) {
+            return false;
+        }
+    }
+    let tl = notif.title.to_lowercase();
+    let is_doorbell = notif.category == "doorbell" || tl.contains("sonnette");
+    let is_battery = tl.contains("batterie");
+    let is_ai_obj = tl.contains("personne")
+        || tl.contains("animal")
+        || tl.contains("véhicule")
+        || tl.contains("vehicule")
+        || tl.contains("colis")
+        || tl.contains("chien")
+        || tl.contains("chat")
+        || tl.contains("voiture")
+        || tl.contains("vélo");
+
+    let cat_ok = if is_doorbell {
+        prefs.doorbell
+    } else if is_battery || notif.category == "energy" {
+        prefs.energy
+    } else if notif.category == "network" {
+        prefs.network
+    } else if notif.category == "camera" {
+        if is_ai_obj { prefs.camera_person } else { prefs.camera_motion }
+    } else {
+        true
+    };
+    if !cat_ok {
+        return false;
+    }
+    if prefs.quiet_enabled && in_paris_schedule(&prefs.quiet_start, &prefs.quiet_end) {
+        if !(is_doorbell && prefs.quiet_allow_doorbell) {
+            return false;
+        }
+    }
+    true
+}
+
+async fn api_home_my_notif_prefs_get(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<db::MemberNotifPrefs>, StatusCode> {
+    let cur = current_user_email(&headers);
+    if st.db.get_member_role(&id, cur.as_deref()).is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let email = cur.unwrap_or_else(|| "local@dari".to_string());
+    Ok(Json(st.db.get_member_notif_prefs(&id, &email)))
+}
+
+async fn api_home_my_notif_prefs_put(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(mut prefs): Json<db::MemberNotifPrefs>,
+) -> Result<Json<db::MemberNotifPrefs>, StatusCode> {
+    let cur = current_user_email(&headers);
+    if st.db.get_member_role(&id, cur.as_deref()).is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let email = cur.unwrap_or_else(|| "local@dari".to_string());
+    prefs.muted_cameras.retain(|s| s.starts_with("camera.") && s.len() <= 128);
+    prefs.muted_cameras.sort();
+    prefs.muted_cameras.dedup();
+    if prefs.quiet_start.len() != 5 { prefs.quiet_start = "23:00".to_string(); }
+    if prefs.quiet_end.len() != 5 { prefs.quiet_end = "07:00".to_string(); }
+    st.db.set_member_notif_prefs(&id, &email, &prefs).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(prefs))
+}
+
 async fn dispatch_push_for_notification(st: &Arc<AppState>, home_id: &str, nid: i64) {
     let Some(notif) = st.db.get_notification_by_id(home_id, nid) else {
         return;
@@ -3232,7 +3368,15 @@ async fn dispatch_push_for_notification(st: &Arc<AppState>, home_id: &str, nid: 
     let Some(apns_cfg) = push::ApnsConfig::from_secrets(&sec, cfg_dir) else {
         return;
     };
-    let devices = st.db.list_push_devices_for_home(home_id);
+    let devices: Vec<(db::PushDevice, usize)> = st
+        .db
+        .list_push_devices_for_home(home_id)
+        .into_iter()
+        .filter(|(dev, _)| {
+            let prefs = st.db.get_member_notif_prefs(home_id, &dev.user_email);
+            member_prefs_allow(&prefs, &notif)
+        })
+        .collect();
     if devices.is_empty() {
         return;
     }

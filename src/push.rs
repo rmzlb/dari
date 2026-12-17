@@ -184,7 +184,20 @@ impl PushClient {
             }
         };
 
-        let target_url = if alert.category == "camera" && alert.notification_id > 0 {
+        let is_doorbell = alert.category == "doorbell"
+            || alert.title.to_lowercase().contains("sonnette");
+        let target_url = if is_doorbell {
+            if let Some(ref eid) = alert.entity_id {
+                let slug = eid.trim_start_matches("camera.");
+                if !slug.is_empty() {
+                    format!("/#cameras/{slug}")
+                } else {
+                    format!("/#cameras?event={}", alert.notification_id)
+                }
+            } else {
+                "/#cameras".to_string()
+            }
+        } else if alert.category == "camera" && alert.notification_id > 0 {
             format!("/#cameras?event={}", alert.notification_id)
         } else if alert.category == "network" {
             "/#network".to_string()
@@ -215,7 +228,7 @@ impl PushClient {
         } else {
             format!("dari-test-{}", Utc::now().timestamp())
         };
-        let interruption = if alert.severity == "alert" { "time-sensitive" } else { "active" };
+        let interruption = if is_doorbell || alert.severity == "alert" { "time-sensitive" } else { "active" };
 
         for (dev, badge) in devices {
             if dev.platform != "ios" {
@@ -246,7 +259,7 @@ impl PushClient {
                     "mutable-content": 1,
                     "thread-id": clamp_str(&thread_id, 64),
                     "interruption-level": interruption,
-                    "category": if alert.category == "camera" { "DARI_CAMERA" } else { "DARI_ALERT" },
+                    "category": if is_doorbell { "DARI_DOORBELL" } else if alert.category == "camera" { "DARI_CAMERA" } else { "DARI_ALERT" },
                 },
                 "dari": dari_meta,
             });

@@ -243,6 +243,55 @@ pub struct PushDevice {
     pub updated_at: i64,
 }
 
+fn default_quiet_start() -> String { "23:00".to_string() }
+fn default_quiet_end() -> String { "07:00".to_string() }
+
+/// Per-member, per-home notification preferences so each household member chooses
+/// independently which alerts & cameras reach their phone.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemberNotifPrefs {
+    #[serde(default = "default_true_db")]
+    pub push_enabled: bool,
+    #[serde(default = "default_true_db")]
+    pub doorbell: bool,
+    #[serde(default = "default_true_db")]
+    pub camera_person: bool,
+    #[serde(default = "default_true_db")]
+    pub camera_motion: bool,
+    #[serde(default = "default_true_db")]
+    pub network: bool,
+    #[serde(default = "default_true_db")]
+    pub energy: bool,
+    #[serde(default)]
+    pub muted_cameras: Vec<String>,
+    #[serde(default)]
+    pub quiet_enabled: bool,
+    #[serde(default = "default_quiet_start")]
+    pub quiet_start: String,
+    #[serde(default = "default_quiet_end")]
+    pub quiet_end: String,
+    #[serde(default = "default_true_db")]
+    pub quiet_allow_doorbell: bool,
+}
+
+impl Default for MemberNotifPrefs {
+    fn default() -> Self {
+        Self {
+            push_enabled: true,
+            doorbell: true,
+            camera_person: true,
+            camera_motion: true,
+            network: true,
+            energy: true,
+            muted_cameras: Vec::new(),
+            quiet_enabled: false,
+            quiet_start: default_quiet_start(),
+            quiet_end: default_quiet_end(),
+            quiet_allow_doorbell: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotificationRecord {
     pub id: i64,
@@ -488,6 +537,13 @@ impl Db {
                 updated_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_push_devices_email ON push_devices(lower(user_email));
+            CREATE TABLE IF NOT EXISTS member_notif_prefs (
+                home_id TEXT NOT NULL,
+                user_email TEXT NOT NULL,
+                prefs_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (home_id, user_email)
+            );
             CREATE TABLE IF NOT EXISTS camera_configs (
                 entity_id TEXT PRIMARY KEY,
                 home_id TEXT NOT NULL,
@@ -2338,6 +2394,47 @@ impl Db {
         c.execute(
             "UPDATE push_devices SET apns_env = ?1, updated_at = ?2 WHERE token = ?3",
             params![apns_env, Utc::now().timestamp(), token],
+        )?;
+        Ok(())
+    }
+
+    pub fn find_recent_camera_notif_without_video(&self, home_id: &str, entity_id: &str, max_age_sec: i64) -> Option<i64> {
+        let c = self.conn.lock().unwrap();
+        let cutoff = Utc::now().timestamp() - max_age_sec;
+        c.query_row(
+            "SELECT id FROM notifications
+             WHERE home_id = ?1 AND entity_id = ?2 AND ts >= ?3
+               AND (video_path IS NULL OR video_path = '')
+             ORDER BY id DESC LIMIT 1",
+            params![home_id, entity_id, cutoff],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+    }
+
+    pub fn get_member_notif_prefs(&self, home_id: &str, user_email: &str) -> MemberNotifPrefs {
+        let c = self.conn.lock().unwrap();
+        let email = user_email.trim().to_lowercase();
+        let raw: Option<String> = c
+            .query_row(
+                "SELECT prefs_json FROM member_notif_prefs WHERE home_id = ?1 AND lower(user_email) = ?2",
+                params![home_id, email],
+                |r| r.get(0),
+            )
+            .ok();
+        raw.and_then(|s| serde_json::from_str::<MemberNotifPrefs>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_member_notif_prefs(&self, home_id: &str, user_email: &str, prefs: &MemberNotifPrefs) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        let email = user_email.trim().to_lowercase();
+        let json = serde_json::to_string(prefs).unwrap_or_else(|_| "{}".to_string());
+        c.execute(
+            "INSERT INTO member_notif_prefs (home_id, user_email, prefs_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(home_id, user_email) DO UPDATE SET prefs_json = excluded.prefs_json, updated_at = excluded.updated_at",
+            params![home_id, email, json, Utc::now().timestamp()],
         )?;
         Ok(())
     }

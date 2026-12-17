@@ -2097,6 +2097,7 @@ pub struct HaEventHit {
     pub severity: String,
     pub nest_device_id: Option<String>,
     pub nest_event_id: Option<String>,
+    pub is_live_push: bool,
 }
 
 /// Fetches the real event thumbnail/image from Home Assistant (Nest event_media or camera_proxy)
@@ -2477,6 +2478,64 @@ pub async fn run_event_listener(
             }
         }
 
+        // Also index Blink camera_id & normalized names from /api/states so <1s blink_live_events
+        // pushes (button_press / motion) match camera.* entities even with French accents.
+        let mut blink_id_to_cam: HashMap<String, (String, String)> = HashMap::new();
+        let mut blink_name_to_cam: HashMap<String, (String, String)> = HashMap::new();
+        let mut default_doorbell_cam: Option<(String, String)> = None;
+        let fold_cam_key = |s: &str| -> String {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect()
+        };
+        if let Ok(resp) = reqwest::Client::new()
+            .get(format!("{}/api/states", clean_base(&ha_url)))
+            .bearer_auth(ha_token.trim())
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+        {
+            if let Ok(arr) = resp.json::<Vec<Value>>().await {
+                for st in arr {
+                    let eid = st.get("entity_id").and_then(|s| s.as_str()).unwrap_or("");
+                    if !eid.starts_with("camera.") {
+                        continue;
+                    }
+                    let a = st.get("attributes");
+                    let nm = a
+                        .and_then(|x| x.get("friendly_name").or_else(|| x.get("name")))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or(eid)
+                        .trim()
+                        .to_string();
+                    let cam_id = a
+                        .and_then(|x| x.get("camera_id"))
+                        .and_then(|v| v.as_str().map(String::from).or_else(|| v.as_i64().map(|n| n.to_string())))
+                        .unwrap_or_default();
+                    let ctype = a
+                        .and_then(|x| x.get("type"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !cam_id.is_empty() {
+                        blink_id_to_cam.insert(cam_id, (eid.to_string(), nm.clone()));
+                    }
+                    let fk = fold_cam_key(&nm);
+                    if !fk.is_empty() {
+                        blink_name_to_cam.insert(fk, (eid.to_string(), nm.clone()));
+                    }
+                    let slug_k = fold_cam_key(eid.trim_start_matches("camera."));
+                    if !slug_k.is_empty() {
+                        blink_name_to_cam.entry(slug_k).or_insert_with(|| (eid.to_string(), nm.clone()));
+                    }
+                    if ctype == "lotus" || ctype == "doorbell" || eid.contains("sonnette") || eid.contains("doorbell") {
+                        default_doorbell_cam = Some((eid.to_string(), nm));
+                    }
+                }
+            }
+        }
+
         let Ok((stream, _)) = tokio_tungstenite::connect_async(&ws_url).await else {
             tokio::time::sleep(Duration::from_secs(10)).await;
             continue;
@@ -2498,9 +2557,10 @@ pub async fn run_event_listener(
                 continue;
             }
         }
-        // Subscribe to BOTH nest_event (carries nest_event_id for real snapshots!) and state_changed
+        // Subscribe to nest_event (Google Pub/Sub), state_changed (HA sensors), and blink_live_events_event (<1s Blink FCM push!)
         let _ = tx.send(TgMsg::Text(json!({"id": 1, "type": "subscribe_events", "event_type": "nest_event"}).to_string().into())).await;
         let _ = tx.send(TgMsg::Text(json!({"id": 2, "type": "subscribe_events", "event_type": "state_changed"}).to_string().into())).await;
+        let _ = tx.send(TgMsg::Text(json!({"id": 3, "type": "subscribe_events", "event_type": "blink_live_events_event"}).to_string().into())).await;
         info!("HA real-time event listener connected ({ws_url}, {} cameras indexed)", dev_to_cam.len());
 
         while let Some(Ok(msg)) = rx.next().await {
@@ -2542,6 +2602,67 @@ pub async fn run_event_listener(
                     severity: sev.into(),
                     nest_device_id: Some(did.to_string()),
                     nest_event_id: nest_eid,
+                    is_live_push: true,
+                });
+                continue;
+            }
+
+            // 1b. Real-time Blink FCM push (<1s doorbell button_press & camera_motion via blink_live_events!)
+            if ev_bus_type == "blink_live_events_event" {
+                let Some(data) = v.pointer("/event/data") else { continue };
+                let cls = data.get("classification").and_then(|s| s.as_str()).unwrap_or("");
+                let ev_type = data.get("event_type").and_then(|s| s.as_str()).unwrap_or("");
+                let cam_id = data.get("camera_id").and_then(|s| s.as_str()).unwrap_or("");
+                let raw_name = data.get("camera_name").and_then(|s| s.as_str()).unwrap_or("").trim();
+
+                let is_doorbell = cls == "doorbell_press" || ev_type == "button_press";
+                let is_motion = cls == "camera_motion" || ev_type == "pir" || ev_type == "cam2sm_motion";
+                if !is_doorbell && !is_motion {
+                    continue;
+                }
+
+                let resolved = (!cam_id.is_empty()).then(|| blink_id_to_cam.get(cam_id).cloned()).flatten()
+                    .or_else(|| {
+                        let fk = fold_cam_key(raw_name);
+                        if fk.is_empty() { None } else { blink_name_to_cam.get(&fk).cloned() }
+                    })
+                    .or_else(|| if is_doorbell { default_doorbell_cam.clone() } else { None });
+
+                let (cam_eid, cam_name) = resolved.unwrap_or_else(|| {
+                    let fallback_name = if raw_name.is_empty() {
+                        if is_doorbell { "Sonnette".to_string() } else { "Caméra Blink".to_string() }
+                    } else {
+                        raw_name.to_string()
+                    };
+                    let slug = fold_cam_key(&fallback_name);
+                    (format!("camera.{}", if slug.is_empty() { "blink" } else { &slug }), fallback_name)
+                });
+
+                let (title, severity, detail) = if is_doorbell {
+                    (
+                        "Sonnette · Quelqu’un à la porte".to_string(),
+                        "alert".to_string(),
+                        format!("{cam_name} · appel en direct"),
+                    )
+                } else {
+                    (
+                        "Mouvement détecté".to_string(),
+                        "info".to_string(),
+                        format!("{cam_name} · alerte temps réel"),
+                    )
+                };
+
+                on_event(HaEventHit {
+                    category: "camera".into(),
+                    entity_id: cam_eid.clone(),
+                    alt_entity_id: format!("blink_live.{cam_eid}"),
+                    name: cam_name,
+                    title,
+                    detail,
+                    severity,
+                    nest_device_id: None,
+                    nest_event_id: None,
+                    is_live_push: true,
                 });
                 continue;
             }
@@ -2576,6 +2697,7 @@ pub async fn run_event_listener(
                             severity: "alert".into(),
                             nest_device_id: None,
                             nest_event_id: None,
+                            is_live_push: false,
                         });
                     } else if pct <= 20.0 && prev < 1 {
                         batt_level.insert(eid.to_string(), 1);
@@ -2589,6 +2711,7 @@ pub async fn run_event_listener(
                             severity: "info".into(),
                             nest_device_id: None,
                             nest_event_id: None,
+                            is_live_push: false,
                         });
                     }
                 }
@@ -2608,16 +2731,18 @@ pub async fn run_event_listener(
                         let cam_eid = format!("camera.{slug}");
                         if let Some((_, cam_name)) = dev_to_cam.values().find(|(c, _)| c == &cam_eid) {
                             let clean_name = cam_name.trim().to_string();
+                            let is_doorbell_cam = cam_eid.contains("sonnette") || cam_eid.contains("doorbell");
                             on_event(HaEventHit {
                                 category: "camera".into(),
                                 entity_id: cam_eid,
                                 alt_entity_id: eid.to_string(),
                                 name: clean_name.clone(),
-                                title: "Mouvement détecté".into(),
+                                title: if is_doorbell_cam { "Sonnette déclenchée".into() } else { "Mouvement détecté".into() },
                                 detail: format!("{clean_name} · détection caméra"),
-                                severity: "info".into(),
+                                severity: if is_doorbell_cam { "alert".into() } else { "info".into() },
                                 nest_device_id: None,
                                 nest_event_id: None,
+                                is_live_push: false,
                             });
                             on_event(HaEventHit {
                                 category: "pir_trigger".into(),
@@ -2629,6 +2754,7 @@ pub async fn run_event_listener(
                                 severity: "info".into(),
                                 nest_device_id: None,
                                 nest_event_id: None,
+                                is_live_push: false,
                             });
                             continue;
                         }
@@ -2651,6 +2777,7 @@ pub async fn run_event_listener(
                                 severity: "warn".into(),
                                 nest_device_id: None,
                                 nest_event_id: None,
+                                is_live_push: false,
                             });
                             continue;
                         }
@@ -2675,6 +2802,7 @@ pub async fn run_event_listener(
                             severity: "info".into(),
                             nest_device_id: None,
                             nest_event_id: None,
+                            is_live_push: false,
                         });
                     }
                 }
@@ -2712,6 +2840,7 @@ pub async fn run_event_listener(
                     severity: sev.into(),
                     nest_device_id: None,
                     nest_event_id: None,
+                    is_live_push: true,
                 });
             }
         }
