@@ -18,7 +18,7 @@ interface CatalogItem {
 }
 
 const POPULAR_DOMAINS = [
-  "blink", "nest", "daikin", "melcloud", "overkiz", "atlantic", "tuya", "smartlife",
+  "blink", "nest", "panasonic_cc", "daikin", "melcloud", "overkiz", "atlantic", "tuya", "smartlife",
   "tplink", "hue", "nuki", "shelly", "reolink", "netatmo", "tado", "sonos",
   "apple_tv", "devialet", "somfy", "sensibo", "switchbot", "ring", "eufy", "zigbee",
 ];
@@ -41,7 +41,7 @@ function matchesCat(it: CatalogItem, cat: CatFilter): boolean {
   if (cat === "all") return true;
   if (cat === "popular") return POPULAR_DOMAINS.includes(it.domain) || POPULAR_DOMAINS.includes(it.handler);
   const joined = `${it.categories.join(" ")} ${it.domain} ${it.name}`.toLowerCase();
-  if (cat === "climate") return /climate|hvac|thermostat|heating|air_condition|daikin|melcloud|overkiz|netatmo|tado|sensibo|nest/.test(joined);
+  if (cat === "climate") return /climate|hvac|thermostat|heating|air_condition|panasonic|daikin|melcloud|overkiz|netatmo|tado|sensibo|nest/.test(joined);
   if (cat === "camera") return /camera|doorbell|blink|reolink|ring|unifi|onvif|ezviz|imou|eufy/.test(joined);
   if (cat === "lighting") return /light|hue|lifx|nanoleaf|wiz|yeelight|ikea|tradfri|lutron/.test(joined);
   if (cat === "energy") return /energy|power|meter|solar|plug|switch|shelly|tplink|tuya|enphase|linky/.test(joined);
