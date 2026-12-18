@@ -39,7 +39,7 @@ pub struct ImportedHourlyBucket {
 }
 
 /// Camera detections closer than this belong to one incident.
-const INCIDENT_SEC: i64 = 120;
+const INCIDENT_SEC: i64 = 180;
 
 pub struct Db {
     conn: Mutex<Connection>,
@@ -245,9 +245,14 @@ pub struct PushDevice {
 
 fn default_quiet_start() -> String { "23:00".to_string() }
 fn default_quiet_end() -> String { "07:00".to_string() }
+fn default_night_start() -> String { "22:30".to_string() }
+fn default_night_end() -> String { "07:00".to_string() }
+fn default_push_cooldown() -> i64 { 180 }
 
 /// Per-member, per-home notification preferences so each household member chooses
-/// independently which alerts & cameras reach their phone.
+/// independently which alerts & cameras reach their phone (defaults to Scenario B:
+/// silent daytime recording while home is occupied on Freebox Wi-Fi, instant Person push
+/// when away or during night guard 22:30-07:00, Doorbell 24/7, 3-min anti-burst cooldown).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemberNotifPrefs {
     #[serde(default = "default_true_db")]
@@ -256,8 +261,20 @@ pub struct MemberNotifPrefs {
     pub doorbell: bool,
     #[serde(default = "default_true_db")]
     pub camera_person: bool,
-    #[serde(default = "default_true_db")]
+    #[serde(default)]
     pub camera_motion: bool,
+    #[serde(default)]
+    pub camera_vehicles: bool,
+    #[serde(default = "default_true_db")]
+    pub smart_presence: bool,
+    #[serde(default = "default_night_start")]
+    pub night_start: String,
+    #[serde(default = "default_night_end")]
+    pub night_end: String,
+    #[serde(default)]
+    pub presence_macs: Vec<String>,
+    #[serde(default = "default_push_cooldown")]
+    pub push_cooldown_sec: i64,
     #[serde(default = "default_true_db")]
     pub network: bool,
     #[serde(default = "default_true_db")]
@@ -280,7 +297,13 @@ impl Default for MemberNotifPrefs {
             push_enabled: true,
             doorbell: true,
             camera_person: true,
-            camera_motion: true,
+            camera_motion: false,
+            camera_vehicles: false,
+            smart_presence: true,
+            night_start: default_night_start(),
+            night_end: default_night_end(),
+            presence_macs: Vec::new(),
+            push_cooldown_sec: default_push_cooldown(),
             network: true,
             energy: true,
             muted_cameras: Vec::new(),

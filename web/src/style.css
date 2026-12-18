@@ -1511,5 +1511,55 @@ button, a, summary, input, select, textarea, label {
   background: rgba(12, 18, 14, .78);
 }
 
+/* Home Assistant-style Add Device catalog modal */
+.dm-add-dlg {
+  width: min(780px, calc(100vw - 24px));
+  max-height: min(84dvh, 720px);
+  padding: 18px;
+  display: none;
+  flex-direction: column;
+  gap: 12px;
+}
+.dm-add-dlg[open] { display: flex; }
+.dm-add-dlg-hd {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.dm-add-dlg-hd b { display: block; font-size: var(--t-md); font-weight: 600; color: var(--ink); }
+.dm-add-dlg-hd small { display: block; margin-top: 2px; font-size: var(--t-xs); color: var(--ink3); }
+.dm-dlg-search { max-width: none; min-width: 0; width: 100%; }
+.dm-dlg-grid { overflow-y: auto; flex: 1; padding-right: 2px; align-content: start; }
+
+/* Live Wi-Fi Presence status banner & cooldown select in Notifications */
+.nf-pres-bar {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  border: 1px solid var(--zline);
+  background: color-mix(in srgb, var(--zone) 70%, var(--bg));
+}
+.nf-pres-bar i { width: 9px; height: 9px; border-radius: 50%; margin-top: 4px; flex: none; background: var(--ok); }
+.nf-pres-bar.is-home { border-color: color-mix(in srgb, var(--ok) 35%, var(--zline)); background: color-mix(in srgb, var(--ok) 8%, transparent); }
+.nf-pres-bar.is-away i { background: var(--sol); }
+.nf-pres-bar.is-away { border-color: color-mix(in srgb, var(--sol) 40%, var(--zline)); background: color-mix(in srgb, var(--sol) 9%, transparent); }
+.nf-pres-bar.is-guard i { background: #a78bfa; }
+.nf-pres-bar.is-guard { border-color: rgba(167, 139, 250, .38); background: rgba(167, 139, 250, .09); }
+.nf-pres-bar span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.nf-pres-bar b { font: 600 var(--t-xs)/1.25 var(--f); color: var(--ink); }
+.nf-pres-bar small { font: 400 var(--t-xs)/1.35 var(--f); color: var(--ink2); }
+.nf-quiet-row select {
+  background: var(--bg);
+  color: var(--ink);
+  border: 1px solid var(--zline);
+  border-radius: 8px;
+  padding: 5px 8px;
+  font: 500 var(--t-xs)/1 var(--f);
+}
+
+
 
 

@@ -49,12 +49,25 @@ interface FlowStep {
 }
 
 const FALLBACK_LABELS: Record<string, string> = {
-  username: "Identifiant", password: "Mot de passe", email: "Email", host: "Adresse IP ou hôte",
-  port: "Port", pin: "Code PIN", code: "Code", api_key: "Clé API", token: "Jeton",
+  username: "Identifiant (email)", password: "Mot de passe", email: "Email", host: "Adresse IP ou hôte",
+  port: "Port", pin: "Code PIN", code: "Code", otp_code: "Code de vérification (2FA)",
+  accept_agreements: "J’accepte les conditions d’utilisation",
+  auto_power_on: "Allumer automatiquement l’appareil lors d’un réglage",
+  enable_daily_energy_sensor: "Suivre la consommation électrique quotidienne (kWh)",
+  force_enable_nanoe: "Forcer l’interrupteur Nanoe sur tous les splits",
+  use_panasonic_preset_names: "Noms Panasonic (Silencieux / Puissant au lieu d’Éco / Boost)",
+  device_fetch_interval: "Rafraîchissement état des clims (secondes)",
+  energy_fetch_interval: "Rafraîchissement consommation (secondes)",
+  api_key: "Clé API", token: "Jeton",
   name: "Nom", region: "Région", country: "Pays", hub: "Passerelle",
   client_id: "ID client", client_secret: "Secret client", project_id: "ID du projet Cloud",
   user_code: "Code utilisateur",
 };
+
+const PANASONIC_ADV_FIELDS = new Set([
+  "force_enable_nanoe", "use_panasonic_preset_names", "auto_power_on",
+  "device_fetch_interval", "energy_fetch_interval",
+]);
 
 const FALLBACK_REASONS: Record<string, string> = {
   invalid_auth: "Identifiants refusés", cannot_connect: "Connexion impossible",
@@ -217,8 +230,18 @@ export class HaFlow {
     this.clearPoll();
     this.renderedSig = `${step.type}|${step.step_id ?? ""}|${step.url ?? ""}|${step.progress_action ?? ""}`;
     const sid = step.step_id ?? "user";
-    const stepTitle = this.t(`step.${sid}.title`) ?? this.title;
-    const rawDesc = this.t(`step.${sid}.description`);
+    const stepTitle =
+      (this.handler === "panasonic_cc" && sid === "otp" ? "Vérification 2FA Panasonic" : undefined)
+      ?? (this.handler === "panasonic_cc" && sid === "agreements" ? "Conditions Panasonic Comfort Cloud" : undefined)
+      ?? this.t(`step.${sid}.title`)
+      ?? this.title;
+    const rawDesc =
+      (this.handler === "panasonic_cc" && sid === "user"
+        ? "Connectez votre compte **Panasonic Comfort Cloud** (recommandé : un 2e compte dédié auquel vous partagez vos clims dans l’app Panasonic pour ne pas déconnecter votre téléphone)."
+        : this.handler === "panasonic_cc" && sid === "otp"
+        ? "Saisissez le code à usage unique affiché dans votre application d’authentification (2FA)."
+        : undefined)
+      ?? this.t(`step.${sid}.description`);
     const descHtml = rawDesc ? `<div class="fl-desc">${renderHaText(rawDesc, step.description_placeholders)}</div>` : "";
 
     if (step.type === "create_entry") {
@@ -347,7 +370,17 @@ export class HaFlow {
       : "";
 
     const schema = step.data_schema ?? [];
-    const fields = schema.map((f) => this.fieldHtml(sid, f, errsMap, step.description_placeholders)).join("");
+    let fields = "";
+    if (this.handler === "panasonic_cc" && sid === "user") {
+      const mainFields = schema.filter((f) => !PANASONIC_ADV_FIELDS.has(f.name));
+      const advFields = schema.filter((f) => PANASONIC_ADV_FIELDS.has(f.name));
+      fields = mainFields.map((f) => this.fieldHtml(sid, f, errsMap, step.description_placeholders)).join("");
+      if (advFields.length) {
+        fields += `<details class="fl-exp"><summary>Options avancées (Nanoe, intervalles…)</summary><div class="fl-fields">${advFields.map((f) => this.fieldHtml(sid, f, errsMap, step.description_placeholders)).join("")}</div></details>`;
+      }
+    } else {
+      fields = schema.map((f) => this.fieldHtml(sid, f, errsMap, step.description_placeholders)).join("");
+    }
     const emptyHint = !fields && !descHtml
       ? `<p class="fl-desc">${step.last_step === false ? "Cliquez sur Suivant pour continuer." : "Cliquez sur Valider pour finaliser la connexion."}</p>`
       : "";
@@ -355,7 +388,7 @@ export class HaFlow {
     const body = `${errHtml}${descHtml}${fields ? `<div class="fl-fields">${fields}</div>` : emptyHint}`;
     const submitLabel =
       this.t(`step.${sid}.submit`)
-      ?? (sid === "2fa" ? "Valider le code 2FA" : step.last_step === false ? "Suivant →" : "Valider");
+      ?? (sid === "2fa" || sid === "otp" ? "Valider le code 2FA" : step.last_step === false ? "Suivant →" : "Valider");
 
     this.paint(
       stepTitle,
@@ -395,7 +428,8 @@ export class HaFlow {
     const rawDef = f.default ?? f.description?.suggested_value;
     const def = rawDef == null ? "" : String(rawDef);
     const labelTxt =
-      this.t(`step.${sid}.data.${f.name}`)
+      (this.handler === "panasonic_cc" && FALLBACK_LABELS[f.name] ? FALLBACK_LABELS[f.name] : undefined)
+      ?? this.t(`step.${sid}.data.${f.name}`)
       ?? this.t(`step.${sid}.sections.${f.name}.name`)
       ?? FALLBACK_LABELS[f.name]
       ?? f.name.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());

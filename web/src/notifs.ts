@@ -24,6 +24,12 @@ interface MemberNotifPrefs {
   doorbell: boolean;
   camera_person: boolean;
   camera_motion: boolean;
+  camera_vehicles: boolean;
+  smart_presence: boolean;
+  night_start: string;
+  night_end: string;
+  presence_macs: string[];
+  push_cooldown_sec: number;
   network: boolean;
   energy: boolean;
   muted_cameras: string[];
@@ -33,11 +39,35 @@ interface MemberNotifPrefs {
   quiet_allow_doorbell: boolean;
 }
 
+interface PresencePhone {
+  mac: string;
+  name: string;
+  present: boolean;
+  active: boolean;
+  last_seen: number;
+  tracked: boolean;
+}
+
+interface HomePresenceStatus {
+  available: boolean;
+  occupied: boolean;
+  active_phones: string[];
+  phones: PresencePhone[];
+  night_active: boolean;
+  grace_sec: number;
+}
+
 const DEFAULT_PREFS: MemberNotifPrefs = {
   push_enabled: true,
   doorbell: true,
   camera_person: true,
-  camera_motion: true,
+  camera_motion: false,
+  camera_vehicles: false,
+  smart_presence: true,
+  night_start: "22:30",
+  night_end: "07:00",
+  presence_macs: [],
+  push_cooldown_sec: 180,
   network: true,
   energy: true,
   muted_cameras: [],
@@ -85,6 +115,7 @@ export class NotifsPage implements Page {
   private pushStatus: PushStatus | null = null;
   private pushMsg = "";
   private prefs: MemberNotifPrefs = { ...DEFAULT_PREFS };
+  private presence: HomePresenceStatus | null = null;
   private prefsHome = "";
   private prefsMsg = "";
   private prefsOpen = false;
@@ -133,20 +164,35 @@ export class NotifsPage implements Page {
     void loadNotifs();
     void loadHa();
     void this.loadPrefs();
+    void this.loadPresence();
     void this.refreshNativeState();
     this.render();
   }
 
   async onRefresh(): Promise<void> {
-    await Promise.all([loadNotifs(), loadHa(), this.loadPrefs(), this.refreshNativeState()]);
+    await Promise.all([loadNotifs(), loadHa(), this.loadPrefs(), this.loadPresence(), this.refreshNativeState()]);
     this.render();
+  }
+
+  private async loadPresence(): Promise<void> {
+    const hid = S.homeId;
+    const r = await getJSON<HomePresenceStatus>(homeApi(hid, "/presence"));
+    if (r && hid === S.homeId) {
+      this.presence = r;
+      this.renderPrefs();
+    }
   }
 
   private async loadPrefs(): Promise<void> {
     const hid = S.homeId;
     const r = await getJSON<MemberNotifPrefs>(homeApi(hid, "/my-notif-prefs"));
     if (r && hid === S.homeId) {
-      this.prefs = { ...DEFAULT_PREFS, ...r, muted_cameras: Array.isArray(r.muted_cameras) ? r.muted_cameras : [] };
+      this.prefs = {
+        ...DEFAULT_PREFS,
+        ...r,
+        muted_cameras: Array.isArray(r.muted_cameras) ? r.muted_cameras : [],
+        presence_macs: Array.isArray(r.presence_macs) ? r.presence_macs : [],
+      };
       this.prefsHome = hid;
       this.renderPrefs();
     }
@@ -157,8 +203,14 @@ export class NotifsPage implements Page {
     this.renderPrefsStatus();
     const res = await send<MemberNotifPrefs>("PUT", homeApi(S.homeId, "/my-notif-prefs"), this.prefs);
     if (res.ok && res.data) {
-      this.prefs = { ...DEFAULT_PREFS, ...res.data, muted_cameras: Array.isArray(res.data.muted_cameras) ? res.data.muted_cameras : [] };
+      this.prefs = {
+        ...DEFAULT_PREFS,
+        ...res.data,
+        muted_cameras: Array.isArray(res.data.muted_cameras) ? res.data.muted_cameras : [],
+        presence_macs: Array.isArray(res.data.presence_macs) ? res.data.presence_macs : [],
+      };
       this.prefsMsg = "Enregistré ✓";
+      void this.loadPresence();
     } else {
       this.prefsMsg = res.error || "Erreur d’enregistrement";
     }
@@ -179,44 +231,75 @@ export class NotifsPage implements Page {
     const wrap = this.root.querySelector<HTMLDetailsElement>('[data-b="prefs-wrap"]');
     if (wrap) wrap.open = this.prefsOpen;
     const p = this.prefs;
+    const pr = this.presence;
     if (sum) {
       if (!p.push_enabled) sum.textContent = "Alertes Push coupées pour moi";
       else {
-        const off: string[] = [];
-        if (!p.doorbell) off.push("sonnette");
-        if (!p.camera_person) off.push("IA");
-        if (!p.camera_motion) off.push("mouvements");
-        if (!p.network) off.push("réseau");
-        if (!p.energy) off.push("énergie");
-        const muted = p.muted_cameras.length;
-        if (!off.length && !muted && !p.quiet_enabled) sum.textContent = "Toutes actives";
-        else {
-          const parts: string[] = [];
-          if (off.length) parts.push(`${off.join(", ")} off`);
-          if (muted) parts.push(`${muted} cam. muette${muted > 1 ? "s" : ""}`);
-          if (p.quiet_enabled) parts.push(`silence ${p.quiet_start}–${p.quiet_end}`);
-          sum.textContent = parts.join(" · ");
+        const parts: string[] = [];
+        if (p.smart_presence) {
+          if (pr?.night_active) parts.push(`Garde nuit active (${p.night_start}–${p.night_end})`);
+          else if (pr?.available && pr.occupied) parts.push("Maison occupée · jour silencieux");
+          else if (pr?.available) parts.push("Maison vide · surveillance active");
+          else parts.push(`Présence auto + nuit ${p.night_start}–${p.night_end}`);
         }
+        if (p.camera_person && !p.camera_motion && !p.camera_vehicles) parts.push("Personne seule");
+        if (p.push_cooldown_sec > 0) parts.push(`anti-rafale ${Math.round(p.push_cooldown_sec / 60)} min`);
+        if (p.muted_cameras.length) parts.push(`${p.muted_cameras.length} cam. muette${p.muted_cameras.length > 1 ? "s" : ""}`);
+        sum.textContent = parts.length ? parts.join(" · ") : "Toutes actives";
       }
     }
     if (!body) return;
     const cams = activeHa()?.cameras ?? [];
     const mutedSet = new Set(p.muted_cameras);
+    const macSet = new Set(p.presence_macs.map((m) => m.toUpperCase()));
     const tog = (k: keyof MemberNotifPrefs, label: string, hint: string, disabled = false) =>
       `<label class="nf-tog${disabled ? " dim" : ""}">
         <span><b>${label}</b><small>${hint}</small></span>
         <input type="checkbox" data-pref="${k}"${p[k] ? " checked" : ""}${disabled ? " disabled" : ""} />
       </label>`;
 
+    const presBadge = pr?.available
+      ? (pr.night_active
+        ? `<div class="nf-pres-bar is-guard"><i></i><span><b>Garde de nuit active (${esc(p.night_start)}–${esc(p.night_end)})</b><small>Push Personne actif même si un téléphone est sur le Wi-Fi · Sonnette 24h/24</small></span></div>`
+        : pr.occupied
+        ? `<div class="nf-pres-bar is-home"><i></i><span><b>Maison occupée (${esc(pr.active_phones.join(", "))})</b><small>Clips enregistrés en silence dans l’historique · Push en pause en journée (sauf Sonnette)</small></span></div>`
+        : `<div class="nf-pres-bar is-away"><i></i><span><b>Maison vide · Surveillance active</b><small>Aucun smartphone détecté sur le Wi-Fi Freebox · Push Personne immédiat</small></span></div>`)
+      : "";
+
     body.innerHTML = `
+      ${p.smart_presence ? presBadge : ""}
       <div class="nf-pref-grid">
         ${tog("push_enabled", "Recevoir les alertes Push", "Réglage personnel — n’affecte pas les autres membres")}
-        ${tog("doorbell", "Sonnette (prioritaire)", "Alerte immédiate quand quelqu’un sonne", !p.push_enabled)}
-        ${tog("camera_person", "Personnes, animaux & véhicules", "Détections IA des caméras", !p.push_enabled)}
-        ${tog("camera_motion", "Mouvements caméras", "Passages détectés sans objet identifié", !p.push_enabled)}
+        ${tog("smart_presence", "Présence auto (Wi-Fi) + Garde nuit", "Journée silencieuse si présent · Push Personne si absent ou la nuit (clips toujours archivés)", !p.push_enabled)}
+        ${tog("doorbell", "Sonnette (prioritaire 24h/24)", "Alerte immédiate quand quelqu’un appuie sur la sonnette", !p.push_enabled)}
+        ${tog("camera_person", "Personnes & animaux (IA)", "Détections confirmées par l’IA locale ou Google Nest", !p.push_enabled)}
+        ${tog("camera_vehicles", "Véhicules (voitures, vélos)", "Désactivé = voitures filmées en historique sans faire sonner l’iPhone", !p.push_enabled)}
+        ${tog("camera_motion", "Mouvements bruts", "Désactivé = ombres / mouvements sans personne archivés en silence", !p.push_enabled)}
         ${tog("network", "Réseau & Freebox", "Nouvel appareil inconnu ou coupure", !p.push_enabled)}
         ${tog("energy", "Énergie & Batteries", "Anomalies conso et batterie caméra faible", !p.push_enabled)}
       </div>
+      ${p.smart_presence ? `<div class="nf-pref-sec${!p.push_enabled ? " dim" : ""}">
+        <div class="nf-pref-cap">Garde de nuit & Anti-rafale</div>
+        <div class="nf-quiet-row">
+          <label>Nuit de <input type="time" data-pref-time="night_start" value="${esc(p.night_start)}"${!p.push_enabled ? " disabled" : ""} /></label>
+          <label>à <input type="time" data-pref-time="night_end" value="${esc(p.night_end)}"${!p.push_enabled ? " disabled" : ""} /></label>
+          <label>Anti-rafale
+            <select data-pref-num="push_cooldown_sec"${!p.push_enabled ? " disabled" : ""}>
+              ${[[0, "Aucun"], [60, "1 min"], [180, "3 min (reco)"], [300, "5 min"], [600, "10 min"]].map(([v, lbl]) =>
+                `<option value="${v}"${p.push_cooldown_sec === v ? " selected" : ""}>${lbl}</option>`).join("")}
+            </select>
+          </label>
+        </div>
+        ${pr && pr.phones.length ? `
+          <div class="nf-pref-cap" style="margin-top:4px">Téléphones suivis pour la présence Wi-Fi ${macSet.size === 0 ? "(auto : tous les smartphones)" : `(${macSet.size} choisi${macSet.size > 1 ? "s" : ""})`}</div>
+          <div class="nf-cam-chips">
+            <button type="button" class="nf-cam-chip${macSet.size === 0 ? " on" : ""}" data-pref-mac="__auto__"${!p.push_enabled ? " disabled" : ""}><i></i>Auto (${pr.phones.length})</button>
+            ${pr.phones.map((ph) => {
+              const sel = macSet.size > 0 && macSet.has(ph.mac.toUpperCase());
+              return `<button type="button" class="nf-cam-chip${sel ? " on" : ""}" data-pref-mac="${esc(ph.mac)}" title="${esc(ph.mac)}"${!p.push_enabled ? " disabled" : ""}><i></i>${esc(ph.name)}${ph.present ? " · ici" : ""}</button>`;
+            }).join("")}
+          </div>` : ""}
+      </div>` : ""}
       ${cams.length ? `<div class="nf-pref-sec${!p.push_enabled ? " dim" : ""}">
         <div class="nf-pref-cap">Caméras actives pour mes alertes</div>
         <div class="nf-cam-chips">
@@ -227,7 +310,7 @@ export class NotifsPage implements Page {
         </div>
       </div>` : ""}
       <div class="nf-pref-sec${!p.push_enabled ? " dim" : ""}">
-        ${tog("quiet_enabled", "Heures silencieuses", "Coupe les Push pendant la nuit", !p.push_enabled)}
+        ${tog("quiet_enabled", "Silence total planifié (optionnel)", "Coupe tous les Push sur une plage horaire", !p.push_enabled)}
         ${p.quiet_enabled ? `<div class="nf-quiet-row">
           <label>De <input type="time" data-pref-time="quiet_start" value="${esc(p.quiet_start)}"${!p.push_enabled ? " disabled" : ""} /></label>
           <label>à <input type="time" data-pref-time="quiet_end" value="${esc(p.quiet_end)}"${!p.push_enabled ? " disabled" : ""} /></label>
@@ -247,7 +330,10 @@ export class NotifsPage implements Page {
   }
 
   update(t: Topic): void {
-    if (t === "home" && this.prefsHome !== S.homeId) void this.loadPrefs();
+    if (t === "home" && this.prefsHome !== S.homeId) {
+      void this.loadPrefs();
+      void this.loadPresence();
+    }
     if (t === "notifs" || t === "homes" || t === "ha" || t === "home") this.render();
   }
 
@@ -368,14 +454,37 @@ export class NotifsPage implements Page {
       return;
     }
     if (t.dataset.prefTime && /^\d{2}:\d{2}$/.test(t.value)) {
-      const key = t.dataset.prefTime as "quiet_start" | "quiet_end";
+      const key = t.dataset.prefTime as "quiet_start" | "quiet_end" | "night_start" | "night_end";
       this.prefs[key] = t.value;
       void this.savePrefs();
+      return;
+    }
+    if (t.dataset.prefNum) {
+      const n = Number(t.value);
+      if (Number.isFinite(n)) {
+        this.prefs.push_cooldown_sec = n;
+        void this.savePrefs();
+      }
     }
   };
 
   private onClick = async (e: Event) => {
     const t = e.target as HTMLElement;
+    const macChip = t.closest<HTMLButtonElement>("[data-pref-mac]");
+    if (macChip && !macChip.disabled) {
+      const mac = macChip.dataset.prefMac!;
+      if (mac === "__auto__") {
+        this.prefs.presence_macs = [];
+      } else {
+        const up = mac.toUpperCase();
+        const cur = new Set(this.prefs.presence_macs.map((m) => m.toUpperCase()));
+        if (cur.has(up)) cur.delete(up);
+        else cur.add(up);
+        this.prefs.presence_macs = Array.from(cur);
+      }
+      void this.savePrefs();
+      return;
+    }
     const camChip = t.closest<HTMLButtonElement>("[data-pref-cam]");
     if (camChip && !camChip.disabled) {
       const eid = camChip.dataset.prefCam!;

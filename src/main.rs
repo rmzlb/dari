@@ -118,6 +118,8 @@ struct AppState {
     ai_stats: RwLock<std::collections::HashMap<String, CamAiTelemetry>>,
     /// Home Assistant's wired flag per Blink camera, refreshed by the warm sync so saves never wait on it.
     blink_wired: RwLock<std::collections::HashMap<String, bool>>,
+    /// Per-(home_id, camera_entity_id) last APNs push timestamp for Scenario B 3-min anti-burst cooldown.
+    last_push_by_cam: RwLock<std::collections::HashMap<(String, String), i64>>,
     push_client: push::PushClient,
 }
 
@@ -245,6 +247,7 @@ async fn main() {
         ha_import_staging: RwLock::new(std::collections::HashMap::new()),
         ai_stats: RwLock::new(std::collections::HashMap::new()),
         blink_wired: RwLock::new(std::collections::HashMap::new()),
+        last_push_by_cam: RwLock::new(std::collections::HashMap::new()),
         push_client: push::PushClient::new(),
     });
 
@@ -1118,6 +1121,7 @@ async fn main() {
         .route("/api/homes/{id}/notifications/{nid}/image", get(api_home_notification_image))
         .route("/api/homes/{id}/notifications/{nid}/video", get(api_home_notification_video))
         .route("/api/homes/{id}/my-notif-prefs", get(api_home_my_notif_prefs_get).put(api_home_my_notif_prefs_put))
+        .route("/api/homes/{id}/presence", get(api_home_presence_get))
         .route("/api/push/status", get(api_push_status))
         .route("/api/push/register", post(api_push_register).delete(api_push_unregister))
         .route("/api/push/test", post(api_push_test))
@@ -3332,7 +3336,147 @@ async fn api_home_notifications_read(
     })))
 }
 
-fn member_prefs_allow(prefs: &db::MemberNotifPrefs, notif: &db::NotificationRecord) -> bool {
+#[derive(Debug, Clone, Serialize)]
+struct PresencePhone {
+    mac: String,
+    name: String,
+    present: bool,
+    active: bool,
+    last_seen: i64,
+    tracked: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct HomePresenceStatus {
+    available: bool,
+    occupied: bool,
+    active_phones: Vec<String>,
+    phones: Vec<PresencePhone>,
+    night_active: bool,
+    grace_sec: i64,
+}
+
+const PRESENCE_GRACE_SEC: i64 = 300;
+
+fn is_candidate_smartphone(h: &freebox::FreeboxHost) -> bool {
+    let ht = h.host_type.to_lowercase();
+    let label = format!(
+        "{} {}",
+        h.custom_name.as_deref().unwrap_or(""),
+        h.name
+    )
+    .to_lowercase();
+    if label.contains("watch") || label.contains("ipad") || label.contains("macbook") || label.contains("mbp") {
+        return false;
+    }
+    ht == "smartphone"
+        || label.contains("iphone")
+        || label.contains("pixel")
+        || label.contains("galaxy")
+        || label.contains("oneplus")
+        || label.contains("xiaomi")
+        || label.contains("smartphone")
+}
+
+async fn compute_home_presence(
+    st: &AppState,
+    home_id: &str,
+    presence_macs: &[String],
+    night_start: &str,
+    night_end: &str,
+) -> HomePresenceStatus {
+    let night_active = in_paris_schedule(night_start, night_end);
+    let is_primary = home_id == "bulle";
+    if !is_primary {
+        return HomePresenceStatus {
+            available: false,
+            occupied: false,
+            active_phones: Vec::new(),
+            phones: Vec::new(),
+            night_active,
+            grace_sec: PRESENCE_GRACE_SEC,
+        };
+    }
+    let fb = {
+        let snap = st.latest.read().await;
+        snap.freebox.clone()
+    };
+    let now = Utc::now().timestamp();
+    let selected: std::collections::HashSet<String> = presence_macs
+        .iter()
+        .map(|m| m.trim().to_uppercase())
+        .filter(|m| !m.is_empty())
+        .collect();
+    let use_custom = !selected.is_empty();
+
+    let mut phones: Vec<PresencePhone> = Vec::new();
+    let mut active_phones: Vec<String> = Vec::new();
+    for h in &fb.hosts {
+        let mac_up = h.mac.trim().to_uppercase();
+        if mac_up.is_empty() {
+            continue;
+        }
+        let cand = is_candidate_smartphone(h);
+        let explicitly = selected.contains(&mac_up);
+        if !cand && !explicitly {
+            continue;
+        }
+        let tracked = if use_custom { explicitly } else { cand };
+        let recent_seen = h.last_seen > 1_700_000_000 && (now - h.last_seen) >= 0 && (now - h.last_seen) < PRESENCE_GRACE_SEC;
+        let present = h.active || h.reachable || recent_seen;
+        let disp = h
+            .custom_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| if h.name.trim().is_empty() { &mac_up } else { h.name.trim() })
+            .to_string();
+        if tracked && present {
+            active_phones.push(disp.clone());
+        }
+        phones.push(PresencePhone {
+            mac: mac_up,
+            name: disp,
+            present,
+            active: h.active,
+            last_seen: h.last_seen,
+            tracked,
+        });
+    }
+    phones.sort_by(|a, b| b.present.cmp(&a.present).then(b.last_seen.cmp(&a.last_seen)).then(a.name.cmp(&b.name)));
+    let tracked_count = phones.iter().filter(|p| p.tracked).count();
+    let available = fb.paired && !fb.stale && tracked_count > 0;
+    let occupied = !active_phones.is_empty();
+    HomePresenceStatus {
+        available,
+        occupied,
+        active_phones,
+        phones,
+        night_active,
+        grace_sec: PRESENCE_GRACE_SEC,
+    }
+}
+
+async fn api_home_presence_get(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<HomePresenceStatus>, StatusCode> {
+    let cur = current_user_email(&headers);
+    if st.db.get_member_role(&id, cur.as_deref()).is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let email = cur.unwrap_or_else(|| "local@dari".to_string());
+    let prefs = st.db.get_member_notif_prefs(&id, &email);
+    let status = compute_home_presence(&st, &id, &prefs.presence_macs, &prefs.night_start, &prefs.night_end).await;
+    Ok(Json(status))
+}
+
+fn member_prefs_allow(
+    prefs: &db::MemberNotifPrefs,
+    notif: &db::NotificationRecord,
+    presence: &HomePresenceStatus,
+) -> bool {
     if !prefs.push_enabled {
         return false;
     }
@@ -3344,15 +3488,18 @@ fn member_prefs_allow(prefs: &db::MemberNotifPrefs, notif: &db::NotificationReco
     let tl = notif.title.to_lowercase();
     let is_doorbell = notif.category == "doorbell" || tl.contains("sonnette");
     let is_battery = tl.contains("batterie");
-    let is_ai_obj = tl.contains("personne")
-        || tl.contains("animal")
-        || tl.contains("véhicule")
+    let is_vehicle = tl.contains("véhicule")
         || tl.contains("vehicule")
+        || tl.contains("voiture")
+        || tl.contains("camion")
+        || tl.contains("moto")
+        || tl.contains("vélo")
+        || tl.contains("velo");
+    let is_person_or_animal = tl.contains("personne")
+        || tl.contains("animal")
         || tl.contains("colis")
         || tl.contains("chien")
-        || tl.contains("chat")
-        || tl.contains("voiture")
-        || tl.contains("vélo");
+        || tl.contains("chat");
 
     let cat_ok = if is_doorbell {
         prefs.doorbell
@@ -3361,12 +3508,26 @@ fn member_prefs_allow(prefs: &db::MemberNotifPrefs, notif: &db::NotificationReco
     } else if notif.category == "network" {
         prefs.network
     } else if notif.category == "camera" {
-        if is_ai_obj { prefs.camera_person } else { prefs.camera_motion }
+        if is_person_or_animal {
+            prefs.camera_person
+        } else if is_vehicle {
+            prefs.camera_vehicles
+        } else {
+            prefs.camera_motion
+        }
     } else {
         true
     };
     if !cat_ok {
         return false;
+    }
+    // Scenario B: Auto Wi-Fi Presence + Night Guard (22:30-07:00).
+    // Clips still archive silently 24/7 in history, while iPhone push alerts pause during daytime
+    // whenever a tracked household phone is home on Freebox Wi-Fi (except Doorbell which stays 24/7).
+    if prefs.smart_presence && notif.category == "camera" && !is_doorbell && !is_battery {
+        if !presence.night_active && presence.available && presence.occupied {
+            return false;
+        }
     }
     if prefs.quiet_enabled && in_paris_schedule(&prefs.quiet_start, &prefs.quiet_end) {
         if !(is_doorbell && prefs.quiet_allow_doorbell) {
@@ -3403,6 +3564,17 @@ async fn api_home_my_notif_prefs_put(
     prefs.muted_cameras.retain(|s| s.starts_with("camera.") && s.len() <= 128);
     prefs.muted_cameras.sort();
     prefs.muted_cameras.dedup();
+    prefs.presence_macs = prefs
+        .presence_macs
+        .into_iter()
+        .map(|m| m.trim().to_uppercase())
+        .filter(|m| m.len() == 17 && m.chars().all(|c| c.is_ascii_hexdigit() || c == ':'))
+        .collect();
+    prefs.presence_macs.sort();
+    prefs.presence_macs.dedup();
+    if prefs.night_start.len() != 5 { prefs.night_start = "22:30".to_string(); }
+    if prefs.night_end.len() != 5 { prefs.night_end = "07:00".to_string(); }
+    prefs.push_cooldown_sec = prefs.push_cooldown_sec.clamp(0, 1800);
     if prefs.quiet_start.len() != 5 { prefs.quiet_start = "23:00".to_string(); }
     if prefs.quiet_end.len() != 5 { prefs.quiet_end = "07:00".to_string(); }
     st.db.set_member_notif_prefs(&id, &email, &prefs).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -3508,27 +3680,50 @@ async fn analyze_blink_clip_and_upgrade(
 
 /// Sends a confirmed AI-object push ONLY to members who muted generic `camera_motion`
 /// (so they never got the initial motion push, while members with `camera_motion=true` aren't double-notified).
+/// Enforces per-camera anti-burst push cooldown (`push_cooldown_sec`, default 3 min) independently from
+/// silent recordings so an unpushed motion clip never blocks a real Person alert seconds later.
 async fn dispatch_push_for_upgraded_ai(st: &Arc<AppState>, home_id: &str, nid: i64) {
     let Some(notif) = st.db.get_notification_by_id(home_id, nid) else {
         return;
     };
-    if notif.read {
-        return;
-    }
     let sec = st.secrets.read().await.clone();
     let cfg_dir = st.config_path.parent().unwrap_or(std::path::Path::new("."));
     let Some(apns_cfg) = push::ApnsConfig::from_secrets(&sec, cfg_dir) else {
         return;
     };
-    let devices: Vec<(db::PushDevice, usize)> = st
-        .db
-        .list_push_devices_for_home(home_id)
-        .into_iter()
-        .filter(|(dev, _)| {
-            let prefs = st.db.get_member_notif_prefs(home_id, &dev.user_email);
-            !prefs.camera_motion && member_prefs_allow(&prefs, &notif)
-        })
-        .collect();
+    let tl = notif.title.to_lowercase();
+    let is_doorbell = notif.category == "doorbell" || tl.contains("sonnette");
+    let now = Utc::now().timestamp();
+    let last_cam_push = if !is_doorbell {
+        if let Some(ref eid) = notif.entity_id {
+            st.last_push_by_cam
+                .read()
+                .await
+                .get(&(home_id.to_string(), eid.clone()))
+                .copied()
+                .unwrap_or(0)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    let raw_devices = st.db.list_push_devices_for_home(home_id);
+    let mut devices: Vec<(db::PushDevice, usize)> = Vec::new();
+    for (dev, badge) in raw_devices {
+        let prefs = st.db.get_member_notif_prefs(home_id, &dev.user_email);
+        if prefs.camera_motion {
+            continue;
+        }
+        if !is_doorbell && prefs.push_cooldown_sec > 0 && now - last_cam_push < prefs.push_cooldown_sec {
+            continue;
+        }
+        let presence = compute_home_presence(st, home_id, &prefs.presence_macs, &prefs.night_start, &prefs.night_end).await;
+        if member_prefs_allow(&prefs, &notif, &presence) {
+            devices.push((dev, badge));
+        }
+    }
     if devices.is_empty() {
         return;
     }
@@ -3551,10 +3746,18 @@ async fn dispatch_push_for_upgraded_ai(st: &Arc<AppState>, home_id: &str, nid: i
         title: notif.title,
         subtitle,
         body: if notif.detail.is_empty() { "Objet détecté".into() } else { notif.detail },
-        entity_id: notif.entity_id,
+        entity_id: notif.entity_id.clone(),
         has_image: notif.has_image,
     };
     let (rep, stale) = st.push_client.send_alert(&apns_cfg, &sec.push_media_secret, &devices, &alert).await;
+    if rep.sent > 0 && !is_doorbell {
+        if let Some(ref eid) = notif.entity_id {
+            st.last_push_by_cam
+                .write()
+                .await
+                .insert((home_id.to_string(), eid.clone()), Utc::now().timestamp());
+        }
+    }
     for (tok, env) in rep.env_fixes {
         let _ = st.db.update_push_device_env(&tok, &env);
     }
@@ -3567,23 +3770,41 @@ async fn dispatch_push_for_notification(st: &Arc<AppState>, home_id: &str, nid: 
     let Some(notif) = st.db.get_notification_by_id(home_id, nid) else {
         return;
     };
-    if notif.read {
-        return;
-    }
     let sec = st.secrets.read().await.clone();
     let cfg_dir = st.config_path.parent().unwrap_or(std::path::Path::new("."));
     let Some(apns_cfg) = push::ApnsConfig::from_secrets(&sec, cfg_dir) else {
         return;
     };
-    let devices: Vec<(db::PushDevice, usize)> = st
-        .db
-        .list_push_devices_for_home(home_id)
-        .into_iter()
-        .filter(|(dev, _)| {
-            let prefs = st.db.get_member_notif_prefs(home_id, &dev.user_email);
-            member_prefs_allow(&prefs, &notif)
-        })
-        .collect();
+    let tl = notif.title.to_lowercase();
+    let is_doorbell = notif.category == "doorbell" || tl.contains("sonnette");
+    let now = Utc::now().timestamp();
+    let last_cam_push = if !is_doorbell && notif.category == "camera" {
+        if let Some(ref eid) = notif.entity_id {
+            st.last_push_by_cam
+                .read()
+                .await
+                .get(&(home_id.to_string(), eid.clone()))
+                .copied()
+                .unwrap_or(0)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    let raw_devices = st.db.list_push_devices_for_home(home_id);
+    let mut devices: Vec<(db::PushDevice, usize)> = Vec::new();
+    for (dev, badge) in raw_devices {
+        let prefs = st.db.get_member_notif_prefs(home_id, &dev.user_email);
+        if !is_doorbell && notif.category == "camera" && prefs.push_cooldown_sec > 0 && now - last_cam_push < prefs.push_cooldown_sec {
+            continue;
+        }
+        let presence = compute_home_presence(st, home_id, &prefs.presence_macs, &prefs.night_start, &prefs.night_end).await;
+        if member_prefs_allow(&prefs, &notif, &presence) {
+            devices.push((dev, badge));
+        }
+    }
     if devices.is_empty() {
         return;
     }
@@ -3597,6 +3818,7 @@ async fn dispatch_push_for_notification(st: &Arc<AppState>, home_id: &str, nid: 
     } else {
         home_name.clone()
     };
+    let is_camera_cat = notif.category == "camera";
     let alert = push::PushAlert {
         home_id: home_id.to_string(),
         home_name,
@@ -3606,10 +3828,18 @@ async fn dispatch_push_for_notification(st: &Arc<AppState>, home_id: &str, nid: 
         title: notif.title,
         subtitle,
         body: if notif.detail.is_empty() { "Nouvel événement".into() } else { notif.detail },
-        entity_id: notif.entity_id,
+        entity_id: notif.entity_id.clone(),
         has_image: notif.has_image,
     };
     let (rep, stale) = st.push_client.send_alert(&apns_cfg, &sec.push_media_secret, &devices, &alert).await;
+    if rep.sent > 0 && !is_doorbell && is_camera_cat {
+        if let Some(ref eid) = notif.entity_id {
+            st.last_push_by_cam
+                .write()
+                .await
+                .insert((home_id.to_string(), eid.clone()), Utc::now().timestamp());
+        }
+    }
     for (tok, env) in rep.env_fixes {
         let _ = st.db.update_push_device_env(&tok, &env);
     }

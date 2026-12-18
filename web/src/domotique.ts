@@ -105,12 +105,30 @@ export class DomotiquePage implements Page {
           <p class="dm-lead" data-b="sub">Chargement du moteur Home Assistant…</p>
         </div>
         <div class="dm-hd-acts">
+          <button type="button" class="btn sm pri" data-act="open-add" data-b="add-top"${canManage() ? "" : " hidden"}>${ic("plus", 13)} Ajouter un appareil</button>
           <button type="button" class="btn sm" data-act="refresh">${ic("refresh", 13)} Actualiser</button>
         </div>
       </div>
       <div class="dm-twin" data-b="twin"></div>
       <span class="msg" data-b="msg"></span>
       <div class="dm-body" data-b="body"></div>
+      <dialog class="wz dm-add-dlg" data-b="add-dlg" aria-label="Ajouter un appareil ou une marque">
+        <div class="dm-add-dlg-hd">
+          <div>
+            <b>Ajouter un appareil</b>
+            <small data-b="cat-count">Catalogue officiel Home Assistant · assistants en français</small>
+          </div>
+          <button type="button" class="ibtn" data-act="close-add" aria-label="Fermer">${ic("x", 15)}</button>
+        </div>
+        <div class="dm-search-wrap dm-dlg-search">
+          ${ic("search", 14)}
+          <input class="dm-search" data-f="cat-q" type="search" value="" placeholder="Rechercher : Panasonic, Blink, Shelly, Hue, Daikin, Tuya…" autocomplete="off" spellcheck="false" />
+        </div>
+        <div class="dm-pills" data-b="cat-pills">
+          ${CATS.map(([k, lbl]) => `<button type="button" class="dm-pill${this.cat === k ? " on" : ""}" data-cat="${k}">${lbl}</button>`).join("")}
+        </div>
+        <div class="dm-store-grid dm-dlg-grid" data-b="cat-grid"></div>
+      </dialog>
     </div>`;
     this.pt = new PlaceTwin(root.querySelector<HTMLElement>('[data-b="twin"]')!, "ha");
     root.addEventListener("click", this.onClick);
@@ -162,6 +180,8 @@ export class DomotiquePage implements Page {
 
   private render(): void {
     const ha = activeHa(), ctrl = canManage(), h = activeHome();
+    const topAdd = this.root.querySelector<HTMLButtonElement>('[data-b="add-top"]');
+    if (topAdd) topAdd.hidden = !ctrl;
     if (!ha) {
       this.set("sub", "Connexion au moteur domotique intégré…");
       return;
@@ -214,12 +234,12 @@ export class DomotiquePage implements Page {
           <div class="rows">${sensors.slice(0, 40).map(({ x, v }) => `<div class="row"><span class="nm">${esc(x.name)}</span><b class="m">${esc(v)}</b>${pinButton("ha", x.entity_id, x.name)}</div>`).join("")}</div></div>` : ""}
       </div>` : ha.reachable && !(ha.integrations?.length || ha.cameras?.length) ? `<div class="lit dm-empty"><span class="cap">${ic("plug", 13)} Rien de connecté à ${esc(h?.name ?? "cette maison")}</span>
         <b>Le moteur Home Assistant est prêt : il attend vos appareils.</b>
-        <span class="s">Ajoutez une marque ci-dessous : thermostats, températures, prises et serrures apparaîtront ici et sur la maquette, où vous pourrez les placer.</span></div>` : "";
+        <span class="s">Cliquez sur « Ajouter un appareil » (Panasonic, Blink, Shelly, Hue…) pour connecter vos équipements en 30 secondes.</span>
+        ${ctrl ? `<button type="button" class="btn sm pri" data-act="open-add" style="margin-top:8px">${ic("plus", 13)} Ajouter un appareil</button>` : ""}</div>` : "";
 
     this.set("body", `
       ${this.connectorsPanel(ha, ctrl)}
       ${entitiesHtml}
-      ${this.catalogSection(ctrl)}
     `);
     this.renderCatalogGrid();
   }
@@ -277,30 +297,31 @@ export class DomotiquePage implements Page {
     }
 
     return `<div class="zone dm-add">
-      <div class="dt-h"><span class="cap">${ic("plug", 13)} Connecteurs actifs · ${esc(h?.name ?? "")}</span><span class="cap">${rows.length}</span></div>
+      <div class="dt-h">
+        <span class="cap">${ic("plug", 13)} Connecteurs actifs · ${esc(h?.name ?? "")}</span>
+        <span style="display:flex;align-items:center;gap:8px">
+          <span class="cap">${rows.length}</span>
+          ${ctrl ? `<button type="button" class="btn sm pri" data-act="open-add">${ic("plus", 12)} Ajouter</button>` : ""}
+        </span>
+      </div>
       <div class="rows">${rows.join("")}</div>
     </div>`;
   }
 
-  private catalogSection(ctrl: boolean): string {
-    if (!ctrl) return "";
-    return `
-      <div class="zone dm-add">
-        <div class="dm-store-hd">
-          <div>
-            <span class="cap">${ic("plus", 13)} Ajouter une marque ou un appareil</span>
-            <small class="dm-store-sub" data-b="cat-count">${this.catalogLoaded ? `${this.catalog.length} marques compatibles · assistants officiels en français` : "Chargement du catalogue complet Home Assistant…"}</small>
-          </div>
-          <div class="dm-search-wrap">
-            ${ic("search", 14)}
-            <input class="dm-search" data-f="cat-q" type="search" value="${esc(this.query)}" placeholder="Rechercher : Blink, Atlantic, Hue, Nuki, Daikin, Tuya, Tapo…" autocomplete="off" spellcheck="false" />
-          </div>
-        </div>
-        <div class="dm-pills" data-b="cat-pills">
-          ${CATS.map(([k, lbl]) => `<button type="button" class="dm-pill${this.cat === k ? " on" : ""}" data-cat="${k}">${lbl}</button>`).join("")}
-        </div>
-        <div class="dm-store-grid" data-b="cat-grid"></div>
-      </div>`;
+  private openAddModal(): void {
+    const dlg = this.root.querySelector<HTMLDialogElement>('[data-b="add-dlg"]');
+    if (!dlg) return;
+    if (!this.catalogLoaded) void this.fetchCatalog();
+    this.renderCatalogGrid();
+    if (!dlg.open) dlg.showModal();
+    window.setTimeout(() => {
+      this.root.querySelector<HTMLInputElement>('[data-f="cat-q"]')?.focus();
+    }, 40);
+  }
+
+  private closeAddModal(): void {
+    const dlg = this.root.querySelector<HTMLDialogElement>('[data-b="add-dlg"]');
+    if (dlg?.open) dlg.close();
   }
 
   private renderCatalogGrid(): void {
@@ -384,6 +405,18 @@ export class DomotiquePage implements Page {
       this.renderCatalogGrid();
       return;
     }
+    if (t.closest('[data-act="open-add"]')) {
+      this.openAddModal();
+      return;
+    }
+    if (t.closest('[data-act="close-add"]') || t.matches('[data-b="add-dlg"]')) {
+      this.closeAddModal();
+      return;
+    }
+    if (t.closest('[data-act="retry-cat"]')) {
+      void this.fetchCatalog();
+      return;
+    }
     if (t.closest('[data-act="refresh"]')) {
       void loadHa();
       void this.fetchFrigate();
@@ -423,6 +456,7 @@ export class DomotiquePage implements Page {
     }
     const fl = t.closest<HTMLElement>("[data-flow]");
     if (fl) {
+      this.closeAddModal();
       const [handler, name, domain] = fl.dataset.flow!.split("|");
       return void this.flow.open(handler, name, domain || handler);
     }
