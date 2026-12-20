@@ -163,11 +163,31 @@ export class CameraStudio {
   }
 
   public reloadEvents(): void {
+    const evs = this.o.events();
     if (this.pendingReplayId != null) {
-      const hit = this.o.events().find((x) => x.id === this.pendingReplayId);
+      const hit = evs.find((x) => x.id === this.pendingReplayId);
       if (hit) {
-        this.pendingReplayId = null;
-        this.enterReplay(hit, true);
+        if (hit.has_video || hit.has_image) {
+          this.pendingReplayId = null;
+          this.enterReplay(hit, true);
+          return;
+        }
+        const pendingClip = Date.now() / 1000 - hit.ts < 120;
+        if (pendingClip && this.o.liveCapable) {
+          // Stay on LiveView while Blink finishes writing the clip instead of covering live video with "Image indisponible"!
+          this.pendingReplayId = null;
+          this.flash("Direct prioritaire · clip en cours d’archivage…");
+        } else {
+          this.pendingReplayId = null;
+          this.enterReplay(hit, true);
+          return;
+        }
+      }
+    }
+    if (this.replayItem) {
+      const cur = evs.find((x) => x.id === this.replayItem!.id);
+      if (cur && ((cur.has_video && !this.replayItem.has_video) || (cur.has_image && !this.replayItem.has_image))) {
+        this.enterReplay(cur, true);
         return;
       }
     }
@@ -251,14 +271,16 @@ export class CameraStudio {
     this.replayItem = it;
     const layer = this.el("replay");
     if (!layer) return;
-    const img = it.has_image ? eventMedia(it, "image", it.ts) : "";
-    const vid = it.has_video ? eventMedia(it, "video", it.ts) : "";
+    const bust = Date.now();
+    const img = it.has_image ? eventMedia(it, "image", bust) : "";
+    const vid = it.has_video ? eventMedia(it, "video", bust) : "";
     this.stopReplayTracks?.();
     this.stopReplayTracks = null;
     layer.hidden = false;
+    const pendingClip = !vid && !img && Date.now() / 1000 - it.ts < 120;
     layer.innerHTML = `${vid
       ? `<video controls autoplay muted playsinline${img ? ` poster="${esc(img)}"` : ""} src="${esc(vid)}"></video>`
-      : img ? `<img src="${esc(img)}" alt="" />` : `<p class="ca-empty">Image indisponible</p>`}
+      : img ? `<img src="${esc(img)}" alt="" />` : `<p class="ca-empty">${pendingClip ? "Récupération du clip en cours…" : "Image indisponible"}</p>`}
       <div class="cs-replay-bar"><span>${esc(it.title)} · ${esc(dayShort(it.ts))} · ${hm(it.ts)}</span><button type="button" class="cs-hbtn" data-stact="exit-replay">${ic("play", 11)}<span>Direct</span></button></div>`;
     const v = layer.querySelector("video");
     const off = it.meta?.trigger_offset_sec;

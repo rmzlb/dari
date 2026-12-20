@@ -572,13 +572,14 @@ class BlinkCameraHub:
                         other_hub._stop_req.set()
                         freed = True
                 if freed:
-                    await asyncio.sleep(0.7)
+                    await asyncio.sleep(0.35)
             last = _NET_LAST_START.get(key, 0.0)
             wait = STAGGER_GAP_SEC - (time.monotonic() - last)
             if wait > 0:
                 await asyncio.sleep(wait)
             resp = None
-            for attempt in range(3):
+            retry_delays = (1.2, 1.8, 2.2, 2.5)
+            for attempt in range(len(retry_delays) + 1):
                 resp = await blink_api.request_camera_liveview(
                     blink, cam.network_id, cam.camera_id, camera_type=cam.camera_type
                 )
@@ -587,8 +588,8 @@ class BlinkCameraHub:
                     return resp
                 code = resp.get("code") if isinstance(resp, dict) else None
                 msg = str(resp.get("message", "")) if isinstance(resp, dict) else str(resp)
-                if code == 307 or "busy" in msg.lower():
-                    await asyncio.sleep(2.5 + attempt * 2.5)
+                if (code == 307 or "busy" in msg.lower()) and attempt < len(retry_delays):
+                    await asyncio.sleep(retry_delays[attempt])
                     if self._idle_expired() or self._stop_req.is_set():
                         return resp
                     continue
@@ -968,11 +969,18 @@ class DariBlinkUsbClipView(HomeAssistantView):
 
             target_item, ls = _find_matching()
             if target_item is None:
-                net_key = str(getattr(sm, "network_id", None) or getattr(sm, "name", "default"))
+                net_id = getattr(sm, "network_id", None)
+                # Never collide with an active user LiveView on this Sync Module (avoids 307 stalls on both sides!)
+                for other_eid, other_hub in list(_HUBS.items()):
+                    if other_hub.subscribers and other_hub.is_running():
+                        oc, _ = _find_blink_camera(hass, other_eid)
+                        if net_id is None or (oc is not None and getattr(oc, "network_id", None) == net_id):
+                            return web.Response(status=503, headers={"Retry-After": "8"})
+                net_key = str(net_id or getattr(sm, "name", "default"))
                 lock = _MANIFEST_LOCKS.setdefault(net_key, asyncio.Lock())
                 async with lock:
                     target_item, ls = _find_matching()
-                    if target_item is None and (time.monotonic() - _MANIFEST_LAST_REFRESH.get(net_key, 0.0) >= 10.0):
+                    if target_item is None and (time.monotonic() - _MANIFEST_LAST_REFRESH.get(net_key, 0.0) >= 5.0):
                         with suppress(Exception):
                             await sm.update_local_storage_manifest()
                             _MANIFEST_LAST_REFRESH[net_key] = time.monotonic()

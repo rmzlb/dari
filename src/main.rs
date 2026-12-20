@@ -617,11 +617,12 @@ async fn main() {
                                         }
                                     }
                                     // For <1s Blink FCM live pushes, proactively fetch THIS exact event's USB clip
-                                    // as soon as Blink Sync Module 2 finishes writing it (~18-35s) instead of waiting
-                                    // for HA's 180s poll — extracting the real night/day thumbnail directly from the MP4!
+                                    // right after Blink finishes writing a typical 5-6.5s clip (+8s, +13s, +20s...)
+                                    // AND keep retrying cleanly after any active LiveView closes (+70s, +105s, +150s)
+                                    // so we never wait 3+ minutes for Home Assistant's periodic poll!
                                     if is_blink_live_push && !got_blink_mp4 {
                                         let since_ts = event_ts - 20;
-                                        for wait_s in [18u64, 16, 20, 26] {
+                                        for wait_s in [8u64, 5, 7, 10, 15, 25, 35, 45] {
                                             tokio::time::sleep(Duration::from_secs(wait_s)).await;
                                             if mp4_dest.exists() {
                                                 break;

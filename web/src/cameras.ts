@@ -733,7 +733,7 @@ export class CamerasPage implements Page {
   }
 
   private startWall(): void {
-    if (document.hidden || this.selectedCam || this.showEvents || this.slept) return;
+    if (document.hidden || this.selectedCam || this.pendingRouteSlug || this.showEvents || this.slept) return;
     if (this.wakePending && this.haCams().length) this.wakeBatteries();
     const compact = this.isCompactMobile() && this.tileObserver != null;
     let blinkDelay = 0;
